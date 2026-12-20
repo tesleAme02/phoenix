@@ -96,11 +96,15 @@ impl Cache {
         let mut left: Vec<usize> = (0..ids.len()).collect();
         let mut failed = None;
         loop {
-            if failed.is_none() {
-                for &i in &left {
-                    if !self.fetch(layer, ids[i], |id| left.iter().any(|&i| ids[i] == id))? {
-                        break;
-                    }
+            for &i in &left {
+                if failed.is_some() {
+                    break;
+                }
+                match self.fetch(layer, ids[i], |id| left.iter().any(|&i| ids[i] == id)) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    // what is being read must still come back
+                    Err(e) => failed = Some(e),
                 }
             }
             let ready: Vec<(usize, &[u8])> = left

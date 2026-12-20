@@ -1,6 +1,7 @@
 //! Tokens and their bytes.
 
 use crate::{Error, Result};
+use serde_json::json;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -16,7 +17,13 @@ impl Text {
         let path = dir.join("tokenizer.json");
         let bad = |e: String| Error::Format(format!("{}: {e}", path.display()));
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| bad(e.to_string()))?;
-        complete(&mut json);
+        if !json.is_object() {
+            return Err(bad("not a tokenizer".into()));
+        }
+        let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
+        let split = json!({"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": false});
+        json["normalizer"] = json!({"type": "NFC"});
+        json["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [split, bytes]});
         let tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
         let added = tokenizer.get_added_tokens_decoder();
         let bytes = byte_chars();
@@ -51,19 +58,9 @@ impl Text {
     }
 }
 
-/// colibri's import leaves out `trim_offsets`, which moves no token, and this library asks for it.
-fn complete(json: &mut serde_json::Value) {
-    match json {
-        serde_json::Value::Object(o) => {
-            if o.get("type").is_some_and(|t| t == "ByteLevel") {
-                o.entry("trim_offsets").or_insert(false.into());
-            }
-            o.values_mut().for_each(complete);
-        }
-        serde_json::Value::Array(a) => a.iter_mut().for_each(complete),
-        _ => {}
-    }
-}
+/// How Qwen2 and Qwen3 split text before merging. colibri's import does not know the name the
+/// GGUF gives this rule ("qwen2") and writes GPT-2's, which gives other tokens.
+const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The character GPT-2's vocabularies write each byte as.
 fn byte_chars() -> Vec<char> {

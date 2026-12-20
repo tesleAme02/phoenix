@@ -32,3 +32,9 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
+
+[lints.clippy]
+# the kernels' block sizes are the format's: indexes and chunks say what they mean
+needless_range_loop = "allow"
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"

@@ -45,7 +45,7 @@ impl Kind {
     /// Bytes of a row, or None if the row is not whole blocks.
     pub fn row_bytes(self, cols: usize) -> Option<usize> {
         let (n, b) = self.block();
-        if cols % n != 0 { None } else { (cols / n).checked_mul(b) }
+        if cols.is_multiple_of(n) { (cols / n).checked_mul(b) } else { None }
     }
 }
 
@@ -287,7 +287,7 @@ impl Gguf {
             theta: float("rope.freq_base")?,
             eps: float("attention.layer_norm_rms_epsilon")?,
         };
-        if config.heads % config.kv_heads != 0 || config.head_dim % 2 != 0 || config.top_k > config.experts {
+        if !config.heads.is_multiple_of(config.kv_heads) || !config.head_dim.is_multiple_of(4) || config.top_k > config.experts {
             return Err(bad("GGUF: the attention or expert counts disagree"));
         }
 
