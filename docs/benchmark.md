@@ -64,3 +64,28 @@ Peak memory: 2.59 GB, and 2.74 after the long prompt, with 40 MiB more set aside
 
 Tried and left out: more or fewer experts than a layer uses (4, 6, 10, 12: slower), two layers ahead
 (within the noise), 1, 3, 4 and 6 read threads (2 is the best), 3 to 8 compute threads (no gain over 4).
+
+## Guessing what follows
+
+When the last 16 or more tokens already appear earlier in the text, what followed them there is
+checked in the same step as the next token: 4 guesses after 16 matching tokens, and one more for
+each token beyond, up to 31. The model's own choice decides every token, so the text is the same.
+
+Checking 7 tokens costs as much as 5 one at a time, because each token routes to its own experts.
+So the guesses pay only while a passage is copied, and a wrong one costs: guessing after 3 or 6
+matching tokens made code, chat and SQL up to 20 % slower.
+
+200 tokens, `--ram 2.8`, three runs, the version without guesses always first:
+
+| Prompt | Without, tok/s | With, tok/s | Change | Steps with |
+|---|---|---|---|---|
+| rename two variables in 60 lines of Rust | 6.68 6.71 7.30 | 10.32 10.08 9.57 | +50 % | 41 |
+| code | 9.58 9.28 9.61 | 9.25 8.43 9.26 | -3 % | 199 |
+| chat | 12.74 11.88 12.92 | 12.23 12.65 12.55 | -2 % | 196 |
+| translation | 11.64 11.29 11.45 | 11.25 11.24 11.62 | -2 % | 191 |
+| SQL | 7.95 8.66 8.48 | 7.84 8.21 8.25 | -3 % | 194 |
+
+"Steps" are the forward passes for 199 tokens: 199 means nothing was guessed. Code was 3 % slower
+all the same while reading the same bytes, and the second program always ran warmer, so these
+small losses are mostly the order of the runs. Through `coli serve`, the same edit gave 300 tokens
+in 73 steps, 10.2 tok/s. A longer edit gains more: the guesses grow to 31 tokens a step.

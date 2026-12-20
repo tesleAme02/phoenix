@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod draft;
 pub mod error;
 pub mod gguf;
 pub mod kernels;

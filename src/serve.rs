@@ -1,6 +1,7 @@
 //! Answers colibri's server over stdin and stdout: one request at a time, and the last
 //! conversation stays in memory for its next turn.
 
+use crate::draft::Draft;
 use crate::model::Model;
 use crate::protocol::{self, Command, Submit};
 use crate::sample::Sampler;
@@ -121,10 +122,12 @@ pub fn serve(mut model: Model, text: Text, slots: usize, mut input: impl BufRead
     }
 }
 
-/// Computes `ids` after what the model holds. An error is the server's end of the pipe gone.
-fn step<W: Write + Send>(model: &mut Model, held: &mut Vec<u32>, ids: &[u32], id: &str, wire: &mut Wire<W>) -> Result<Step> {
+/// Computes `ids` after the first `pos` tokens: the scores after each of them if `each`, or only
+/// after the last. An error is the server's end of the pipe gone.
+fn step<W: Write + Send>(model: &mut Model, ids: &[u32], pos: usize, each: bool, id: &str, wire: &mut Wire<W>) -> Result<Step> {
     let (mut control, mut failed) = (None, None);
-    let scores = model.forward(ids, held.len(), &mut || {
+    let compute = if each { Model::forward_each } else { Model::forward };
+    let scores = compute(model, ids, pos, &mut || {
         match wire.poll(id) {
             Ok(c) => control = c,
             Err(e) => failed = Some(e),
@@ -136,10 +139,7 @@ fn step<W: Write + Send>(model: &mut Model, held: &mut Vec<u32>, ids: &[u32], id
     }
     Ok(match (scores, control) {
         (Err(e), _) => Step::Failed(e),
-        (Ok(Some(scores)), _) => {
-            held.extend(ids);
-            Step::Scores(scores)
-        }
+        (Ok(Some(scores)), _) => Step::Scores(scores),
         (Ok(None), c) => Step::Stopped(c.unwrap_or(Control::Cancel)),
     })
 }
@@ -174,8 +174,11 @@ fn answer<W: Write + Send>(
     while held.len() < n && control.is_none() {
         // a part at a time, so that a prompt cancelled half way keeps what it read
         let part = held.len()..n.min(held.len() + model.chunk());
-        match step(model, held, &ids[part], id, wire)? {
-            Step::Scores(x) => scores = x,
+        match step(model, &ids[part.clone()], part.start, false, id, wire)? {
+            Step::Scores(x) => {
+                scores = x;
+                held.extend(&ids[part]);
+            }
             Step::Stopped(c) => control = Some(c),
             Step::Failed(e) => return fail(wire, id, e),
         }
@@ -183,8 +186,11 @@ fn answer<W: Write + Send>(
 
     let (start, read) = (Instant::now(), model.stats());
     let (mut made, mut limited, mut steps) = (0, false, 1);
+    let vocab = model.config().vocab;
+    let most = s.max_tokens.min(room);
+    let mut draft = Draft::new(std::mem::take(held));
     while control.is_none() {
-        let next = sampler.pick(&scores, s.temperature, s.top_p);
+        let next = sampler.pick(&scores[draft.row() * vocab..][..vocab], s.temperature, s.top_p);
         if text.stops().contains(&next) {
             break;
         }
@@ -194,17 +200,29 @@ fn answer<W: Write + Send>(
         wire.out.write_all(piece)?;
         wire.say(format_args!(""))?;
         made += 1;
-        if made == s.max_tokens.min(room) {
+        if made == most {
             limited = true;
             break;
         }
-        match step(model, held, &[next], id, wire)? {
-            Step::Scores(x) => scores = x,
-            Step::Stopped(c) => control = Some(c),
-            Step::Failed(e) => return fail(wire, id, e),
+        if draft.push(next) {
+            continue;
         }
+        let (ids, pos) = draft.step(most - made);
+        match step(model, &ids, pos, true, id, wire)? {
+            Step::Scores(x) => scores = x,
+            Step::Stopped(c) => {
+                control = Some(c);
+                break;
+            }
+            Step::Failed(e) => {
+                *held = draft.held();
+                return fail(wire, id, e);
+            }
+        }
+        draft.computed(ids);
         steps += 1;
     }
+    *held = draft.held();
     if let Some(Control::Cancel) = control {
         return wire.say(format_args!("ERROR {id} CANCELLED"));
     }

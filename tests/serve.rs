@@ -277,3 +277,15 @@ fn only_the_mux_protocol() {
     let (said, ok) = Engine::spawn(&fixture(), &[("SERVE_BATCH", "0")]).close();
     assert!(said.starts_with("LOAD_FAIL kind=unsupported ") && !ok, "{said}");
 }
+
+/// The text repeats itself, so it is written with guesses; what is kept of it must still be right.
+#[test]
+fn guesses_leave_the_conversation_right() {
+    let mut e = Engine::start(&fixture());
+    let first = e.ask(1, 120, "Hi");
+    assert!(first.end.starts_with("DONE 1 STAT 120 "));
+    let next = format!("Hi{} and more", String::from_utf8(first.text).unwrap());
+    let fresh = Engine::start(&fixture()).ask(2, 60, &next);
+    assert_eq!(e.ask(2, 60, &next).text, fresh.text);
+    assert_eq!(e.ask(3, 60, &next).text, fresh.text);
+}

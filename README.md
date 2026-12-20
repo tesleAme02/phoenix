@@ -3,6 +3,7 @@
 Runs a 30-billion-parameter mixture-of-experts model in under 2.8 GB of memory, on the CPU.
 The dense weights stay in memory and the experts come from the disk as each token needs them,
 through a cache that computes what it holds while it reads what it lacks, and what comes next.
+When it repeats a passage, as in an edit of code, it checks many tokens in one step.
 
 It is a companion to [colibri](https://github.com/JustVugg/colibri) and reads the model files
 that colibri imports. `coli serve` and `coli chat` run it in place of their own engine.

@@ -215,6 +215,22 @@ impl Model {
     /// Continues the conversation's first `pos` tokens with `ids`. The scores of the next token,
     /// or None if `stop` said so; the first `pos` positions are still good then, and after an error.
     pub fn forward(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
+        self.compute(ids, pos, self.chunk, 1, stop)
+    }
+
+    /// As `forward`, with the scores after every one of `ids`, which are few.
+    pub fn forward_each(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
+        self.compute(ids, pos, ids.len().max(1), ids.len(), stop)
+    }
+
+    fn compute(
+        &mut self,
+        ids: &[u32],
+        pos: usize,
+        chunk: usize,
+        rows: usize,
+        stop: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<Option<Vec<f32>>> {
         if let Some(id) = ids.iter().find(|&&id| id as usize >= self.c.vocab) {
             return Err(Error::Format(format!("token {id} is not in the vocabulary of {}", self.c.vocab)));
         }
@@ -224,11 +240,11 @@ impl Model {
         self.reserve(pos + ids.len())?;
         self.pool.clone().install(|| {
             let mut last = None;
-            for (i, part) in ids.chunks(self.chunk).enumerate() {
-                let Some(x) = self.layers(part, pos + i * self.chunk, stop)? else { return Ok(None) };
+            for (i, part) in ids.chunks(chunk).enumerate() {
+                let Some(x) = self.layers(part, pos + i * chunk, stop)? else { return Ok(None) };
                 last = Some(x);
             }
-            Ok(last.map(|x| self.logits(x)))
+            Ok(last.map(|x| self.logits(x, rows)))
         })
     }
 
@@ -256,9 +272,9 @@ impl Model {
         Ok(())
     }
 
-    fn logits(&self, mut x: Vec<f32>) -> Vec<f32> {
-        let mut x = x.split_off(x.len() - self.c.hidden);
-        k::rms_norm(&mut x, &self.norm, self.c.eps);
+    /// The scores of the last `rows` of x.
+    fn logits(&self, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
+        let x = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps);
         let mut a = Activations::default();
         a.set(&x, self.c.hidden);
         self.output.as_ref().unwrap_or(&self.embed).mul(&a)
@@ -337,13 +353,23 @@ impl Model {
     /// The experts that layer `l` will likely choose, judged by the state `x` before the layer
     /// under it is done. Each layer adds little: four in five of the reads this starts are right.
     fn guess(&self, l: usize, x: &[f32]) -> Option<(usize, Vec<usize>)> {
-        let layer = self.layers.get(l)?;
+        let (c, layer) = (&self.c, self.layers.get(l)?);
         // a prompt uses most experts, and its time goes in computing
-        if x.len() > self.c.hidden {
+        if x.len() > 8 * self.c.hidden {
             return None;
         }
-        let top = route(&normed(x, &layer.ffn_norm, self.c.eps), &layer.router, &self.c);
-        Some((l, top.iter().map(|r| r.0).collect()))
+        let h = normed(x, &layer.ffn_norm, self.c.eps);
+        let tops: Vec<_> = h.par_chunks_exact(c.hidden).map(|h| route(h, &layer.router, c)).collect();
+        // the surest of every row first
+        let mut ids = Vec::new();
+        for rank in 0..self.c.top_k {
+            for top in &tops {
+                if !ids.contains(&top[rank].0) {
+                    ids.push(top[rank].0);
+                }
+            }
+        }
+        Some((l, ids))
     }
 
     /// x += the experts' outputs for `h`, which `a` holds too.

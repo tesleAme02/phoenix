@@ -1,3 +1,4 @@
+use colibri_rs::draft::Draft;
 use colibri_rs::model::{Model, Options};
 use colibri_rs::sample::likeliest;
 use colibri_rs::text::Text;
@@ -97,37 +98,45 @@ fn run() -> Result<()> {
     let mut scores = model.forward(&ids, 0, &mut || false)?.unwrap_or_default();
     let first = start.elapsed().as_secs_f64();
     let (read, start) = (model.stats(), Instant::now());
-    let mut made = 0;
+    let (mut made, mut steps) = (0, 0);
+    let mut draft = Draft::new(ids.clone());
+    let vocab = model.config().vocab;
+    let tokens = tokens.min(model.context() + 1 - ids.len());
     let mut out = std::io::stdout().lock();
     loop {
-        let next = likeliest(&scores);
+        let next = likeliest(&scores[draft.row() * vocab..][..vocab]);
         if text.stops().contains(&next) {
             break;
         }
         out.write_all(text.piece(next))?;
         out.flush()?;
         made += 1;
-        if made == tokens || ids.len() + made > model.context() {
+        if made == tokens {
             break;
         }
-        scores = model.forward(&[next], ids.len() + made - 1, &mut || false)?.unwrap_or_default();
+        if !draft.push(next) {
+            let (step, pos) = draft.step(tokens - made);
+            scores = model.forward_each(&step, pos, &mut || false)?.unwrap_or_default();
+            draft.computed(step);
+            steps += 1;
+        }
     }
     let (t, s) = (start.elapsed().as_secs_f64(), model.stats());
-    let steps = made.saturating_sub(1).max(1) as f64;
+    let after = made.saturating_sub(1).max(1) as f64;
     let (hits, misses) = (s.hits - read.hits, s.misses - read.misses);
     eprintln!(
         "\nprompt: {} tokens in {first:.2} s ({:.1} tok/s), {:.1} GB read, {:.1} s of it waiting\n\
-         decode: {:.2} tok/s, {:.0} ms a token ({:.0} waiting for the disk), {:.1} % hits, {:.0} MB read a token\n\
+         decode: {:.2} tok/s, {:.0} ms a token ({:.0} waiting for the disk), {:.1} % hits, {:.0} MB read a token, {steps} steps\n\
          peak memory: {:.2} GB",
         ids.len(),
         ids.len() as f64 / first,
         read.bytes as f64 / 1e9,
         read.wait.as_secs_f64(),
-        steps / t,
-        t * 1e3 / steps,
-        (s.wait - read.wait).as_secs_f64() * 1e3 / steps,
+        after / t,
+        t * 1e3 / after,
+        (s.wait - read.wait).as_secs_f64() * 1e3 / after,
         100.0 * hits as f64 / (hits + misses).max(1) as f64,
-        (s.bytes - read.bytes) as f64 / 1e6 / steps,
+        (s.bytes - read.bytes) as f64 / 1e6 / after,
         sys::peak_memory() as f64 / 1e9,
     );
     Ok(())
