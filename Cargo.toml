@@ -2,7 +2,7 @@
 name = "colibri-rs"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.98"
 license = "Apache-2.0"
 description = "Runs 30B mixture-of-experts models in 4 GB of RAM, for colibri"
 publish = false
@@ -27,4 +27,8 @@ unsafe_code = "deny"
 
 [[bench]]
 name = "kernels"
+harness = false
+
+[[bench]]
+name = "disk"
 harness = false
