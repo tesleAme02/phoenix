@@ -366,6 +366,10 @@ impl Gguf {
     pub fn tensor(&self, name: &str) -> Result<&Tensor> {
         self.tensors.get(name).ok_or_else(|| bad(format!("GGUF: no {name}")))
     }
+    /// The dense tensors.
+    pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
+        self.tensors.values()
+    }
     pub fn expert(&self, layer: usize, id: usize) -> ExpertSlot {
         let p = &self.packed[layer];
         assert!(id < self.config.experts);

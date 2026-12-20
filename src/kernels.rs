@@ -140,17 +140,19 @@ impl Activations {
             v.resize(x.len() / 16, 0.0);
         }
         self.sum.resize(x.len() / 16, 0);
-        for (b, x) in x.chunks_exact(32).enumerate() {
-            let x: &[f32; 32] = x.try_into().unwrap();
-            let codes: &mut [i8; 32] = (&mut self.codes[32 * b..][..32]).try_into().unwrap();
-            let (scale, sums) = quantize(x, codes);
-            for (i, s) in sums.into_iter().enumerate() {
-                let g = 2 * b + i;
-                self.scale[g] = scale;
-                self.sum[g] = s;
-                self.offset[g] = scale * s as f32;
+        let g = cols / 16;
+        let rows = (x.par_chunks_exact(cols), self.codes.par_chunks_exact_mut(cols), self.scale.par_chunks_exact_mut(g));
+        let sums = (self.sum.par_chunks_exact_mut(g), self.offset.par_chunks_exact_mut(g));
+        (rows, sums).into_par_iter().with_min_len(8).for_each(|((x, codes, scales), (sums, offsets))| {
+            for (b, (x, codes)) in x.chunks_exact(32).zip(codes.chunks_exact_mut(32)).enumerate() {
+                let (scale, s) = quantize(x.try_into().unwrap(), codes.try_into().unwrap());
+                for (i, s) in s.into_iter().enumerate() {
+                    scales[2 * b + i] = scale;
+                    sums[2 * b + i] = s;
+                    offsets[2 * b + i] = scale * s as f32;
+                }
             }
-        }
+        });
     }
     /// The chosen rows of `src`, in order.
     pub fn gather(&mut self, src: &Activations, rows: &[u32]) {
@@ -343,18 +345,23 @@ pub fn rope(head: &mut [f32], angles: &[(f32, f32)]) {
     }
 }
 
-/// Attention of four queries over the same keys: `out` = softmax(q . k * scale) . v.
-/// `q` and `out` are 4 rows of `d`; `k` and `v` are rows of `d`; d is a multiple of 4.
-pub fn attend4(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], d: usize, scale: f32, scores: &mut Vec<f32>) {
+/// Attention of one to four queries over the same keys: `out` = softmax(q . k * scale) . v.
+/// All are rows of `d`, a multiple of 4.
+pub fn attend(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], d: usize, scale: f32) {
     let len = k.len() / d;
-    assert!(d % 4 == 0 && d > 0 && q.len() == 4 * d && out.len() == 4 * d && v.len() == k.len() && k.len() == len * d);
-    scores.clear();
-    scores.resize(4 * len, 0.0);
-    score4(scores, q, k, d, scale);
+    assert!(d > 0 && d % 4 == 0 && q.len() <= 4 * d && out.len() == q.len() && v.len() == k.len() && k.len() == len * d);
+    if q.len() < 4 * d {
+        let (mut q4, mut o4) = (q.to_vec(), vec![0.0; 4 * d]);
+        q4.resize(4 * d, 0.0);
+        attend(&mut o4, &q4, k, v, d, scale);
+        return out.copy_from_slice(&o4[..q.len()]);
+    }
+    let mut scores = vec![0.0; 4 * len];
+    score4(&mut scores, q, k, d, scale);
     for s in scores.chunks_exact_mut(len) {
         softmax(s);
     }
-    mix4(out, scores, v, d);
+    mix4(out, &scores, v, d);
 }
 
 #[cfg(not(target_arch = "aarch64"))]

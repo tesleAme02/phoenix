@@ -156,7 +156,10 @@ fn attention_matches_the_definition() {
     for len in [1, 4, 5, 11] {
         let (q, k, v) = (noise(4 * d, 1), noise(len * d, 2), noise(len * d, 3));
         let mut out = vec![9.0; 4 * d];
-        attend4(&mut out, &q, &k, &v, d, 0.5, &mut Vec::new());
+        attend(&mut out, &q, &k, &v, d, 0.5);
+        let mut two = vec![9.0; 2 * d];
+        attend(&mut two, &q[..2 * d], &k, &v, d, 0.5);
+        assert_eq!(two, out[..2 * d]);
         for h in 0..4 {
             let mut p: Vec<f32> = k.chunks(d).map(|k| dot(&q[h * d..][..d], k) * 0.5).collect();
             softmax(&mut p);
