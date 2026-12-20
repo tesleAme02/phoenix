@@ -1,0 +1,169 @@
+use colibri_rs::gguf::Kind;
+use colibri_rs::kernels::*;
+
+const KINDS: [Kind; 5] = [Kind::Q2K, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K];
+
+/// The 16 blocks of each kind and colibri's floats for them.
+fn golden() -> Vec<(Kind, Vec<u8>, Vec<f32>)> {
+    let mut b = &include_bytes!("golden/blocks.bin")[..];
+    let mut take = |n| {
+        let (a, r) = b.split_at(n);
+        b = r;
+        a.to_vec()
+    };
+    KINDS
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| {
+            assert_eq!(take(4)[0] as usize, 10 + i);
+            let w = take(16 * k.block().1);
+            (k, w, take(4 * 4096).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+        })
+        .collect()
+}
+
+fn noise(n: usize, mut x: u32) -> Vec<f32> {
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * if x % 50 == 0 { 20.0 } else { 1.0 }
+        })
+        .collect()
+}
+
+fn activations(x: &[f32], cols: usize) -> Activations {
+    let mut a = Activations::default();
+    a.set(x, cols);
+    a
+}
+
+#[test]
+fn dequantize_is_bit_exact() {
+    for (kind, w, want) in golden() {
+        let mut got = vec![0.0; want.len()];
+        dequantize(kind, &w, &mut got).unwrap();
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "{kind:?} value {i}: {g} and {w}");
+        }
+        assert!(dequantize(kind, &w[1..], &mut got).is_err());
+    }
+}
+
+#[test]
+fn simd_equals_scalar() {
+    // 4 weight rows of 4 blocks
+    for (kind, w, _) in golden() {
+        for s in [1, 2, 7, 32] {
+            let a = activations(&noise(s * 1024, 7), 1024);
+            let (mut x, mut y) = (vec![0.0; 4 * s], vec![1.0; 4 * s]);
+            rows(&mut x, &a, 0..s, &w, kind, 0);
+            rows_scalar(&mut y, &a, 0..s, &w, kind);
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&x), bits(&y), "{kind:?} with {s} rows");
+            // and a row alone gives what it gives among others
+            let mut one = vec![0.0; 4];
+            rows(&mut one, &a, s - 1..s, &w, kind, 0);
+            assert!((0..4).all(|r| one[r].to_bits() == x[r * s + s - 1].to_bits()));
+        }
+    }
+}
+
+#[test]
+fn matmul_close_to_float() {
+    for (kind, w, f) in golden() {
+        // 100 weight rows: more than a thread's share, and not a multiple of it
+        let (w, f) = (w.repeat(7), f.repeat(7));
+        let rb = kind.row_bytes(256).unwrap();
+        for s in [1, 5, 70] {
+            let x = noise(s * 256, 99);
+            // the activations as the kernel rounds them: only the kernel is measured
+            let rounded: Vec<f64> = x
+                .chunks(32)
+                .flat_map(|b| {
+                    let max = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+                    b.iter().map(move |x| (x * (127.0 / max)).round_ties_even() as f64 * (max / 127.0) as f64)
+                })
+                .collect();
+            let mut y = vec![0.0; s * 100];
+            matmul(&mut y, &activations(&x, 256), &w[..100 * rb], kind);
+            for (i, y) in y.iter().enumerate() {
+                let (x, f) = (&rounded[i / 100 * 256..][..256], &f[i % 100 * 256..][..256]);
+                let products = x.iter().zip(f).map(|(x, &f)| x * f as f64);
+                let (want, size) = products.fold((0.0, 0.0), |(a, b), p| (a + p, b + p.abs()));
+                assert!((*y as f64 - want).abs() < 1e-5 * size, "{kind:?} {s} rows, output {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gathered_rows_are_the_same_rows() {
+    let (kind, w, _) = golden().remove(1);
+    let a = activations(&noise(5 * 1024, 3), 1024);
+    let mut g = Activations::default();
+    g.gather(&a, &[4, 1]);
+    let (mut all, mut two) = (vec![0.0; 20], vec![0.0; 8]);
+    matmul(&mut all, &a, &w, kind);
+    matmul(&mut two, &g, &w, kind);
+    assert_eq!(two[..4], all[16..]);
+    assert_eq!(two[4..], all[4..8]);
+}
+
+#[test]
+fn zero_and_nan_activations() {
+    for (kind, w, _) in golden() {
+        let mut y = vec![1.0; 4];
+        matmul(&mut y, &activations(&[0.0; 1024], 1024), &w, kind);
+        assert!(y.iter().all(|&y| y == 0.0));
+        for v in [f32::NAN, f32::INFINITY, f32::MAX] {
+            matmul(&mut y, &activations(&[v; 1024], 1024), &w, kind);
+        }
+    }
+}
+
+#[test]
+fn rope_pairs_halves() {
+    let mut x = [1.0, 2.0, 3.0, 4.0];
+    let mut angles = Vec::new();
+    rope_angles(3, 4, 10_000.0, &mut angles);
+    rope(&mut x, &angles);
+    let want = [3f32.cos() - 3.0 * 3f32.sin(), 2.0 * 0.03f32.cos() - 4.0 * 0.03f32.sin(), 3.0 * 3f32.cos() + 3f32.sin()];
+    assert!(x.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{x:?}");
+}
+
+#[test]
+fn softmax_large_values() {
+    let mut x = [1000.0, 999.0, -1e9];
+    softmax(&mut x);
+    assert!((x[0] - 0.731_058_6).abs() < 1e-6 && (x[1] - 0.268_941_4).abs() < 1e-6 && x[2] < 1e-30, "{x:?}");
+}
+
+#[test]
+fn silu_is_close() {
+    for v in [-100.0f32, -3.0, -0.1, 0.0, 0.5, 8.0, 100.0] {
+        let mut g = [v];
+        silu_mul(&mut g, &[2.0]);
+        let want = 2.0 * v as f64 / (1.0 + (-v as f64).exp());
+        assert!((g[0] as f64 - want).abs() <= 1e-6 * want.abs().max(1e-6), "{v}: {} and {want}", g[0]);
+    }
+}
+
+#[test]
+fn attention_matches_the_definition() {
+    let d = 32;
+    for len in [1, 4, 5, 11] {
+        let (q, k, v) = (noise(4 * d, 1), noise(len * d, 2), noise(len * d, 3));
+        let mut out = vec![9.0; 4 * d];
+        attend4(&mut out, &q, &k, &v, d, 0.5, &mut Vec::new());
+        for h in 0..4 {
+            let mut p: Vec<f32> = k.chunks(d).map(|k| dot(&q[h * d..][..d], k) * 0.5).collect();
+            softmax(&mut p);
+            for j in 0..d {
+                let want: f32 = p.iter().zip(v.chunks(d)).map(|(p, v)| p * v[j]).sum();
+                assert!((out[h * d + j] - want).abs() < 1e-5);
+            }
+        }
+    }
+}

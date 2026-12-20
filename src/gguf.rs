@@ -320,7 +320,11 @@ impl Gguf {
                     let (cols, rows) = shape[k];
                     kinds[k] = kind(&t.name, types[3 * l + k])?;
                     parts[k] = kinds[k].row_bytes(cols).and_then(|b| b.checked_mul(rows)).unwrap_or(0);
-                    if parts[k] == 0 || kinds[k] == Kind::F32 || parts[k] as u64 != bytes[3 * l + k] || dims[6 * l + 2 * k..][..2] != [cols as u64, rows as u64] {
+                    if parts[k] == 0
+                        || kinds[k] == Kind::F32
+                        || parts[k] as u64 != bytes[3 * l + k]
+                        || dims[6 * l + 2 * k..][..2] != [cols as u64, rows as u64]
+                    {
                         return Err(bad(format!("{}: matrix {k} disagrees with the container's layout", t.name)));
                     }
                 }
@@ -336,7 +340,11 @@ impl Gguf {
                 _ => return Err(Error::Unsupported(format!("{}: {} dimensions", t.name, t.dims.len()))),
             };
             let kind = kind(&t.name, t.ty as u64)?;
-            let bytes = usize::try_from(cols).ok().and_then(|c| kind.row_bytes(c)).and_then(|b| b.checked_mul(usize::try_from(rows).ok()?)).ok_or_else(over)?;
+            let bytes = usize::try_from(cols)
+                .ok()
+                .and_then(|c| kind.row_bytes(c))
+                .and_then(|b| b.checked_mul(usize::try_from(rows).ok()?))
+                .ok_or_else(over)?;
             inside(bytes as u64)?;
             tensors.insert(t.name, Tensor { kind, rows: rows as usize, cols: cols as usize, offset, bytes });
         }
