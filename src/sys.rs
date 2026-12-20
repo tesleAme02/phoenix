@@ -2,6 +2,7 @@
 //! cache, and the process's memory.
 #![allow(unsafe_code)]
 
+use half::f16;
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -29,6 +30,16 @@ impl AlignedBuf {
             return Err(io::Error::last_os_error());
         }
         Ok(AlignedBuf { ptr: std::ptr::NonNull::new(p.cast()).expect("mmap gave null"), len })
+    }
+
+    pub fn halves(&self) -> &[f16] {
+        // SAFETY: pages are aligned for any number, and every two bytes are some f16.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len / 2) }
+    }
+
+    pub fn halves_mut(&mut self) -> &mut [f16] {
+        // SAFETY: as above, and &mut self makes it the only access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len / 2) }
     }
 }
 
@@ -79,22 +90,58 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-/// The most memory this process has used so far, in bytes.
+/// The memory this process uses now, and the most it has used so far, in bytes.
 #[cfg(target_os = "macos")]
-pub fn peak_memory() -> u64 {
+fn footprint() -> (u64, u64) {
     // SAFETY: the struct is plain integers and the call fills it.
     unsafe {
         let mut r: libc::rusage_info_v4 = std::mem::zeroed();
         libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut r).cast());
-        r.ri_lifetime_max_phys_footprint
+        (r.ri_phys_footprint, r.ri_lifetime_max_phys_footprint)
     }
 }
 
 #[cfg(target_os = "linux")]
+fn footprint() -> (u64, u64) {
+    (proc_kb("/proc/self/status", "VmRSS:").unwrap_or(0), proc_kb("/proc/self/status", "VmHWM:").unwrap_or(0))
+}
+
+/// A line of kilobytes in one of /proc's files, in bytes.
+#[cfg(target_os = "linux")]
+fn proc_kb(file: &str, name: &str) -> Option<u64> {
+    let all = std::fs::read_to_string(file).ok()?;
+    let kb: u64 = all.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+pub fn memory() -> u64 {
+    footprint().0
+}
+
 pub fn peak_memory() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let kb = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
-    kb.unwrap_or(0) * 1024
+    footprint().1
+}
+
+/// What the system can give without swapping, in bytes: free pages and those of the file cache.
+/// All of it when it cannot be told.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc points to another crate for mach_host_self
+pub fn available_memory() -> u64 {
+    // SAFETY: the struct is plain integers, and `count` tells the call its size.
+    unsafe {
+        let mut v: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = (size_of::<libc::vm_statistics64>() / size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        if libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, (&raw mut v).cast(), &mut count) != 0 {
+            return u64::MAX;
+        }
+        let free = v.free_count.saturating_sub(v.speculative_count);
+        (free as u64 + v.external_page_count as u64 + v.purgeable_count as u64) * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn available_memory() -> u64 {
+    proc_kb("/proc/meminfo", "MemAvailable:").unwrap_or(u64::MAX)
 }
 
 /// The machine's memory, in bytes.

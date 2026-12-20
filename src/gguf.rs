@@ -200,8 +200,12 @@ impl Gguf {
     /// `dir` holds gguf.json and the model it names.
     pub fn open(dir: &Path) -> Result<Gguf> {
         let manifest = dir.join("gguf.json");
-        let text = std::fs::read_to_string(&manifest)
-            .map_err(|e| bad(format!("{}: {e}. Import the model with: coli import <model.gguf> --mode copy", manifest.display())))?;
+        let text = std::fs::read_to_string(&manifest).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}. Import the model with: coli import <model.gguf> <directory> --mode copy", manifest.display()),
+            )
+        })?;
         let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(format!("{}: {e}", manifest.display())))?;
         if j["mode"] != "copy" {
             return Err(Error::Unsupported(format!(

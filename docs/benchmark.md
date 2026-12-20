@@ -19,6 +19,21 @@ Peak memory: C 2.47 GB, and 2.85 after the long prompt; Rust 2.35 and 2.48.
 **Not a 4 GB machine.** The process stayed under its limit, but the system around it had 8 GB.
 x86, other disks and other models were not measured.
 
+## Behind colibri's server
+
+`coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated
+runs. C had 18 experts a layer (`--cap 18`) and Rust the 22 that fit in 2.8 GB, so it also used more
+memory: 2.69 GB against 2.48. The file cache was not emptied.
+
+| Prompt | C, tok/s | Rust, tok/s | Gain | Whole answer |
+|---|---|---|---|---|
+| code | 3.25 3.20 3.04 | 8.08 7.58 7.44 | 2.4x | 35.9 s, 15.4 s |
+| translation | 3.49 3.39 3.33 | 9.91 9.20 9.16 | 2.7x | 34.2 s, 12.5 s |
+
+Since then the engine leaves 30 MiB more for its work, which is 21 experts a layer. A 2291-token
+prompt, its second turn and a new conversation, twice over: 2.78 GB at most. The second turn started
+to answer in 1.4 s, the first in 60 to 63 s.
+
 ## Same answers?
 
 The chat and long-prompt texts are identical to C's. Fed the same tokens, the two engines chose

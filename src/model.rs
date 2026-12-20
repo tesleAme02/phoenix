@@ -7,7 +7,7 @@ use crate::kernels::{self as k, Activations};
 use crate::reader::{self, Reader};
 use crate::sys::{self, AlignedBuf};
 use crate::{Error, Result};
-use half::{f16, slice::HalfFloatSliceExt};
+use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::fs::File;
 use std::path::Path;
@@ -19,7 +19,7 @@ const KV_STEP: usize = 256;
 /// about 70 KB more a token.
 const CHUNK: usize = 1024;
 /// Code, tokenizer and the buffers of a chunk.
-const SCRATCH: u64 = 200 << 20;
+const SCRATCH: u64 = 230 << 20;
 const READ_THREADS: usize = 4;
 
 struct Weight {
@@ -52,9 +52,9 @@ struct Layer {
     out: Weight,
     ffn_norm: Vec<f32>,
     router: Vec<f32>,
-    /// Blocks of KV_STEP positions of keys, and of values: [position][kv head][head_dim]
-    keys: Vec<Vec<f16>>,
-    values: Vec<Vec<f16>>,
+    /// Blocks of KV_STEP positions of keys, and of values: f16 [position][kv head][head_dim]
+    keys: Vec<AlignedBuf>,
+    values: Vec<AlignedBuf>,
 }
 
 pub struct Model {
@@ -84,7 +84,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         // what a 4 GB machine can spare its engine; a bigger one has more to give
-        let ram = sys::physical_memory().saturating_sub(1_200_000_000);
+        let ram = sys::physical_memory().saturating_sub(1_200_000_000).min(sys::available_memory());
         Options { ram, context: 4096, chunk: CHUNK, threads: sys::fast_cores() }
     }
 }
@@ -141,7 +141,7 @@ impl Model {
         if slots(kv_bytes(&c, context)) < c.top_k as u64 {
             let need = dense + SCRATCH + kv_bytes(&c, context) + (c.top_k * c.layers * gguf.slot_bytes()) as u64;
             return Err(Error::OutOfMemory(format!(
-                "this model needs {:.2} GB with a context of {context} tokens, and may use {:.2}",
+                "this model needs {:.2} GB with a context of {context} tokens, and may use {:.2}. --ram gives it more",
                 gb(need),
                 gb(o.ram)
             )));
@@ -191,6 +191,26 @@ impl Model {
         self.cache.stats()
     }
 
+    /// The tokens computed at once.
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+    /// A moment, for `used_since`.
+    pub fn clock(&self) -> u64 {
+        self.cache.clock()
+    }
+    /// Which experts were used after `clock`, a layer after another.
+    pub fn used_since(&self, clock: u64) -> Vec<bool> {
+        self.every_expert(|l, e| self.cache.used_since(l, e, clock))
+    }
+    /// Which experts are in memory, a layer after another.
+    pub fn held(&self) -> Vec<bool> {
+        self.every_expert(|l, e| self.cache.holds(l, e))
+    }
+    fn every_expert(&self, f: impl Fn(usize, usize) -> bool) -> Vec<bool> {
+        (0..self.c.layers * self.c.experts).map(|i| f(i / self.c.experts, i % self.c.experts)).collect()
+    }
+
     /// Continues the conversation's first `pos` tokens with `ids`. The scores of the next token,
     /// or None if `stop` said so; the first `pos` positions are still good then, and after an error.
     pub fn forward(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
@@ -200,7 +220,7 @@ impl Model {
         if ids.is_empty() || pos + ids.len() > self.context {
             return Err(Error::Format(format!("{} tokens after {pos} do not fit a context of {}", ids.len(), self.context)));
         }
-        self.reserve(pos + ids.len());
+        self.reserve(pos + ids.len())?;
         self.pool.clone().install(|| {
             let mut last = None;
             for (i, part) in ids.chunks(self.chunk).enumerate() {
@@ -211,21 +231,28 @@ impl Model {
         })
     }
 
-    /// Room for `len` positions, taken from the experts when there is no other.
-    fn reserve(&mut self, len: usize) {
-        let c = &self.c;
-        while self.layers[0].keys.len() * KV_STEP < len {
-            let kv = kv_bytes(c, (self.layers[0].keys.len() + 1) * KV_STEP);
-            let slots = self.budget.saturating_sub(kv) as usize / (self.gguf.slot_bytes() * c.layers);
-            if slots < self.cache.slots() {
-                self.cache.shrink(slots.max(1));
-            }
-            for l in &mut self.layers {
-                for b in [&mut l.keys, &mut l.values] {
-                    b.push(vec![f16::ZERO; KV_STEP * c.kv_heads * c.head_dim]);
+    /// Room for `len` positions and no more: the experts have the rest of the memory.
+    fn reserve(&mut self, len: usize) -> Result<()> {
+        let (c, steps) = (&self.c, len.div_ceil(KV_STEP));
+        let held = self.layers[0].keys.len();
+        let slots = self.budget.saturating_sub(kv_bytes(c, len)) as usize / (self.gguf.slot_bytes() * c.layers);
+        let slots = slots.clamp(1, c.experts);
+        if steps > held && slots != self.cache.slots() {
+            self.cache.resize(slots);
+        }
+        for l in &mut self.layers {
+            for b in [&mut l.keys, &mut l.values] {
+                b.truncate(steps);
+                while b.len() < steps {
+                    let buf = AlignedBuf::new(KV_STEP * c.kv_heads * c.head_dim * 2);
+                    b.push(buf.map_err(|e| Error::OutOfMemory(format!("the conversation: {e}")))?);
                 }
             }
         }
+        if steps < held && slots != self.cache.slots() {
+            self.cache.resize(slots);
+        }
+        Ok(())
     }
 
     fn logits(&self, mut x: Vec<f32>) -> Vec<f32> {
@@ -278,16 +305,16 @@ impl Model {
         heads(&mut key, c.kv_heads, &layer.k_norm);
         for s in 0..rows {
             let (b, at) = ((pos + s) / KV_STEP, (pos + s) % KV_STEP * kv);
-            layer.keys[b][at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
-            layer.values[b][at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
+            layer.keys[b].halves_mut()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
+            layer.values[b].halves_mut()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
         }
         // the conversation so far as floats, a head's positions together
         let len = pos + rows;
-        let history = |blocks: &[Vec<f16>]| {
+        let history = |blocks: &[AlignedBuf]| {
             let mut f = vec![0.0; len * kv];
             f.par_chunks_exact_mut(len * hd).enumerate().for_each(|(h, f)| {
                 for (t, f) in f.chunks_exact_mut(hd).enumerate() {
-                    blocks[t / KV_STEP][t % KV_STEP * kv + h * hd..][..hd].convert_to_f32_slice(f);
+                    blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd].convert_to_f32_slice(f);
                 }
             });
             f

@@ -81,7 +81,7 @@ fn shrink_keeps_the_most_used() {
     let mut c = cache(&fixture(), 4);
     run(&mut c, 0, &[0, 1, 2, 3]);
     run(&mut c, 0, &[2]);
-    c.shrink(1);
+    c.resize(1);
     assert!(c.slots() == 1 && c.holds(0, 2) && !c.holds(0, 3));
     run(&mut c, 0, &[0, 1]);
 }

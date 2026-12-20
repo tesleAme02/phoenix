@@ -38,8 +38,8 @@ fn max_difference(a: &[f32], b: &[f32]) -> f32 {
 
 /// The least memory the fixture runs in.
 fn least_ram() -> u64 {
-    (200 << 20)
-        + (0..).map(|i| i * 10_000).find(|&r| Model::load(&fixture(), &Options { ram: (200 << 20) + r, ..options() }).is_ok()).unwrap()
+    (230 << 20)
+        + (0..).map(|i| i * 10_000).find(|&r| Model::load(&fixture(), &Options { ram: (230 << 20) + r, ..options() }).is_ok()).unwrap()
 }
 
 #[test]
@@ -79,6 +79,10 @@ fn a_long_conversation_takes_memory_from_the_experts() {
     let ids: Vec<u32> = (0..600).map(|i| i * 37 % 500).collect();
     let long = go(&mut m, &ids, 0);
     assert!(m.slots() < before && m.slots() >= 2, "{before} then {}", m.slots());
+    // and the next one gives it back
+    let during = m.slots();
+    assert_eq!(go(&mut m, &PROMPT, 0), go(&mut model(options()), &PROMPT, 0));
+    assert!(m.slots() > during, "{during} then {}", m.slots());
     let mut m = model(Options { chunk: 100, ..options() });
     assert_eq!(go(&mut m, &ids, 0), long);
 }

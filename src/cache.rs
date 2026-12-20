@@ -70,6 +70,16 @@ impl Cache {
         self.layers[0].slots.len()
     }
 
+    /// A moment, for `used_since`.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Whether the expert was asked for after `clock`.
+    pub fn used_since(&self, layer: usize, id: usize, clock: u64) -> bool {
+        self.layers[layer].uses[id].at > clock
+    }
+
     /// Whether the expert is in memory.
     pub fn holds(&self, layer: usize, id: usize) -> bool {
         self.layers[layer].slots.iter().any(|s| matches!(s, State::Ready(e, _) if *e == id))
@@ -174,8 +184,8 @@ impl Cache {
         d.result
     }
 
-    /// Leaves `slots` a layer, the most used, and gives back the memory of the others.
-    pub fn shrink(&mut self, slots: usize) {
+    /// Makes it `slots` a layer. Fewer keep the most used and give back the memory of the others.
+    pub fn resize(&mut self, slots: usize) {
         assert!(slots > 0 && self.reading == 0);
         for l in 0..self.layers.len() {
             let mut all = std::mem::take(&mut self.layers[l].slots);
@@ -184,7 +194,7 @@ impl Cache {
                 _ => f64::MIN,
             };
             all.sort_by(|a, b| score(b).total_cmp(&score(a)));
-            all.truncate(slots);
+            all.resize_with(slots, || State::Empty(None));
             self.layers[l].slots = all;
         }
     }
