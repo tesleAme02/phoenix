@@ -41,7 +41,26 @@ the same next token 190 times of 192; the other two were near ties. The last flo
 at a rounding tie the int8 activations turn that into a score difference of 0.1 to 0.3 rms, like
 the one between the C engine and its own float reference (`GQ_EXACT=1`).
 
-## Where a token goes (code prompt, 146 ms)
+## Reading ahead
 
-88 ms waiting for the disk (226 MB, 65.5 % of experts already in memory) and 58 ms computing.
-The disk is now the larger part: reading ahead is the next thing to try.
+While a layer computes, the experts the next one will likely choose are read: the next layer's
+router is applied to the state it has so far. Over 96 tokens, what this finds of the reads each
+layer needs is 80 % (code), 78 % (chat) and 81 % (translation), and 79, 76 and 82 % of the reads it
+starts are right.
+
+Three alternated runs, but the last row's, which are not alternated; `--ram 2.8`, 96 tokens (48 in the
+last row). The texts are identical.
+
+| Prompt | Before, tok/s | After, tok/s | Gain between medians |
+|---|---|---|---|
+| code | 6.81 7.34 7.36 | 9.69 10.17 9.57 | 32 % |
+| chat | 10.04 10.14 10.04 | 12.96 12.49 12.50 | 25 % |
+| translation | 8.60 8.28 8.61 | 11.05 10.85 11.58 | 28 % |
+| after 2291 tokens | 5.86 5.76 | 7.14 7.54 7.72 | 30 % |
+
+A token reads 225 MB instead of 200 (code) and waits 39 ms for the disk instead of 72. One earlier
+run of the long prompt gave 4.43 tok/s: its computing took twice as long, so the machine was slowed.
+Peak memory: 2.59 GB, and 2.74 after the long prompt, with 40 MiB more set aside than "before".
+
+Tried and left out: more or fewer experts than a layer uses (4, 6, 10, 12: slower), two layers ahead
+(within the noise), 1, 3, 4 and 6 read threads (2 is the best), 3 to 8 compute threads (no gain over 4).

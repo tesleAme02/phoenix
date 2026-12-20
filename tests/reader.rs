@@ -50,3 +50,17 @@ fn drop_joins_threads() {
     // the threads are gone, and with them every sender
     assert!(rx.iter().count() <= 50);
 }
+
+#[test]
+fn cancel_takes_back_what_has_not_started() {
+    let (tx, rx) = channel();
+    let r = Reader::new(&fixture().join("model.colibri.gguf"), 1).unwrap();
+    for i in 0..100 {
+        r.submit(i, 0, AlignedBuf::new(1 << 20).unwrap(), 1 << 20, &tx);
+    }
+    let gone: Vec<u64> = r.cancel(|tag| tag % 2 == 0).into_iter().map(|g| g.0).collect();
+    assert!(gone.iter().all(|t| t % 2 == 1) && gone.len() > 10);
+    let mut all: Vec<u64> = (0..100 - gone.len()).map(|_| rx.recv().unwrap().tag).chain(gone).collect();
+    all.sort();
+    assert!(all.into_iter().eq(0..100));
+}

@@ -57,6 +57,14 @@ impl Reader {
         self.queue.0.lock().unwrap_or_else(PoisonError::into_inner).jobs.push_back(Job { tag, offset, buf, len, done: done.clone() });
         self.queue.1.notify_one();
     }
+
+    /// Takes back the reads that have not started, but those `keep` says: their tags and buffers.
+    pub fn cancel(&self, keep: impl Fn(u64) -> bool) -> Vec<(u64, AlignedBuf)> {
+        let mut q = self.queue.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (kept, gone): (VecDeque<Job>, VecDeque<Job>) = q.jobs.drain(..).partition(|j| keep(j.tag));
+        q.jobs = kept;
+        gone.into_iter().map(|j| (j.tag, j.buf)).collect()
+    }
 }
 
 impl Drop for Reader {

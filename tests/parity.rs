@@ -38,8 +38,8 @@ fn max_difference(a: &[f32], b: &[f32]) -> f32 {
 
 /// The least memory the fixture runs in.
 fn least_ram() -> u64 {
-    (230 << 20)
-        + (0..).map(|i| i * 10_000).find(|&r| Model::load(&fixture(), &Options { ram: (230 << 20) + r, ..options() }).is_ok()).unwrap()
+    (270 << 20)
+        + (0..).map(|i| i * 10_000).find(|&r| Model::load(&fixture(), &Options { ram: (270 << 20) + r, ..options() }).is_ok()).unwrap()
 }
 
 #[test]

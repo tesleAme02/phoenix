@@ -93,7 +93,21 @@ impl Cache {
 
     /// Hands every expert of `ids` (no repeats) to `compute`, as (index in `ids`, bytes), in
     /// batches: what is in memory first, while the rest is read, then each read as it ends.
-    pub fn run(&mut self, layer: usize, ids: &[usize], mut compute: impl FnMut(&[(usize, &[u8])])) -> Result<()> {
+    /// `guess` is a layer and those of its experts that will likely be asked for next: they are
+    /// read when the disk has nothing else to do.
+    pub fn run(
+        &mut self,
+        layer: usize,
+        ids: &[usize],
+        mut guess: Option<(usize, &[usize])>,
+        mut compute: impl FnMut(&[(usize, &[u8])]),
+    ) -> Result<()> {
+        // what was guessed wrong and is not being read yet would only be in the way
+        self.cancel(|l, id| l == layer && ids.contains(&id));
+        while let Ok(d) = self.rx.try_recv() {
+            // a guess that failed fails again if it is needed
+            let _ = self.arrived(d);
+        }
         for &id in ids {
             self.clock += 1;
             let score = self.score(layer, id) + 1.0;
@@ -104,17 +118,19 @@ impl Cache {
             }
         }
         let mut left: Vec<usize> = (0..ids.len()).collect();
-        let mut failed = None;
         loop {
+            let mut all = true;
             for &i in &left {
-                if failed.is_some() {
+                all = self.fetch(layer, ids[i], |id| left.iter().any(|&i| ids[i] == id))?;
+                if !all {
                     break;
                 }
-                match self.fetch(layer, ids[i], |id| left.iter().any(|&i| ids[i] == id)) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    // what is being read must still come back
-                    Err(e) => failed = Some(e),
+            }
+            if let Some((layer, ids)) = guess.take_if(|_| all) {
+                for &id in ids {
+                    if !self.fetch(layer, id, |id| ids.contains(&id))? {
+                        break;
+                    }
                 }
             }
             let ready: Vec<(usize, &[u8])> = left
@@ -126,26 +142,40 @@ impl Cache {
                     })
                 })
                 .collect();
-            if !ready.is_empty() && failed.is_none() {
+            let mut next = None;
+            if !ready.is_empty() {
                 compute(&ready);
                 let done: Vec<usize> = ready.iter().map(|r| r.0).collect();
                 left.retain(|i| !done.contains(i));
-                while let Ok(d) = self.rx.try_recv() {
-                    failed = failed.or(self.arrived(d).err());
+            } else if left.is_empty() {
+                return Ok(());
+            } else {
+                let t = Instant::now();
+                next = Some(self.rx.recv().expect("the cache holds a sender"));
+                self.stats.wait += t.elapsed();
+            }
+            while let Some(d) = next.take().or_else(|| self.rx.try_recv().ok()) {
+                match self.arrived(d) {
+                    // what else is being read comes back in the next run
+                    Err((l, e)) if l == layer => return Err(e),
+                    _ => {}
                 }
-                continue;
             }
-            if self.reading == 0 {
-                break;
-            }
-            let t = Instant::now();
-            let d = self.rx.recv().expect("the cache holds a sender");
-            self.stats.wait += t.elapsed();
-            failed = failed.or(self.arrived(d).err());
         }
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(()),
+    }
+
+    /// Forgets the guesses that are not being read yet, but those `keep` says.
+    fn cancel(&mut self, keep: impl Fn(usize, usize) -> bool) {
+        let layers = &self.layers;
+        let gone = self.reader.cancel(|tag| {
+            let (l, i) = place(tag);
+            matches!(layers[l].slots[i], State::Reading(id) if keep(l, id))
+        });
+        for (tag, buf) in gone {
+            let (l, i) = place(tag);
+            self.layers[l].slots[i] = State::Empty(Some(buf));
+            self.reading -= 1;
+            self.stats.bytes -= self.gguf.expert(l, 0).bytes as u64;
         }
     }
 
@@ -170,23 +200,30 @@ impl Cache {
         };
         let e = self.gguf.expert(layer, id);
         self.layers[layer].slots[i] = State::Reading(id);
-        self.reader.submit((layer as u64) << 32 | i as u64, e.offset, buf, e.bytes, &self.tx);
+        self.reader.submit(tag(layer, i), e.offset, buf, e.bytes, &self.tx);
         self.reading += 1;
         self.stats.bytes += e.bytes as u64;
         Ok(true)
     }
 
-    fn arrived(&mut self, d: Done) -> Result<()> {
+    /// An error comes with the layer it was for.
+    fn arrived(&mut self, d: Done) -> std::result::Result<(), (usize, Error)> {
         self.reading -= 1;
-        let slot = &mut self.layers[(d.tag >> 32) as usize].slots[d.tag as u32 as usize];
+        let (layer, i) = place(d.tag);
+        let slot = &mut self.layers[layer].slots[i];
         let State::Reading(id) = *slot else { unreachable!("a read for a slot that asked for none") };
         *slot = if d.result.is_ok() { State::Ready(id, d.buf) } else { State::Empty(Some(d.buf)) };
-        d.result
+        d.result.map_err(|e| (layer, e))
     }
 
     /// Makes it `slots` a layer. Fewer keep the most used and give back the memory of the others.
     pub fn resize(&mut self, slots: usize) {
-        assert!(slots > 0 && self.reading == 0);
+        assert!(slots > 0);
+        self.cancel(|_, _| false);
+        while self.reading > 0 {
+            let d = self.rx.recv().expect("the cache holds a sender");
+            let _ = self.arrived(d);
+        }
         for l in 0..self.layers.len() {
             let mut all = std::mem::take(&mut self.layers[l].slots);
             let score = |s: &State| match s {
@@ -198,4 +235,13 @@ impl Cache {
             self.layers[l].slots = all;
         }
     }
+}
+
+/// Where a read goes, as the reader carries it.
+fn tag(layer: usize, slot: usize) -> u64 {
+    (layer as u64) << 32 | slot as u64
+}
+
+fn place(tag: u64) -> (usize, usize) {
+    ((tag >> 32) as usize, tag as u32 as usize)
 }

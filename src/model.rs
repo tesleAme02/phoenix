@@ -19,8 +19,9 @@ const KV_STEP: usize = 256;
 /// about 70 KB more a token.
 const CHUNK: usize = 1024;
 /// Code, tokenizer and the buffers of a chunk.
-const SCRATCH: u64 = 230 << 20;
-const READ_THREADS: usize = 4;
+const SCRATCH: u64 = 270 << 20;
+/// Two fill the M1's disk. With more, what was guessed wrong slows what is needed.
+const READ_THREADS: usize = 2;
 
 struct Weight {
     kind: Kind,
@@ -333,6 +334,18 @@ impl Model {
         layer.out.mul(&o)
     }
 
+    /// The experts that layer `l` will likely choose, judged by the state `x` before the layer
+    /// under it is done. Each layer adds little: four in five of the reads this starts are right.
+    fn guess(&self, l: usize, x: &[f32]) -> Option<(usize, Vec<usize>)> {
+        let layer = self.layers.get(l)?;
+        // a prompt uses most experts, and its time goes in computing
+        if x.len() > self.c.hidden {
+            return None;
+        }
+        let top = route(&normed(x, &layer.ffn_norm, self.c.eps), &layer.router, &self.c);
+        Some((l, top.iter().map(|r| r.0).collect()))
+    }
+
     /// x += the experts' outputs for `h`, which `a` holds too.
     fn experts(&mut self, l: usize, h: &[f32], a: &Activations, x: &mut [f32]) -> Result<()> {
         let (c, router) = (&self.c, &self.layers[l].router);
@@ -350,7 +363,8 @@ impl Model {
         let slot = self.gguf.expert(l, 0);
         // added in the experts' order, whatever order the disk gives them in: floats care
         let (mut outs, mut next) = (vec![None; ids.len()], 0);
-        self.cache.run(l, &ids, |batch| {
+        let guess = self.guess(l + 1, x);
+        self.cache.run(l, &ids, guess.as_ref().map(|(l, ids)| (*l, &ids[..])), |batch| {
             let done: Vec<(usize, Vec<f32>)> = batch.par_iter().map(|&(i, w)| (i, expert(w, &slot, a, &rows[ids[i]].0, c))).collect();
             for (i, y) in done {
                 outs[i] = Some(y);
