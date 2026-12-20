@@ -1,0 +1,8 @@
+{
+ "format": "colibri-gguf-v1",
+ "gguf": "model.colibri.gguf",
+ "mode": "copy",
+ "arch": "qwen3moe",
+ "parts": 1,
+ "size": 1511424
+}
