@@ -1,9 +1,7 @@
 use phoenix::gguf::Kind;
 use phoenix::kernels::*;
 
-const KINDS: [Kind; 5] = [Kind::Q2K, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K];
-
-/// The 16 blocks of each kind and colibri's floats for them.
+/// 4096 values of each kind, and colibri's floats for them.
 fn golden() -> Vec<(Kind, Vec<u8>, Vec<f32>)> {
     let mut b = &include_bytes!("golden/blocks.bin")[..];
     let mut take = |n| {
@@ -11,12 +9,11 @@ fn golden() -> Vec<(Kind, Vec<u8>, Vec<f32>)> {
         b = r;
         a.to_vec()
     };
-    KINDS
+    Kind::ALL
         .iter()
-        .enumerate()
-        .map(|(i, &k)| {
-            assert_eq!(take(4)[0] as usize, 10 + i);
-            let w = take(16 * k.block().1);
+        .map(|&(id, k)| {
+            assert_eq!(take(4), id.to_le_bytes());
+            let w = take(k.row_bytes(4096).unwrap());
             (k, w, take(4 * 4096).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
         })
         .collect()
@@ -53,7 +50,7 @@ fn dequantize_is_bit_exact() {
 
 #[test]
 fn simd_equals_scalar() {
-    // 4 weight rows of 4 blocks
+    // 4 weight rows
     for (kind, w, _) in golden() {
         for s in [1, 2, 7, 32] {
             let a = activations(&noise(s * 1024, 7), 1024);
@@ -67,6 +64,14 @@ fn simd_equals_scalar() {
             rows(&mut one, &a, s - 1..s, &w, kind, 0);
             assert!((0..4).all(|r| one[r].to_bits() == x[r * s + s - 1].to_bits()));
         }
+        // rows that end in the middle of 256 values
+        let cols = 256 + kind.block().0.max(32) % 256;
+        let (n, w) = (4096 / cols, &w[..4096 / cols * kind.row_bytes(cols).unwrap()]);
+        let a = activations(&noise(3 * cols, 8), cols);
+        let (mut x, mut y) = (vec![0.0; 3 * n], vec![0.0; 3 * n]);
+        rows(&mut x, &a, 0..3, w, kind, 0);
+        rows_scalar(&mut y, &a, 0..3, w, kind);
+        assert!(x == y, "{kind:?} with rows of {cols}");
     }
 }
 
@@ -75,6 +80,7 @@ fn matmul_close_to_float() {
     for (kind, w, f) in golden() {
         // 100 weight rows: more than a thread's share, and not a multiple of it
         let (w, f) = (w.repeat(7), f.repeat(7));
+        let near = if kind.is_float() { 1e-4 } else { 1e-5 };
         let rb = kind.row_bytes(256).unwrap();
         for s in [1, 5, 70] {
             let x = noise(s * 256, 99);
@@ -92,7 +98,7 @@ fn matmul_close_to_float() {
                 let (x, f) = (&rounded[i / 100 * 256..][..256], &f[i % 100 * 256..][..256]);
                 let products = x.iter().zip(f).map(|(x, &f)| x * f as f64);
                 let (want, size) = products.fold((0.0, 0.0), |(a, b), p| (a + p, b + p.abs()));
-                assert!((*y as f64 - want).abs() < 1e-5 * size, "{kind:?} {s} rows, output {i}");
+                assert!((*y as f64 - want).abs() < near * size, "{kind:?} {s} rows, output {i}");
             }
         }
     }
@@ -100,7 +106,7 @@ fn matmul_close_to_float() {
 
 #[test]
 fn gathered_rows_are_the_same_rows() {
-    let (kind, w, _) = golden().remove(1);
+    let (kind, w, _) = golden().remove(8);
     let a = activations(&noise(5 * 1024, 3), 1024);
     let mut g = Activations::default();
     g.gather(&a, &[4, 1]);

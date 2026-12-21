@@ -5,11 +5,20 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+  # without AVX2 everything goes through the portable code
+  old-x86:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Ctarget-cpu=x86-64-v2
+    steps:
+      - uses: actions/checkout@v4
       - run: cargo test

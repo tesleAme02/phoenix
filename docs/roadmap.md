@@ -35,8 +35,16 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    2,62 GB con `--ram 2.8`.
    **Aparte, para la fase 6:** `/metrics`, `/experts`, `/profile` y `/power` (paneles web),
    `/v1/systemone`, resumen automático de conversaciones largas y probabilidades por token.
-2. **Núcleo común y x86.** AVX2, Linux y Windows; todos los formatos GGUF (Q2 a Q8, IQ, ternarios).
+2. 🔶 **Núcleo común y x86.** AVX2, Linux y Windows; todos los formatos GGUF (Q2 a Q8, IQ, ternarios).
    Prueba: CI en los tres sistemas y una ejecución en 4 GB reales.
+   **Hecho (2026-12-20):** 28 formatos, idénticos bit a bit a colibri; los 83 tests pasan en Linux
+   ARM y en Linux x86 con AVX2 (emulado, en Docker); Windows compila. `Q4_K` calcula 2,5 veces más
+   rápido que antes en un hilo del M1.
+   **Falta:** ejecutar la CI (el repositorio no está en GitHub), medir en un x86 de verdad, y
+   repetir la prueba de 4 GB. La que se hizo en Docker no vale para la velocidad: el Mac tenía
+   otros programas y la máquina virtual acabó en el disco. Sí mostró que con un límite estricto de
+   2,9 GB el proceso se queda en 2,47 GB y el sistema no lo mata.
+   Quedan fuera `MXFP8` y `F8_E4M3`: solo los usan las tablas de DeepSeek y Hy4 (fase 5).
 3. **Familias que caben en equipos normales.** Resto de Qwen3.6 (con visión), OLMoE, Inkling-2-Mini,
    Flint, Bonsai. Prueba: los mismos logits que el motor C en su modelo diminuto, y uno real.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.

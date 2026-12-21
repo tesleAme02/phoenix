@@ -83,6 +83,10 @@ impl Args {
 }
 
 fn main() {
+    if let Some(why) = phoenix::sys::unfit() {
+        eprintln!("phoenix: {why}");
+        std::process::exit(1);
+    }
     // colibri starts its engines with a cache size as their only argument
     let served = std::env::var("SERVE").is_ok_and(|v| v == "1");
     let command = std::env::args().nth(1).unwrap_or_default();

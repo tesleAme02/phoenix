@@ -8,6 +8,19 @@ use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::ERROR_HANDLE_EOF,
+    Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, GetDiskFreeSpaceExW},
+    System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
+    System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree},
+    System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+    System::SystemInformation::{
+        GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, MEMORYSTATUSEX, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    },
+    System::Threading::GetCurrentProcess,
+};
 
 /// Zeroed pages straight from the system. Untouched pages cost nothing and dropping it returns
 /// them at once, which an allocator does not promise.
@@ -24,10 +37,18 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     pub fn new(len: usize) -> io::Result<AlignedBuf> {
         assert!(len > 0);
+        #[cfg(windows)]
+        // SAFETY: new pages touch no existing memory.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         // SAFETY: a new anonymous mapping touches no existing memory.
+        #[cfg(unix)]
         let p =
             unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-        if p == libc::MAP_FAILED {
+        #[cfg(windows)]
+        let failed = p.is_null();
+        #[cfg(unix)]
+        let failed = p == libc::MAP_FAILED;
+        if failed {
             return Err(io::Error::last_os_error());
         }
         Ok(AlignedBuf { ptr: std::ptr::NonNull::new(p.cast()).expect("mmap gave null"), len })
@@ -46,8 +67,16 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        // SAFETY: the mapping `new` made, unmapped once.
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+        // SAFETY: the pages that `new` took, given back once.
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.len)
+        };
+        #[cfg(windows)]
+        // SAFETY: as above.
+        unsafe {
+            VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE)
+        };
     }
 }
 
@@ -91,6 +120,24 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+#[cfg(windows)]
+pub fn open_direct(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    File::options().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)
+}
+
+/// Reads at a place of the file. Direct reads want whole blocks.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buf, offset);
+    #[cfg(windows)]
+    match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+        // the end of the file, which is no error elsewhere
+        Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
+        r => r,
+    }
+}
+
 /// The memory this process uses now, and the most it has used so far, in bytes.
 #[cfg(target_os = "macos")]
 fn footprint() -> (u64, u64) {
@@ -105,6 +152,39 @@ fn footprint() -> (u64, u64) {
 #[cfg(target_os = "linux")]
 fn footprint() -> (u64, u64) {
     (proc_kb("/proc/self/status", "VmRSS:").unwrap_or(0), proc_kb("/proc/self/status", "VmHWM:").unwrap_or(0))
+}
+
+#[cfg(windows)]
+fn footprint() -> (u64, u64) {
+    // SAFETY: the struct is plain integers and the call fills it, given its size.
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) == 0 {
+            return (0, 0);
+        }
+        // what it holds for itself; the working set leaves out what was swapped
+        (c.PagefileUsage as u64, c.PeakPagefileUsage as u64)
+    }
+}
+
+/// The memory of the container this runs in: its limit, and what is left of it. None without one.
+#[cfg(target_os = "linux")]
+fn container() -> Option<(u64, u64)> {
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = group.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).ok()?.trim().parse::<u64>().ok();
+    // the limits of the groups around it count too
+    let root = Path::new("/sys/fs/cgroup");
+    let own = root.join(own);
+    let all = own.ancestors().take_while(|p| p.starts_with(root)).filter_map(|p| {
+        let max = read(p, "memory.max")?;
+        // files in the cache are given back when others need the room
+        let files = std::fs::read_to_string(p.join("memory.stat")).ok();
+        let files = files.as_ref().and_then(|s| s.lines().find_map(|l| l.strip_prefix("inactive_file "))).and_then(|v| v.parse().ok());
+        Some((max, max.saturating_sub(read(p, "memory.current")?.saturating_sub(files.unwrap_or(0)))))
+    });
+    all.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
 }
 
 /// A line of kilobytes in one of /proc's files, in bytes.
@@ -142,10 +222,38 @@ pub fn available_memory() -> u64 {
 
 #[cfg(target_os = "linux")]
 pub fn available_memory() -> u64 {
-    proc_kb("/proc/meminfo", "MemAvailable:").unwrap_or(u64::MAX)
+    let all = proc_kb("/proc/meminfo", "MemAvailable:").unwrap_or(u64::MAX);
+    container().map_or(all, |c| all.min(c.1))
+}
+
+#[cfg(windows)]
+pub fn available_memory() -> u64 {
+    memory_status().map_or(u64::MAX, |m| m.ullAvailPhys)
+}
+
+#[cfg(windows)]
+fn memory_status() -> Option<MEMORYSTATUSEX> {
+    // SAFETY: the struct is plain integers and the call fills it, given its size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m)
+    }
 }
 
 /// The free bytes of the disk that holds `path`, or None when it cannot be told.
+#[cfg(windows)]
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: the path ends in a zero, and the call may leave out the other two results.
+    let r = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (r != 0).then_some(free)
+}
+
+/// The free bytes of the disk that holds `path`, or None when it cannot be told.
+#[cfg(unix)]
 pub fn free_space(path: &Path) -> Option<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: the path is a C string, and the struct is plain integers that the call fills.
@@ -155,27 +263,86 @@ pub fn free_space(path: &Path) -> Option<u64> {
     }
 }
 
-/// The machine's memory, in bytes.
+/// The machine's memory, or the container's, in bytes.
 pub fn physical_memory() -> u64 {
-    // SAFETY: sysconf only reads settings.
-    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
-    pages.max(0) as u64 * size.max(0) as u64
+    #[cfg(windows)]
+    return memory_status().map_or(0, |m| m.ullTotalPhys);
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf only reads settings.
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        let all = pages.max(0) as u64 * size.max(0) as u64;
+        #[cfg(target_os = "linux")]
+        let all = container().map_or(all, |c| all.min(c.0));
+        all
+    }
 }
 
-/// The fast cores: a slow one makes the others wait for its share.
+/// The fast cores, each once: a slow one makes the others wait for its share, and two threads on
+/// one have only its arithmetic to share.
 pub fn fast_cores() -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get());
-    #[cfg(target_os = "macos")]
-    {
-        let (mut n, mut size) = (0i32, size_of::<i32>());
-        // SAFETY: the name is a C string and the result fits in `n`, whose size is given.
-        let r =
-            unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &mut size, std::ptr::null_mut(), 0) };
-        if r == 0 && n > 0 {
-            return all.min(n as usize);
+    cores().map_or(all, |n| n.clamp(1, all))
+}
+
+#[cfg(target_os = "macos")]
+fn cores() -> Option<usize> {
+    let (mut n, mut size) = (0i32, size_of::<i32>());
+    // SAFETY: the name is a C string and the result fits in `n`, whose size is given.
+    let r = unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &mut size, std::ptr::null_mut(), 0) };
+    (r == 0 && n > 0).then_some(n as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn cores() -> Option<usize> {
+    let mut found = std::collections::BTreeMap::new();
+    for dir in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+        // threads of the same core name the same list
+        if let Some(core) = read("topology/thread_siblings_list") {
+            found.insert(core, read("cpufreq/cpuinfo_max_freq").and_then(|f| f.trim().parse::<u64>().ok()).unwrap_or(0));
         }
     }
-    all
+    let most = *found.values().max()?;
+    // the small cores of a mixed processor run at two thirds of the big ones, or less
+    Some(found.values().filter(|f| **f * 4 >= most * 3).count())
+}
+
+#[cfg(windows)]
+fn cores() -> Option<usize> {
+    let mut bytes = 0;
+    // SAFETY: the first call only says how much room the second needs, and the second gets it.
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut bytes);
+        // of u64, as the entries are aligned to 8
+        let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+        if GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut bytes) == 0 {
+            return None;
+        }
+        let (mut at, mut classes) = (0, Vec::new());
+        while at < bytes as usize {
+            // SAFETY: entries follow each other, each as long as it says, within `bytes`.
+            let entry = &*buf.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+            classes.push(entry.Anonymous.Processor.EfficiencyClass);
+            at += (entry.Size as usize).max(8);
+        }
+        let fast = *classes.iter().max()?;
+        Some(classes.iter().filter(|c| **c == fast).count())
+    }
+}
+
+/// Why this build cannot run on this processor, if so.
+pub fn unfit() -> Option<&'static str> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // not `is_x86_feature_detected`, which believes what the build was told
+        let (one, seven) = (std::arch::x86_64::__cpuid(1), std::arch::x86_64::__cpuid_count(7, 0));
+        let (fma, avx2) = (one.ecx >> 12 & 1 == 1, seven.ebx >> 5 & 1 == 1);
+        if !(fma && avx2) {
+            return Some("this processor has no AVX2: build phoenix with RUSTFLAGS=\"-Ctarget-cpu=x86-64-v2\", which is much slower");
+        }
+    }
+    None
 }
 
 /// What Ctrl-C does.
@@ -190,17 +357,36 @@ static ON_INTERRUPT: AtomicU8 = AtomicU8::new(OnInterrupt::Leave as u8);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 pub fn on_interrupt(what: OnInterrupt) {
-    extern "C" fn handle(_: libc::c_int) {
-        if ON_INTERRUPT.load(Ordering::Relaxed) == OnInterrupt::Leave as u8 {
-            // SAFETY: a signal handler may call _exit.
-            unsafe { libc::_exit(130) }
-        }
-        INTERRUPTED.store(true, Ordering::Relaxed);
-    }
     INTERRUPTED.store(false, Ordering::Relaxed);
     ON_INTERRUPT.store(what as u8, Ordering::Relaxed);
-    // SAFETY: the handler only touches atomics and calls _exit, which signal handlers may do.
-    unsafe { libc::signal(libc::SIGINT, handle as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    #[cfg(unix)]
+    {
+        extern "C" fn handle(_: libc::c_int) {
+            if ON_INTERRUPT.load(Ordering::Relaxed) == OnInterrupt::Leave as u8 {
+                // SAFETY: a signal handler may call _exit.
+                unsafe { libc::_exit(130) }
+            }
+            INTERRUPTED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: the handler only touches atomics and calls _exit, which signal handlers may do.
+        unsafe { libc::signal(libc::SIGINT, handle as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn handle(event: u32) -> i32 {
+            let keep = event == CTRL_C_EVENT && ON_INTERRUPT.load(Ordering::Relaxed) == OnInterrupt::Remember as u8;
+            if keep {
+                INTERRUPTED.store(true, Ordering::Relaxed);
+            }
+            // 0: the next handler, which ends the program
+            keep as i32
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the handler only touches atomics, and lives as long as the program.
+        ONCE.call_once(|| unsafe {
+            SetConsoleCtrlHandler(Some(handle), 1);
+        });
+    }
 }
 
 /// Whether there was a Ctrl-C since `on_interrupt`.

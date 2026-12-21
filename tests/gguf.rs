@@ -80,10 +80,10 @@ fn rejects_huge_counts() {
 fn rejects_unknown_type() {
     let d = edited("type", |b| {
         let at = after(b, "blk.1.attn_v.weight") + 4 + 16;
-        b[at..at + 4].copy_from_slice(&19u32.to_le_bytes());
+        b[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     });
     let m = message(Gguf::open(&d.0));
-    assert!(m.contains("blk.1.attn_v.weight") && m.contains("19"), "{m}");
+    assert!(m.contains("blk.1.attn_v.weight") && m.contains("type 9 "), "{m}");
 }
 
 #[test]

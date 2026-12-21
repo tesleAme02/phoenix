@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod draft;
 pub mod engine;
 pub mod error;
+pub mod formats;
 pub mod gguf;
 pub mod http;
 pub mod import;

@@ -5,9 +5,21 @@ use std::time::Instant;
 
 fn main() {
     let cols = 2048;
-    for threads in [1, 4] {
+    for threads in [4] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        for kind in [Kind::Q2K, Kind::Q3K, Kind::Q4K, Kind::Q6K] {
+        for kind in [
+            Kind::Q2K,
+            Kind::Q3K,
+            Kind::Q4K,
+            Kind::Q6K,
+            Kind::Q8_0,
+            Kind::Q4_0,
+            Kind::Iq4Xs,
+            Kind::Iq3S,
+            Kind::Iq2Xxs,
+            Kind::Iq1S,
+            Kind::Q2_0,
+        ] {
             // 64 MB of weights: more than the caches
             let rb = kind.row_bytes(cols).unwrap();
             let n = (64 << 20) / rb;

@@ -24,10 +24,15 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
         good &= ok;
         println!("{} {what}", if ok { "ok  " } else { "FAIL" });
     };
-    if cfg!(target_arch = "aarch64") {
-        say(true, format!("processor: ARM with {} fast cores", sys::fast_cores()));
+    let kind = match () {
+        _ if cfg!(target_arch = "aarch64") => "ARM",
+        _ if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) => "x86 with AVX2",
+        _ => "",
+    };
+    if kind.is_empty() {
+        println!("slow processor: this build has no fast code for it; models run many times slower");
     } else {
-        println!("slow processor: only ARM has fast code yet; the model runs, many times slower");
+        say(true, format!("processor: {kind}, {} fast cores", sys::fast_cores()));
     }
     println!("ok   memory: {:.1} GB, {:.1} free now", gb(sys::physical_memory()), gb(sys::available_memory()));
     let Some(dir) = dir else {

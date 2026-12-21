@@ -23,9 +23,17 @@ phoenix serve model         # http://127.0.0.1:8000/v1
 ```
 
 `phoenix help` lists the options. `--ram 2.8` sets the memory for the whole program, in GB; without
-it, phoenix uses what is free. The model has to be a GGUF whose weights are Q2_K to Q6_K, in one
-file or in parts, on macOS or Linux. Only ARM has fast code: on x86 it works through slow portable
-code.
+it, phoenix uses what is free. The model is a GGUF, in one file or in parts, with weights in any of
+ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats.
+
+| | |
+|---|---|
+| macOS, ARM | what it is developed and measured on |
+| Linux, ARM and x86 with AVX2 | the tests pass; x86 only under emulation, so its speed is not known |
+| Windows, x86 with AVX2 | it compiles; nobody has run it yet |
+
+x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older ones, build with
+`RUSTFLAGS="-Ctarget-cpu=x86-64-v2"`: it works, many times slower.
 
 ### The server
 
@@ -55,7 +63,8 @@ Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 
 `cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh` and
 `tools/make_chat_golden.py` rebuild, from a colibri checkout, the test model, the C engine's scores
-and the server's prompts and tool calls that the tests compare with. `cargo bench --bench kernels`
+and the server's prompts and tool calls that the tests compare with. `tools/linux.sh` runs the tests on
+Linux in Docker, for ARM or x86. `cargo bench --bench kernels`
 and `cargo bench --bench disk -- <directory>` measure the parts.
 
 Apache-2.0. See [NOTICE](NOTICE).

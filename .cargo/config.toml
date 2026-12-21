@@ -1,0 +1,4 @@
+# AVX2 and FMA: Intel since 2013, AMD since 2015. For older processors, build with
+# RUSTFLAGS="-Ctarget-cpu=x86-64-v2", which leaves only slow code.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-Ctarget-cpu=x86-64-v3"]

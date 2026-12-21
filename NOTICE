@@ -1,5 +1,6 @@
 phoenix
 Based on colibri (https://github.com/JustVugg/colibri), Apache-2.0: the packed
 expert container, the serving protocol and the integer kernels' arithmetic.
-The K-quant block formats are ggml's (https://github.com/ggml-org/ggml), MIT.
+The weight formats and the codebooks in src/grids.bin are ggml's
+(https://github.com/ggml-org/ggml), MIT.
 tests/golden/qwen3_coder_chat_template.jinja is Qwen's (Qwen3-Coder-30B-A3B-Instruct), Apache-2.0.

@@ -104,9 +104,6 @@ impl Loader<'_> {
         if (t.rows, t.cols) != (rows, cols) {
             return Err(Error::Format(format!("{name} is {} x {}, not {rows} x {cols}", t.rows, t.cols)));
         }
-        if t.kind == Kind::F32 {
-            return Err(Error::Unsupported(format!("{name}: F32 is not supported here")));
-        }
         self.load(t.kind, rows, t.offset, t.bytes)
     }
     fn load(&self, kind: Kind, rows: usize, offset: u64, bytes: usize) -> Result<Weight> {

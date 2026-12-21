@@ -1,11 +1,10 @@
 //! Threads that read pieces of one file into buffers handed to them.
 
-use crate::sys::{AlignedBuf, open_direct};
+use crate::sys::{AlignedBuf, open_direct, read_at};
 use crate::{Error, Result};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -41,11 +40,11 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(path: &Path, threads: usize) -> Result<Reader> {
-        let file = Arc::new(open_direct(path)?);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let mut r = Reader { queue: queue.clone(), threads: Vec::new() };
         for _ in 0..threads {
-            let (file, queue) = (file.clone(), queue.clone());
+            // one each: some systems read a file open once in one place at a time
+            let (file, queue) = (open_direct(path)?, queue.clone());
             r.threads.push(std::thread::Builder::new().name("read".into()).spawn(move || work(&file, &queue))?);
         }
         Ok(r)
@@ -104,7 +103,7 @@ pub fn read(file: &File, offset: u64, buf: &mut [u8], len: usize) -> Result<()> 
     let end = len.next_multiple_of(BLOCK).min(buf.len());
     let mut at = 0;
     while at < len {
-        match file.read_at(&mut buf[at..end], offset + at as u64) {
+        match read_at(file, &mut buf[at..end], offset + at as u64) {
             Ok(0) => return Err(Error::Format("the model file is cut short".into())),
             // a direct read goes on from a block boundary
             Ok(n) if at + n < len => at = (at + n) / BLOCK * BLOCK,

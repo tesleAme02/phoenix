@@ -10,12 +10,25 @@ publish = false
 [dependencies]
 half = "2.7"
 httparse = "1.10.1"
-libc = "0.2"
 minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "json", "macros", "preserve_order", "adjacent_loop_items", "std_collections"] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
 rayon = "1.11"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 lto = "thin"

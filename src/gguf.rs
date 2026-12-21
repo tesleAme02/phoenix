@@ -1,6 +1,7 @@
 //! GGUF files, and the packed one that `phoenix import` writes: dense tensors as they were, and each
 //! layer's experts packed in aligned slots (gate, up, down), one read each.
 
+pub use crate::formats::Kind;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::fs::File;
@@ -8,46 +9,6 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub const ALIGN: u64 = 4096;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    F32,
-    Q2K,
-    Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
-}
-
-impl Kind {
-    fn from_ggml(id: u32) -> Option<Kind> {
-        Some(match id {
-            0 => Kind::F32,
-            10 => Kind::Q2K,
-            11 => Kind::Q3K,
-            12 => Kind::Q4K,
-            13 => Kind::Q5K,
-            14 => Kind::Q6K,
-            _ => return None,
-        })
-    }
-    /// Values in a block, and the block's bytes.
-    pub const fn block(self) -> (usize, usize) {
-        match self {
-            Kind::F32 => (1, 4),
-            Kind::Q2K => (256, 84),
-            Kind::Q3K => (256, 110),
-            Kind::Q4K => (256, 144),
-            Kind::Q5K => (256, 176),
-            Kind::Q6K => (256, 210),
-        }
-    }
-    /// Bytes of a row, or None if the row is not whole blocks.
-    pub fn row_bytes(self, cols: usize) -> Option<usize> {
-        let (n, b) = self.block();
-        if cols.is_multiple_of(n) { (cols / n).checked_mul(b) } else { None }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -375,11 +336,7 @@ impl Gguf {
                     let (cols, rows) = shape[k];
                     kinds[k] = kind(&t.name, types[3 * l + k])?;
                     parts[k] = kinds[k].row_bytes(cols).and_then(|b| b.checked_mul(rows)).unwrap_or(0);
-                    if parts[k] == 0
-                        || kinds[k] == Kind::F32
-                        || parts[k] as u64 != bytes[3 * l + k]
-                        || dims[6 * l + 2 * k..][..2] != [cols as u64, rows as u64]
-                    {
+                    if parts[k] == 0 || parts[k] as u64 != bytes[3 * l + k] || dims[6 * l + 2 * k..][..2] != [cols as u64, rows as u64] {
                         return Err(bad(format!("{}: matrix {k} disagrees with the container's layout", t.name)));
                     }
                 }
@@ -444,5 +401,5 @@ pub(crate) fn kind(name: &str, id: u64) -> Result<Kind> {
     u32::try_from(id)
         .ok()
         .and_then(Kind::from_ggml)
-        .ok_or_else(|| Error::Unsupported(format!("{name}: ggml type {id} is not supported (F32 and Q2_K to Q6_K are)")))
+        .ok_or_else(|| Error::Unsupported(format!("{name}: weights of ggml's type {id} are not supported")))
 }
