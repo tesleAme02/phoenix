@@ -40,9 +40,11 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    **Hecho (2026-12-20):** 28 formatos, idénticos bit a bit a colibri; los 83 tests pasan en Linux
    ARM, Linux x86 (con AVX2 y sin él), macOS y Windows, en la CI de GitHub. `Q4_K` calcula 2,5 veces más
    rápido que antes en un hilo del M1.
-   **Falta:** medir un modelo real en un x86 y en Windows, y repetir la prueba de 4 GB. La que se hizo en Docker no vale para la velocidad: el Mac tenía
-   otros programas y la máquina virtual acabó en el disco. Sí mostró que con un límite estricto de
-   2,9 GB el proceso se queda en 2,47 GB y el sistema no lo mata.
+   **4 GB (2026-12-21):** en un Linux de 3,8 GB en total (la máquina virtual de Docker), el modelo de
+   30B usa 2,58 GB como máximo, también con 2291 tokens, y deja más de 900 MB disponibles sin usar
+   swap. La velocidad, de 3 a 6 tokens por segundo, es la de una máquina virtual. Detalles en
+   [benchmark.md](benchmark.md).
+   **Falta:** medir un modelo real en un x86, en Windows y en un equipo físico de 4 GB.
    Quedan fuera `MXFP8` y `F8_E4M3`: solo los usan las tablas de DeepSeek y Hy4 (fase 5).
 3. **Familias que caben en equipos normales.** Resto de Qwen3.6 (con visión), OLMoE, Inkling-2-Mini,
    Flint, Bonsai. Prueba: los mismos logits que el motor C en su modelo diminuto, y uno real.

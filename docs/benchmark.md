@@ -16,8 +16,39 @@ its speed.
 Reading the 2291-token prompt: C 194 193 192 s, Rust 59 57 56 s (40 tok/s), 3.4x.
 Peak memory: C 2.47 GB, and 2.85 after the long prompt; Rust 2.35 and 2.48.
 
-**Not a 4 GB machine.** The process stayed under its limit, but the system around it had 8 GB.
-x86, other disks and other models were not measured.
+The system around the process had 8 GB; for less, see below. x86 and other disks were not measured.
+
+## Again, with reading ahead
+
+2026-12-21, the same Mac, in use: the browser was open and 4.7 GB were in swap. phoenix `1a68469`
+with `--ram 2.8`, its defaults; C as above. Three alternated runs of 96 tokens, medians, and the
+file cache was not emptied. The gains are fair, the speeds a little low: minutes later phoenix gave
+9.7 tok/s (code) and 12.2 (chat), the same as the version before the new families.
+
+| Prompt | C, tok/s | phoenix, tok/s | Gain |
+|---|---|---|---|
+| code | 2.6 | 8.0 | 3.0x |
+| chat | 2.7 | 9.7 | 3.6x |
+| translation | 3.1 | 9.3 | 3.0x |
+
+After reading 2291 tokens (67 to 80 s): 7.3 to 8.0 tok/s. Peak memory: phoenix 2.76 GB, C 2.0 without
+the long prompt. Qwen3-0.6B and Qwen3.5-0.8B, Q4_K_M: 94 and 74 tok/s, in 0.56 and 0.72 GB.
+
+## In 4 GB
+
+A Linux with 3.8 GB in all: Docker's virtual machine on that Mac, with a database running beside,
+and the model on the machine's own disk. `--ram 2.8`.
+
+| Prompt | Threads | Peak memory | Least left available | tok/s |
+|---|---|---|---|---|
+| chat, 48 tokens | 8 | 2.53 GB | 1005 MB | 4.5 |
+| code, 48 tokens | 8 | 2.53 GB | 997 MB | 3.3 |
+| 2291 tokens, then 32 | 4 | 2.58 GB | 942 MB | 3.3 |
+
+Nothing was swapped out and nothing was killed. **The speeds are not those of a 4 GB machine**: the
+disk was awaited 9 to 28 ms a token, but computing took over twice as long as on the Mac itself, and
+the same run varied from 3.0 to 6.4 tok/s with 3 to 8 threads. The virtual machine is the likely
+cause; that was not shown.
 
 ## Behind colibri's server
 
