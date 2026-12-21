@@ -1,0 +1,879 @@
+//! The server that programs talk to: OpenAI's chat and text completions, and Anthropic's messages.
+
+use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
+use crate::http::{ApiError, Http, Refused};
+use crate::model::Model;
+use crate::prompt::{Template, python_json};
+use crate::reply::{Call, Stops, ToolText, Utf8};
+use crate::text::Text;
+use crate::{Error, Result};
+use serde_json::{Map, Value as Json, json};
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Requests that wait for the engine; more are told to come back.
+const WAITING: usize = 8;
+const WAIT: Duration = Duration::from_secs(300);
+const CONNECTIONS: usize = 64;
+/// A long prompt says nothing for a minute, and many clients hang up before.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// The ends of a turn: small models sometimes spell them out instead of using their token.
+const TURN_ENDS: [&str; 2] = ["<|im_end|>", "<|im_start|>"];
+const MUST_CALL: &str = "You must call one of the functions. Do not answer directly.";
+
+type Answer<T> = std::result::Result<T, ApiError>;
+
+pub struct Settings {
+    /// The name clients give the model.
+    pub id: String,
+    pub key: Option<String>,
+    /// Names other than this machine's own that a request may be sent to; "*" is any.
+    pub hosts: Vec<String>,
+    /// Web pages that may use the server; "*" is any.
+    pub origins: Vec<String>,
+}
+
+pub struct Server {
+    settings: Settings,
+    engine: Mutex<Engine>,
+    text: Arc<Text>,
+    template: Option<Template>,
+    context: usize,
+    created: u64,
+    line: Line,
+    connections: AtomicUsize,
+}
+
+/// The requests that wait for the engine, in the order they came.
+#[derive(Default)]
+struct Line {
+    state: Mutex<Waiting>,
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    busy: bool,
+    next: u64,
+    tickets: VecDeque<u64>,
+}
+
+struct Turn<'a>(&'a Line);
+
+impl Line {
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Waits for its turn. None if the client hung up.
+    fn enter(&self, gone: impl Fn() -> bool) -> Answer<Option<Turn<'_>>> {
+        let mut w = self.lock();
+        if w.busy && w.tickets.len() >= WAITING {
+            return Err(ApiError::new(429, "The queue is full.").code("queue_full"));
+        }
+        let (ticket, start) = (w.next, Instant::now());
+        w.next += 1;
+        w.tickets.push_back(ticket);
+        loop {
+            if !w.busy && w.tickets.front() == Some(&ticket) {
+                w.tickets.pop_front();
+                w.busy = true;
+                return Ok(Some(Turn(self)));
+            }
+            let late = start.elapsed() > WAIT;
+            if late || gone() {
+                w.tickets.retain(|t| *t != ticket);
+                self.moved.notify_all();
+                return if late { Err(ApiError::new(429, "Timed out waiting for the model.").code("queue_timeout")) } else { Ok(None) };
+            }
+            w = self.moved.wait_timeout(w, Duration::from_millis(500)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().busy = false;
+        self.0.moved.notify_all();
+    }
+}
+
+fn unique(prefix: &str) -> String {
+    let random = || RandomState::new().hash_one(0);
+    format!("{prefix}{:016x}{:08x}", random(), random() as u32)
+}
+
+fn invalid(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::new(400, message).param(param).code("invalid_value")
+}
+
+fn unsupported(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::new(400, message).param(param).code("unsupported_parameter")
+}
+
+/// Compared whole, so that the time it takes tells nothing of where it differs.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Chat,
+    Text,
+    Anthropic,
+}
+
+/// A request, checked.
+struct Ask {
+    shape: Shape,
+    prompt: String,
+    tools: Vec<Json>,
+    max_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: Option<u64>,
+    stops: Vec<String>,
+    stream: bool,
+    usage: bool,
+}
+
+impl Server {
+    pub fn new(engine: Engine, template: Option<Template>, settings: Settings) -> Server {
+        let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let (text, context) = (engine.text.clone(), engine.model.context());
+        let (line, connections) = Default::default();
+        Server { settings, engine: Mutex::new(engine), text, template, context, created, line, connections }
+    }
+
+    pub fn run(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    // out of files, for one: it passes
+                    eprintln!("phoenix: a connection failed: {e}");
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            if self.connections.fetch_add(1, Ordering::Relaxed) >= CONNECTIONS {
+                self.connections.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let server = self.clone();
+            let spawned = std::thread::Builder::new().name("client".into()).spawn(move || {
+                server.connection(stream);
+                server.connections.fetch_sub(1, Ordering::Relaxed);
+            });
+            if spawned.is_err() {
+                self.connections.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn connection(&self, stream: TcpStream) {
+        let (mut http, r) = match Http::read(stream) {
+            Err(Refused::Gone) => return,
+            Err(Refused::Because(http, e)) => (*http, Err(e)),
+            Ok(mut http) => {
+                let r = self.handle(&mut http);
+                (http, r)
+            }
+        };
+        if let Err(e) = r {
+            let anthropic = http.path.starts_with("/v1/messages");
+            let body = error_body(&e, anthropic);
+            if e.status >= 500 {
+                eprintln!("phoenix: {} {}: {}", http.method, http.path, e.message);
+            }
+            if !http.started {
+                if e.status == 429 {
+                    http.extra += "Retry-After: 1\r\n";
+                }
+                let _ = http.json(e.status, &body);
+            } else if anthropic {
+                let _ = http.send(format!("event: error\ndata: {body}\n\n").as_bytes());
+            } else {
+                let _ = http.send(format!("data: {body}\n\n").as_bytes());
+            }
+        }
+        http.close();
+    }
+
+    fn handle(&self, http: &mut Http) -> Answer<()> {
+        self.check_host(http)?;
+        let any = self.settings.origins.iter().any(|o| o == "*");
+        let origin = http.header("origin").map(str::to_string);
+        let known = origin.as_ref().is_some_and(|o| any || self.settings.origins.contains(o));
+        if let Some(o) = origin.as_ref().filter(|_| known) {
+            http.extra = format!(
+                "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version\r\nAccess-Control-Max-Age: 600\r\n"
+            );
+        }
+        let sent = |r: std::io::Result<()>| r.map_err(|_| ApiError::new(500, "the client hung up"));
+        let (method, path) = (http.method.clone(), http.path.clone());
+        if method == "OPTIONS" {
+            return sent(http.head(204, "text/plain", Some(b"")));
+        }
+        if method != "GET" && method != "POST" {
+            return Err(ApiError::new(405, "Only GET and POST."));
+        }
+        // a page can post here without asking, and CORS only keeps it from reading the answer
+        if let Some(o) = origin.filter(|o| method == "POST" && !known && o.split_once("//").map(|o| o.1) != http.header("host")) {
+            return Err(
+                ApiError::new(403, format!("Origin {o} is not allowed. Start the server with --origin {o} to allow it.")).code("forbidden")
+            );
+        }
+        let authorized = self.settings.key.as_ref().is_none_or(|key| {
+            let bearer = http.header("authorization").and_then(|a| a.strip_prefix("Bearer "));
+            [bearer, http.header("x-api-key")].into_iter().flatten().any(|k| same(k, key))
+        });
+        if method == "GET" && path == "/health" {
+            let down = self.engine.is_poisoned();
+            let mut body = json!({"status": if down { "engine_down" } else { "ok" }});
+            if authorized {
+                let w = self.line.lock();
+                body["active"] = (w.busy as u32).into();
+                body["queued"] = w.tickets.len().into();
+                body["context_tokens"] = self.context.into();
+            }
+            return sent(http.json(if down { 503 } else { 200 }, &body));
+        }
+        if !authorized {
+            return Err(ApiError::new(401, "Invalid or missing API key.").code("invalid_api_key"));
+        }
+        if method == "GET" {
+            let entry = json!({"id": self.settings.id, "object": "model", "created": self.created, "owned_by": "phoenix", "input_modalities": ["text"],
+                               "context_length": self.context, "max_model_len": self.context});
+            return match path.strip_prefix("/v1/models") {
+                Some("") => sent(http.json(200, &json!({"object": "list", "data": [entry]}))),
+                Some(id) if id.strip_prefix('/') == Some(&self.settings.id) => sent(http.json(200, &entry)),
+                _ => Err(ApiError::new(404, "Not found.").code("not_found")),
+            };
+        }
+        let shape = match path.as_str() {
+            "/v1/chat/completions" => Shape::Chat,
+            "/v1/completions" => Shape::Text,
+            "/v1/messages" | "/v1/messages/count_tokens" => Shape::Anthropic,
+            _ => return Err(ApiError::new(404, "Not found.").code("not_found")),
+        };
+        let body: Json = serde_json::from_slice(&http.body).map_err(|_| ApiError::new(400, "The request's body must be valid JSON."))?;
+        let Json::Object(mut body) = body else { return Err(ApiError::new(400, "The request's body must be a JSON object.")) };
+        http.body = Vec::new();
+        if body.get("model").and_then(Json::as_str) != Some(&self.settings.id) {
+            let name = body.get("model").and_then(Json::as_str).unwrap_or("");
+            let message = format!("The model `{name}` does not exist: this server has `{}`.", self.settings.id);
+            return Err(ApiError::new(404, message).param("model").code("model_not_found"));
+        }
+        let counting = path.ends_with("/count_tokens");
+        if shape == Shape::Anthropic {
+            if !counting && body.get("max_tokens").is_none_or(Json::is_null) {
+                return Err(invalid("`max_tokens` is required.", "max_tokens"));
+            }
+            body = from_anthropic(body)?;
+        }
+        let ask = self.ask(shape, &body)?;
+        if counting {
+            let n = self.text.encode(&ask.prompt).map_err(|e| ApiError::new(500, e.to_string()))?.len();
+            return sent(http.json(200, &json!({"input_tokens": n})));
+        }
+        self.generate(http, &ask)
+    }
+
+    /// A page can make its own name point to this machine and then talk to it as its own site: the
+    /// name it was called by gives it away.
+    fn check_host(&self, http: &Http) -> Answer<()> {
+        let host = http.header("host").unwrap_or_default().to_ascii_lowercase();
+        let name = match host.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => host.rsplit_once(':').map_or(&host[..], |h| h.0),
+        };
+        if matches!(name, "" | "localhost" | "127.0.0.1" | "::1")
+            || self.settings.hosts.iter().any(|h| h == "*" || h.eq_ignore_ascii_case(name))
+        {
+            return Ok(());
+        }
+        Err(ApiError::new(403, format!("Host {name} is not allowed. Start the server with --allow-host {name} to allow it."))
+            .code("forbidden"))
+    }
+
+    fn ask(&self, shape: Shape, body: &Map<String, Json>) -> Answer<Ask> {
+        let get = |k: &str| body.get(k).filter(|v| !v.is_null());
+        for (key, only) in [("n", 1), ("best_of", 1)] {
+            if get(key).is_some_and(|v| v.as_i64() != Some(only)) {
+                return Err(invalid(format!("Only `{key}` = {only} is supported."), key));
+            }
+        }
+        for key in ["frequency_penalty", "presence_penalty"] {
+            if get(key).is_some_and(|v| v.as_f64() != Some(0.0)) {
+                return Err(unsupported("Token penalties are not supported.", key));
+            }
+        }
+        for key in ["logit_bias", "logprobs", "top_logprobs", "echo", "suffix", "top_k", "audio"] {
+            let empty = |v: &Json| matches!(v, Json::Bool(false)) || v.as_i64() == Some(0) || v.as_object().is_some_and(Map::is_empty);
+            if get(key).is_some_and(|v| !empty(v)) {
+                return Err(unsupported(format!("`{key}` is not supported."), key));
+            }
+        }
+        let number = |key: &str, default: f64, ok: fn(f64) -> bool, range: &str| match get(key) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|v| ok(*v)).ok_or_else(|| invalid(format!("`{key}` must be {range}."), key)),
+        };
+        let flag = |v: Option<&Json>, key: &str| match v {
+            None | Some(Json::Null) => Ok(false),
+            Some(v) => v.as_bool().ok_or_else(|| invalid(format!("`{key}` must be a boolean."), key)),
+        };
+        // no limit given, or one over the context: the context is the limit
+        let key = if get("max_completion_tokens").is_some() { "max_completion_tokens" } else { "max_tokens" };
+        let max_tokens = match get(key) {
+            None => self.context,
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                _ => return Err(invalid(format!("`{key}` must be a positive integer."), key)),
+            },
+        };
+        let mut stops = match get("stop") {
+            None => Vec::new(),
+            Some(Json::String(s)) => vec![s.clone()],
+            Some(Json::Array(a)) => a.iter().filter_map(|s| s.as_str().map(Into::into)).collect(),
+            Some(_) => Vec::new(),
+        };
+        let asked = get("stop").map_or(0, |s| s.as_array().map_or(1, Vec::len));
+        if stops.len() != asked || asked > if shape == Shape::Anthropic { 64 } else { 4 } || stops.iter().any(String::is_empty) {
+            return Err(invalid("`stop` must be a string or up to 4 of them, none empty.", "stop"));
+        }
+        let format = get("response_format").map(|f| f["type"].as_str().unwrap_or_default());
+        if !matches!(format, None | Some("text" | "json_object" | "json_schema")) {
+            return Err(invalid("`response_format.type` must be text, json_object or json_schema.", "response_format"));
+        }
+        let tools = tools(body)?;
+        let choice = tool_choice(get("tool_choice"), &tools)?;
+        let prompt = match shape {
+            Shape::Text => match get("prompt") {
+                Some(Json::String(s)) if !s.is_empty() => s.clone(),
+                _ => return Err(invalid("`prompt` must be a string, and not empty.", "prompt")),
+            },
+            _ => {
+                stops.extend(TURN_ENDS.map(Into::into));
+                self.prompt(get("messages"), &tools, &choice)?
+            }
+        };
+        Ok(Ask {
+            shape,
+            prompt,
+            max_tokens,
+            tools: if choice == Choice::None { Vec::new() } else { tools },
+            temperature: number("temperature", 0.7, |v| (0.0..=2.0).contains(&v), "between 0 and 2")? as f32,
+            top_p: number("top_p", 0.9, |v| v > 0.0 && v <= 1.0, "over 0 and at most 1")? as f32,
+            seed: match get("seed") {
+                None => None,
+                Some(v) => Some(v.as_i64().map(|v| v as u64).or(v.as_u64()).ok_or_else(|| invalid("`seed` must be an integer.", "seed"))?),
+            },
+            stops,
+            stream: flag(get("stream"), "stream")?,
+            usage: flag(get("stream_options").and_then(|o| o.get("include_usage")), "stream_options.include_usage")?,
+        })
+    }
+
+    fn prompt(&self, raw: Option<&Json>, tools: &[Json], choice: &Choice) -> Answer<String> {
+        let mut messages = messages(raw)?;
+        let offered: Vec<Json> = match choice {
+            Choice::None => Vec::new(),
+            Choice::Free | Choice::Must => tools.to_vec(),
+            Choice::Only(name) => tools.iter().filter(|t| t["function"]["name"] == name.as_str()).cloned().collect(),
+        };
+        if matches!(choice, Choice::Must | Choice::Only(_)) {
+            if messages[0]["role"] == "system" {
+                let system = messages[0]["content"].as_str().unwrap_or_default();
+                messages[0]["content"] = format!("{system}\n\n{MUST_CALL}").into();
+            } else {
+                messages.insert(0, json!({"role": "system", "content": MUST_CALL}));
+            }
+        }
+        let last = &messages[messages.len() - 1];
+        // an answer already begun is gone on with, as Anthropic's API does
+        let open = last["role"] == "assistant"
+            && last.get("tool_calls").is_none()
+            && last["content"].as_str().is_some_and(|c| !c.trim().is_empty());
+        let template =
+            self.template.as_ref().ok_or_else(|| invalid("This model has no chat template: use /v1/completions.", "messages"))?;
+        let offered = (!offered.is_empty()).then(|| Json::Array(offered));
+        template.render(&messages, offered.as_ref(), open).map_err(|e| invalid(e.to_string(), "messages"))
+    }
+
+    fn generate(&self, http: &mut Http, ask: &Ask) -> Answer<()> {
+        let down = |_| ApiError::new(503, "The engine has stopped: restart phoenix.").code("engine_down");
+        if self.engine.is_poisoned() {
+            return Err(down(()));
+        }
+        let Some(_turn) = self.line.enter(|| http.gone())? else { return Ok(()) };
+        let mut engine = self.engine.lock().map_err(|_| down(()))?;
+        let id = unique(match ask.shape {
+            Shape::Chat => "chatcmpl-",
+            Shape::Text => "cmpl-",
+            Shape::Anthropic => "msg_",
+        });
+        let tools = (!ask.tools.is_empty()).then(ToolText::default);
+        let stops = Stops::new(ask.stops.clone());
+        let mut live = Live {
+            http,
+            ask,
+            id,
+            model: &self.settings.id,
+            created: self.created,
+            utf8: Utf8::default(),
+            stops,
+            tools,
+            text: String::new(),
+        };
+        let request =
+            Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed };
+        match engine.answer(&request, &mut live) {
+            Ok(r) if r.control == Some(Control::Cancel) => Ok(()),
+            // the client is not there to be told
+            Ok(r) => live.finish(&r).or(Ok(())),
+            Err(Failure::Sink(_)) => Ok(()),
+            Err(Failure::EmptyPrompt) => Err(invalid("The prompt is empty.", "messages")),
+            Err(Failure::ContextExceeded { prompt, context }) => Err(ApiError::new(
+                400,
+                format!(
+                    "This model's maximum context length is {context} tokens, however your messages resulted in {prompt} tokens. \
+                     Shorten the conversation, or restart the server with a larger --ctx."
+                ),
+            )
+            .param("messages")
+            .code("context_length_exceeded")),
+            Err(Failure::Engine(e)) => Err(ApiError::new(500, format!("The engine failed: {e}")).code("engine_error")),
+        }
+    }
+}
+
+/// An answer on its way to a client.
+struct Live<'a> {
+    http: &'a mut Http,
+    ask: &'a Ask,
+    id: String,
+    model: &'a str,
+    created: u64,
+    utf8: Utf8,
+    stops: Stops,
+    /// Some if there may be calls in the text.
+    tools: Option<ToolText>,
+    /// What was not sent as it came.
+    text: String,
+}
+
+impl Live<'_> {
+    fn event(&mut self, name: &str, data: &Json) -> Result<()> {
+        let name = if self.ask.shape == Shape::Anthropic { format!("event: {name}\n") } else { String::new() };
+        Ok(self.http.send(format!("{name}data: {data}\n\n").as_bytes())?)
+    }
+
+    fn chunk(&mut self, choices: Json, usage: Option<Json>) -> Result<()> {
+        let object = if self.ask.shape == Shape::Chat { "chat.completion.chunk" } else { "text_completion" };
+        let mut data = json!({"id": self.id, "object": object, "created": self.created, "model": self.model, "choices": choices});
+        if self.ask.usage {
+            data["usage"] = usage.into();
+        }
+        self.event("", &data)
+    }
+
+    fn delta(&mut self, delta: Json, finish: Option<&str>) -> Result<()> {
+        self.chunk(json!([{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]), None)
+    }
+
+    fn show(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !self.ask.stream {
+            self.text.push_str(text);
+            return Ok(());
+        }
+        match self.ask.shape {
+            Shape::Chat => self.delta(json!({"content": text}), None),
+            Shape::Text => self.chunk(json!([{"index": 0, "text": text, "logprobs": null, "finish_reason": null}]), None),
+            Shape::Anthropic => self.event(
+                "content_block_delta",
+                &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            ),
+        }
+    }
+
+    fn write(&mut self, text: String) -> Result<()> {
+        let text = match &mut self.tools {
+            Some(t) => t.feed(&text),
+            None => text,
+        };
+        self.show(&text)
+    }
+
+    fn finish(mut self, r: &Report) -> Result<()> {
+        let text = self.stops.feed(self.utf8.finish()) + &self.stops.finish();
+        self.write(text)?;
+        let mut calls = Vec::new();
+        if let Some(t) = self.tools.take() {
+            let (rest, found) = t.finish(&self.ask.tools);
+            self.show(&rest)?;
+            calls = found;
+        }
+        let matched = self.stops.matched.take();
+        let finish = match () {
+            _ if !calls.is_empty() => "tool_calls",
+            _ if r.limited && matched.is_none() => "length",
+            _ => "stop",
+        };
+        match self.ask.shape {
+            Shape::Anthropic => self.finish_anthropic(r, &calls, finish, matched),
+            _ => self.finish_openai(r, &calls, finish),
+        }
+    }
+
+    fn finish_openai(mut self, r: &Report, calls: &[Call], finish: &str) -> Result<()> {
+        let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.made, "total_tokens": r.prompt + r.made});
+        let calls: Vec<Json> = calls
+            .iter()
+            .map(|c| json!({"id": unique("call_"), "type": "function", "function": {"name": c.name, "arguments": python_json(&Json::Object(c.arguments.clone()))}}))
+            .collect();
+        if self.ask.stream {
+            for (i, mut call) in calls.into_iter().enumerate() {
+                call["index"] = i.into();
+                self.delta(json!({"tool_calls": [call]}), None)?;
+            }
+            match self.ask.shape {
+                Shape::Chat => self.delta(json!({}), Some(finish))?,
+                _ => self.chunk(json!([{"index": 0, "text": "", "logprobs": null, "finish_reason": finish}]), None)?,
+            }
+            if self.ask.usage {
+                self.chunk(json!([]), Some(usage))?;
+            }
+            return Ok(self.http.send(b"data: [DONE]\n\n")?);
+        }
+        let mut choice = json!({"index": 0, "logprobs": null, "finish_reason": finish});
+        let object = if self.ask.shape == Shape::Chat {
+            let text = if self.ask.tools.is_empty() { &self.text[..] } else { self.text.trim() };
+            let content = if text.is_empty() && !calls.is_empty() { Json::Null } else { text.into() };
+            choice["message"] = json!({"role": "assistant", "content": content, "refusal": null});
+            if !calls.is_empty() {
+                choice["message"]["tool_calls"] = calls.into();
+            }
+            "chat.completion"
+        } else {
+            choice["text"] = std::mem::take(&mut self.text).into();
+            "text_completion"
+        };
+        let body =
+            json!({"id": self.id, "object": object, "created": self.created, "model": self.model, "choices": [choice], "usage": usage});
+        Ok(self.http.json(200, &body)?)
+    }
+
+    fn finish_anthropic(mut self, r: &Report, calls: &[Call], finish: &str, matched: Option<String>) -> Result<()> {
+        let matched = matched.filter(|m| finish == "stop" && !TURN_ENDS.contains(&m.as_str()));
+        let reason = match finish {
+            "tool_calls" => "tool_use",
+            "length" => "max_tokens",
+            _ if matched.is_some() => "stop_sequence",
+            _ => "end_turn",
+        };
+        let usage = json!({"input_tokens": r.prompt, "output_tokens": r.made});
+        if self.ask.stream {
+            self.event("content_block_stop", &json!({"type": "content_block_stop", "index": 0}))?;
+            for (i, c) in calls.iter().enumerate() {
+                let block = json!({"type": "tool_use", "id": unique("toolu_"), "name": c.name, "input": {}});
+                let delta = json!({"type": "input_json_delta", "partial_json": Json::Object(c.arguments.clone()).to_string()});
+                self.event("content_block_start", &json!({"type": "content_block_start", "index": i + 1, "content_block": block}))?;
+                self.event("content_block_delta", &json!({"type": "content_block_delta", "index": i + 1, "delta": delta}))?;
+                self.event("content_block_stop", &json!({"type": "content_block_stop", "index": i + 1}))?;
+            }
+            let delta = json!({"stop_reason": reason, "stop_sequence": matched});
+            self.event("message_delta", &json!({"type": "message_delta", "delta": delta, "usage": usage}))?;
+            return self.event("message_stop", &json!({"type": "message_stop"}));
+        }
+        let text = if calls.is_empty() { &self.text[..] } else { self.text.trim() };
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(json!({"type": "text", "text": text}));
+        }
+        content.extend(calls.iter().map(|c| json!({"type": "tool_use", "id": unique("toolu_"), "name": c.name, "input": c.arguments})));
+        let body = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": content,
+                          "stop_reason": reason, "stop_sequence": matched, "usage": usage});
+        Ok(self.http.json(200, &body)?)
+    }
+}
+
+impl Sink for Live<'_> {
+    fn accept(&mut self, prompt_tokens: usize) -> Result<()> {
+        if !self.ask.stream {
+            return Ok(());
+        }
+        self.http.head(200, "text/event-stream", None)?;
+        match self.ask.shape {
+            Shape::Chat => self.delta(json!({"role": "assistant", "content": ""}), None),
+            Shape::Text => Ok(()),
+            Shape::Anthropic => {
+                let message = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
+                                     "stop_sequence": null, "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}});
+                self.event("message_start", &json!({"type": "message_start", "message": message}))?;
+                let block = json!({"type": "text", "text": ""});
+                self.event("content_block_start", &json!({"type": "content_block_start", "index": 0, "content_block": block}))
+            }
+        }
+    }
+
+    fn piece(&mut self, bytes: &[u8]) -> Result<()> {
+        let text = self.utf8.feed(bytes);
+        let text = self.stops.feed(&text);
+        self.write(text)
+    }
+
+    fn control(&mut self) -> Result<Option<Control>> {
+        if self.stops.matched.is_some() {
+            return Ok(Some(Control::Stop));
+        }
+        if self.http.gone() {
+            return Ok(Some(Control::Cancel));
+        }
+        if self.ask.stream && self.http.last_write.elapsed() > KEEP_ALIVE {
+            match self.ask.shape {
+                Shape::Anthropic => self.event("ping", &json!({"type": "ping"}))?,
+                // a comment, which readers of events skip
+                _ => self.http.send(b": reading\n\n")?,
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn error_body(e: &ApiError, anthropic: bool) -> Json {
+    let kind = match e.status {
+        401 => "authentication_error",
+        429 => "rate_limit_error",
+        403 if anthropic => "permission_error",
+        404 if anthropic => "not_found_error",
+        s if s >= 500 => {
+            if anthropic {
+                "api_error"
+            } else {
+                "server_error"
+            }
+        }
+        _ => "invalid_request_error",
+    };
+    if anthropic {
+        return json!({"type": "error", "error": {"type": kind, "message": e.message}});
+    }
+    json!({"error": {"message": e.message, "type": kind, "param": e.param, "code": e.code}})
+}
+
+/// The text of a message: a string, or its parts of text.
+fn content(v: &Json, param: &str) -> Answer<String> {
+    let parts = match v {
+        Json::Null => return Ok(String::new()),
+        Json::String(s) => return Ok(s.clone()),
+        Json::Array(parts) => parts,
+        _ => return Err(invalid("A message's content must be a string or an array of parts.", param)),
+    };
+    let text = |p: &Json| match p["type"].as_str() {
+        Some("text" | "input_text") => p["text"].as_str().map(str::to_string),
+        _ => None,
+    };
+    parts.iter().map(text).collect::<Option<String>>().ok_or_else(|| {
+        ApiError::new(400, "Only text can be read: this model sees no images or audio.").param(param).code("unsupported_content_type")
+    })
+}
+
+/// The conversation as chat templates want it: text for content, and objects for arguments.
+fn messages(raw: Option<&Json>) -> Answer<Vec<Json>> {
+    let raw = raw
+        .and_then(Json::as_array)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| invalid("`messages` must be an array, and not empty.", "messages"))?;
+    let one = |(i, m): (usize, &Json)| {
+        let at = |what: &str| format!("messages.{i}.{what}");
+        let role = match m["role"].as_str() {
+            Some("system" | "developer") => "system",
+            Some(r @ ("user" | "assistant" | "tool")) => r,
+            r => return Err(invalid(format!("Role `{}` is not supported.", r.unwrap_or_default()), &at("role"))),
+        };
+        let mut message = json!({"role": role, "content": content(&m["content"], &at("content"))?});
+        let calls = match &m["tool_calls"] {
+            Json::Array(c) if role == "assistant" && !c.is_empty() => c,
+            Json::Null | Json::Array(_) => return Ok(message),
+            _ => return Err(invalid("`tool_calls` must be an array.", &at("tool_calls"))),
+        };
+        let calls = calls.iter().map(|c| {
+            let f = c.get("function").unwrap_or(c);
+            let name = f["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| invalid("A tool call needs a `function.name`.", &at("tool_calls")))?;
+            let arguments = match &f["arguments"] {
+                Json::Null => json!({}),
+                Json::String(s) if s.trim().is_empty() => json!({}),
+                Json::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                v => v.clone(),
+            };
+            if !arguments.is_object() {
+                return Err(invalid("`function.arguments` must be a JSON object.", &at("tool_calls")));
+            }
+            Ok(json!({"id": c["id"], "type": "function", "function": {"name": name, "arguments": arguments}}))
+        });
+        message["tool_calls"] = calls.collect::<Answer<Vec<Json>>>()?.into();
+        Ok(message)
+    };
+    raw.iter().enumerate().map(one).collect()
+}
+
+fn tools(body: &Map<String, Json>) -> Answer<Vec<Json>> {
+    let raw = match body.get("tools") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Array(t)) => t,
+        Some(_) => return Err(invalid("`tools` must be an array.", "tools")),
+    };
+    for (i, t) in raw.iter().enumerate() {
+        let f = &t["function"];
+        let schema = &f["parameters"];
+        let is = |v: &Json, ok: bool| v.is_null() || ok;
+        let good = f["name"].as_str().is_some_and(|n| !n.is_empty())
+            && is(schema, schema.is_object())
+            && is(&schema["properties"], schema["properties"].is_object())
+            && is(&schema["required"], schema["required"].as_array().is_some_and(|r| r.iter().all(Json::is_string)));
+        if !good {
+            return Err(invalid(
+                "A tool needs a `function` with a `name`, and `parameters` that are a JSON schema.",
+                &format!("tools.{i}"),
+            ));
+        }
+    }
+    // templates read these without asking whether they are there
+    let whole = raw.iter().cloned().map(|mut t| {
+        if let Some(f) = t["function"].as_object_mut().filter(|f| f.get("description").is_some_and(|d| !d.is_string())) {
+            f.shift_remove("description");
+        }
+        if t["function"]["parameters"].is_null() {
+            t["function"]["parameters"] = json!({"type": "object", "properties": {}});
+        }
+        t
+    });
+    Ok(whole.collect())
+}
+
+#[derive(PartialEq)]
+enum Choice {
+    Free,
+    None,
+    Must,
+    Only(String),
+}
+
+fn tool_choice(v: Option<&Json>, tools: &[Json]) -> Answer<Choice> {
+    let Some(v) = v else { return Ok(Choice::Free) };
+    let choice = match (v.as_str(), v["function"]["name"].as_str()) {
+        (Some("auto"), _) => Choice::Free,
+        (Some("none"), _) => return Ok(Choice::None),
+        (Some("required"), _) => Choice::Must,
+        (_, Some(name)) if tools.iter().any(|t| t["function"]["name"] == name) => Choice::Only(name.into()),
+        (_, Some(name)) => return Err(invalid(format!("`tool_choice` names `{name}`, which is not in `tools`."), "tool_choice")),
+        _ => return Err(invalid("`tool_choice` must be auto, none, required or a function.", "tool_choice")),
+    };
+    if tools.is_empty() {
+        return Err(invalid("`tool_choice` needs `tools`.", "tool_choice"));
+    }
+    Ok(choice)
+}
+
+/// A request for Anthropic's API as one for OpenAI's.
+fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
+    let mut messages = Vec::new();
+    let system = content(body.get("system").unwrap_or(&Json::Null), "system")?;
+    if !system.is_empty() {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    let raw = body.get("messages").and_then(Json::as_array).ok_or_else(|| invalid("`messages` must be an array.", "messages"))?;
+    for (i, m) in raw.iter().enumerate() {
+        let at = format!("messages.{i}");
+        let role = m["role"].as_str().filter(|r| ["user", "assistant"].contains(r));
+        let role = role.ok_or_else(|| invalid("A message is from the user or the assistant; `system` goes apart.", &at))?;
+        let Some(blocks) = m["content"].as_array() else {
+            messages.push(json!({"role": role, "content": content(&m["content"], &at)?}));
+            continue;
+        };
+        let (mut text, mut calls, mut results) = (String::new(), Vec::new(), Vec::new());
+        for b in blocks {
+            match (b["type"].as_str(), role) {
+                (Some("tool_use"), "assistant") => {
+                    calls.push(json!({"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": b["input"]}}))
+                }
+                (Some("tool_result"), "user") => {
+                    results.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": content(&b["content"], &at)?}))
+                }
+                // the model has no use for how another one thought
+                (Some("thinking" | "redacted_thinking"), "assistant") => {}
+                _ => text += &content(&json!([b]), &at)?,
+            }
+        }
+        let empty = text.is_empty() && calls.is_empty();
+        // the results answer the turn before, so they go ahead of what the user adds
+        let answered = !results.is_empty();
+        messages.extend(results);
+        if !empty || !answered {
+            let mut message = json!({"role": role, "content": text});
+            if !calls.is_empty() {
+                message["tool_calls"] = calls.into();
+            }
+            messages.push(message);
+        }
+    }
+    body.insert("messages".into(), messages.into());
+    if let Some(tools) = body.get("tools").filter(|t| !t.is_null()) {
+        let tools = tools.as_array().ok_or_else(|| invalid("`tools` must be an array.", "tools"))?;
+        let one = |t: &Json| {
+            let mut f = json!({"name": t["name"], "description": t["description"], "parameters": t["input_schema"]});
+            if t["strict"] == true {
+                f["strict"] = true.into();
+            }
+            json!({"type": "function", "function": f})
+        };
+        let tools: Vec<Json> = tools.iter().map(one).collect();
+        body.insert("tools".into(), tools.into());
+    }
+    if let Some(c) = body.get("tool_choice").filter(|c| !c.is_null()) {
+        let choice = match c["type"].as_str() {
+            Some("auto") => "auto".into(),
+            Some("any") => "required".into(),
+            Some("none") => "none".into(),
+            Some("tool") => json!({"type": "function", "function": {"name": c["name"]}}),
+            _ => return Err(invalid("`tool_choice.type` must be auto, any, none or tool.", "tool_choice.type")),
+        };
+        body.insert("tool_choice".into(), choice);
+    }
+    if let Some(stop) = body.remove("stop_sequences") {
+        body.insert("stop".into(), stop);
+    }
+    Ok(body)
+}
+
+/// The name a model is served by: the one its GGUF gives it, as names of models are written.
+pub fn model_id(dir: &std::path::Path) -> String {
+    let config = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Json>(&b).ok()).unwrap_or_default();
+    let folder = dir.canonicalize().ok().and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned()));
+    let name = config["colibri_gguf"]["name"].as_str().map(str::to_string).or(folder).unwrap_or_else(|| "model".into());
+    name.trim().to_lowercase().replace(char::is_whitespace, "-")
+}
+
+/// What a server or a chat needs of a model.
+pub fn load(dir: &std::path::Path, options: &crate::model::Options) -> Result<(Engine, Option<Template>)> {
+    let template = Template::load(dir)?;
+    let text = Text::load(dir)?;
+    Ok((Engine::new(Model::load(dir, options)?, text.into()), template))
+}
+
+impl From<ApiError> for Error {
+    fn from(e: ApiError) -> Self {
+        Error::Format(e.message)
+    }
+}

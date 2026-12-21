@@ -1,4 +1,4 @@
-//! The GGUF that `coli import --mode copy` writes: dense tensors as they were, and each
+//! GGUF files, and the packed one that `phoenix import` writes: dense tensors as they were, and each
 //! layer's experts packed in aligned slots (gate, up, down), one read each.
 
 use crate::{Error, Result};
@@ -92,6 +92,7 @@ struct PackedLayer {
 
 pub struct Gguf {
     path: PathBuf,
+    size: u64,
     config: Config,
     tensors: HashMap<String, Tensor>,
     packed: Vec<PackedLayer>,
@@ -101,11 +102,13 @@ fn bad(m: impl Into<String>) -> Error {
     Error::Format(m.into())
 }
 
-enum Value {
+pub(crate) enum Value {
     Int(u64),
     Float(f64),
+    Bool(bool),
     Str(String),
     Ints(Vec<u64>),
+    Strs(Vec<String>),
     Other,
 }
 
@@ -146,7 +149,8 @@ impl<R: Read> Header<R> {
     }
     fn value(&mut self, ty: u32, keep: bool) -> Result<Value> {
         Ok(match ty {
-            0 | 7 => Value::Int(self.bytes::<1>()?[0] as u64),
+            0 => Value::Int(self.bytes::<1>()?[0] as u64),
+            7 => Value::Bool(self.bytes::<1>()?[0] != 0),
             2 => Value::Int(u16::from_le_bytes(self.bytes()?) as u64),
             4 => Value::Int(self.u32()? as u64),
             10 => Value::Int(self.u64()?),
@@ -165,22 +169,27 @@ impl<R: Read> Header<R> {
                     4..=6 => 4,
                     10..=12 => 8,
                     8 => {
+                        let mut v = Vec::new();
                         for _ in 0..n {
-                            let len = self.u64()?;
-                            self.skip(len)?;
+                            if keep {
+                                v.push(self.string()?);
+                            } else {
+                                let len = self.u64()?;
+                                self.skip(len)?;
+                            }
                         }
-                        return Ok(Value::Other);
+                        return Ok(if keep { Value::Strs(v) } else { Value::Other });
                     }
                     _ => return Err(bad(format!("GGUF: array of unknown type {ety}"))),
                 };
                 let total = n.checked_mul(size).filter(|&t| t <= self.left).ok_or_else(|| bad("GGUF: the file is cut short"))?;
-                if !keep || !matches!(ety, 4 | 10) {
+                if !keep || !matches!(ety, 4 | 5 | 10) {
                     self.skip(total)?;
                     return Ok(Value::Other);
                 }
                 let mut v = Vec::new();
                 for _ in 0..n {
-                    v.push(if ety == 4 { self.u32()? as u64 } else { self.u64()? });
+                    v.push(if ety == 10 { self.u64()? } else { self.u32()? as u64 });
                 }
                 Value::Ints(v)
             }
@@ -189,39 +198,30 @@ impl<R: Read> Header<R> {
     }
 }
 
-struct Info {
-    name: String,
-    dims: Vec<u64>,
-    ty: u32,
-    offset: u64,
+pub(crate) struct Info {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: u32,
+    /// From the start of the data.
+    pub offset: u64,
 }
 
-impl Gguf {
-    /// `dir` holds gguf.json and the model it names.
-    pub fn open(dir: &Path) -> Result<Gguf> {
-        let manifest = dir.join("gguf.json");
-        let text = std::fs::read_to_string(&manifest).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("{}: {e}. Import the model with: coli import <model.gguf> <directory> --mode copy", manifest.display()),
-            )
-        })?;
-        let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(format!("{}: {e}", manifest.display())))?;
-        if j["mode"] != "copy" {
-            return Err(Error::Unsupported(format!(
-                "{}: the experts are not packed. Import the model again with: coli import --mode copy",
-                dir.display()
-            )));
-        }
-        if j["parts"].as_u64().unwrap_or(1) != 1 {
-            return Err(Error::Unsupported("models in several files are not supported".into()));
-        }
-        let name = j["gguf"].as_str().ok_or_else(|| bad(format!("{}: no \"gguf\"", manifest.display())))?;
-        Self::read(dir.join(name))
-    }
+/// What a file's header says, before anything is made of it.
+pub(crate) struct Raw {
+    pub size: u64,
+    pub kv: HashMap<String, Value>,
+    pub kv_count: u64,
+    /// The end of the metadata, which starts at byte 24.
+    pub kv_end: u64,
+    pub infos: Vec<Info>,
+    /// Where the data starts.
+    pub data: u64,
+}
 
-    fn read(path: PathBuf) -> Result<Gguf> {
-        let file = File::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+impl Raw {
+    /// `keep` says which arrays are wanted.
+    pub fn read(path: &Path, keep: impl Fn(&str) -> bool) -> Result<Raw> {
+        let file = File::open(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let size = file.metadata()?.len();
         let mut h = Header { r: BufReader::with_capacity(1 << 20, file), left: size };
         if &h.bytes::<4>()? != b"GGUF" {
@@ -231,14 +231,15 @@ impl Gguf {
         if version != 3 && version != 2 {
             return Err(Error::Unsupported(format!("GGUF version {version}")));
         }
-        let (n_tensors, n_kv) = (h.u64()?, h.u64()?);
+        let (n_tensors, kv_count) = (h.u64()?, h.u64()?);
         let mut kv = HashMap::new();
-        for _ in 0..n_kv {
+        for _ in 0..kv_count {
             let key = h.string()?;
             let ty = h.u32()?;
-            let v = h.value(ty, key.starts_with("colibri."))?;
+            let v = h.value(ty, keep(&key))?;
             kv.insert(key, v);
         }
+        let kv_end = size - h.left;
         let mut infos = Vec::new();
         for _ in 0..n_tensors {
             let name = h.string()?;
@@ -255,6 +256,56 @@ impl Gguf {
             _ => return Err(bad("GGUF: bad general.alignment")),
         };
         let data = (size - h.left).next_multiple_of(align);
+        Ok(Raw { size, kv, kv_count, kv_end, infos, data })
+    }
+
+    pub fn str(&self, key: &str) -> Option<&str> {
+        match self.kv.get(key) {
+            Some(Value::Str(s)) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn int(&self, key: &str) -> Option<u64> {
+        match self.kv.get(key) {
+            Some(Value::Int(v)) => Some(*v),
+            _ => None,
+        }
+    }
+    pub fn float(&self, key: &str) -> Option<f64> {
+        match self.kv.get(key) {
+            Some(Value::Float(v)) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+impl Gguf {
+    /// `dir` holds gguf.json and the model it names.
+    pub fn open(dir: &Path) -> Result<Gguf> {
+        let manifest = dir.join("gguf.json");
+        let text = std::fs::read_to_string(&manifest).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}. Import the model with: phoenix import <model.gguf> <directory>", manifest.display()),
+            )
+        })?;
+        let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| bad(format!("{}: {e}", manifest.display())))?;
+        if j["mode"] != "copy" {
+            return Err(Error::Unsupported(format!(
+                "{}: the experts are not packed. Import the model again with: phoenix import",
+                dir.display()
+            )));
+        }
+        if j["parts"].as_u64().unwrap_or(1) != 1 {
+            return Err(Error::Unsupported("models in several files are not supported".into()));
+        }
+        let name = j["gguf"].as_str().ok_or_else(|| bad(format!("{}: no \"gguf\"", manifest.display())))?;
+        Self::read(dir.join(name))
+    }
+
+    fn read(path: PathBuf) -> Result<Gguf> {
+        let raw = Raw::read(&path, |key| key.starts_with("colibri."))?;
+        let (size, data, kv, infos) = (raw.size, raw.data, raw.kv, raw.infos);
         Self::index(path, size, data, &kv, infos)
     }
 
@@ -266,7 +317,7 @@ impl Gguf {
         }
         match kv.get("colibri.layout") {
             Some(Value::Str(l)) if l == "expert-packed-v1" => {}
-            _ => return Err(Error::Unsupported("the experts are not packed. Import the model again with: coli import --mode copy".into())),
+            _ => return Err(Error::Unsupported("the experts are not packed. Import the model again with: phoenix import".into())),
         }
         let int = |k: &str, max: u64| match kv.get(&format!("qwen3moe.{k}")) {
             Some(Value::Int(v)) if (1..=max).contains(v) => Ok(*v as usize),
@@ -358,11 +409,15 @@ impl Gguf {
             .map(|(l, p)| p.ok_or_else(|| bad(format!("layer {l} has no packed experts"))))
             .collect::<Result<Vec<_>>>()?;
         config.vocab = tensors.get("token_embd.weight").ok_or_else(|| bad("GGUF: no token_embd.weight"))?.rows;
-        Ok(Gguf { path, config, tensors, packed })
+        Ok(Gguf { path, size, config, tensors, packed })
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// The file's bytes.
+    pub fn size(&self) -> u64 {
+        self.size
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -385,7 +440,7 @@ impl Gguf {
     }
 }
 
-fn kind(name: &str, id: u64) -> Result<Kind> {
+pub(crate) fn kind(name: &str, id: u64) -> Result<Kind> {
     u32::try_from(id)
         .ok()
         .and_then(Kind::from_ggml)

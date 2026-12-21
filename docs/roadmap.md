@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Propuesta del 2026-12-20, pendiente de aprobación.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -14,10 +14,10 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 |---|---|---|
 | Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3-Coder (1 modelo de 1 familia) |
 | GPU: CUDA, Vulkan, Metal | 131.000 | nada |
-| Importar, convertir y medir modelos | 43.000 | nada |
-| Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | nada: usa los de colibri |
+| Importar, convertir y medir modelos | 43.000 | importar GGUF de `qwen3moe` |
+| Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 2.900.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 5.287.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -26,8 +26,15 @@ tiene un núcleo común y cada familia aporta solo lo que la distingue.
 
 Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cumple su prueba.
 
-1. **Independiente.** `phoenix import`, `chat`, `serve` y `doctor` para Qwen3-Coder, sin Python ni
+1. ✅ **Independiente.** `phoenix import`, `chat`, `serve` y `doctor` para Qwen3-Coder, sin Python ni
    colibri. Prueba: mismas respuestas HTTP que `openai_server.py` y misma memoria.
+   **Resultado:** el archivo importado es idéntico byte a byte al de colibri (11,3 GB, 27 s). Siete
+   peticiones, cada una entera y en streaming, dan el mismo texto y las mismas llamadas a
+   herramientas en los dos servidores, a temperatura 0. Con herramientas el prompt cambia en 3
+   tokens: phoenix usa la plantilla del propio modelo y colibri una copia de la oficial. Pico de
+   2,62 GB con `--ram 2.8`.
+   **Aparte, para la fase 6:** `/metrics`, `/experts`, `/profile` y `/power` (paneles web),
+   `/v1/systemone`, resumen automático de conversaciones largas y probabilidades por token.
 2. **Núcleo común y x86.** AVX2, Linux y Windows; todos los formatos GGUF (Q2 a Q8, IQ, ternarios).
    Prueba: CI en los tres sistemas y una ejecución en 4 GB reales.
 3. **Familias que caben en equipos normales.** Resto de Qwen3.6 (con visión), OLMoE, Inkling-2-Mini,

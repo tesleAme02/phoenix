@@ -1,0 +1,199 @@
+//! Writes the answer to one prompt at a time, and keeps the last conversation for its next turn.
+
+use crate::draft::Draft;
+use crate::model::Model;
+use crate::sample::Sampler;
+use crate::text::Text;
+use crate::{Error, Result};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct Request<'a> {
+    pub prompt: &'a str,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// The same one gives the same answer.
+    pub seed: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// Nobody waits for the answer any more.
+    Cancel,
+    /// What is written is enough.
+    Stop,
+}
+
+/// Where an answer goes. Its errors end the request: nobody is listening.
+pub trait Sink: Send {
+    /// The prompt fits, and is going to be read.
+    fn accept(&mut self, _prompt_tokens: usize) -> Result<()> {
+        Ok(())
+    }
+    /// The bytes of a token. A character may end in the next one.
+    fn piece(&mut self, bytes: &[u8]) -> Result<()>;
+    /// Asked every layer.
+    fn control(&mut self) -> Result<Option<Control>> {
+        Ok(None)
+    }
+}
+
+/// Why there is no answer.
+#[derive(Debug)]
+pub enum Failure {
+    EmptyPrompt,
+    ContextExceeded {
+        prompt: usize,
+        context: usize,
+    },
+    /// The engine's own, which can go on with the next request.
+    Engine(Error),
+    /// The sink's.
+    Sink(Error),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Report {
+    pub prompt: usize,
+    pub made: usize,
+    /// It ended because of `max_tokens` or the context.
+    pub limited: bool,
+    pub control: Option<Control>,
+    /// Writing, once the prompt was read.
+    pub time: Duration,
+    pub wait: Duration,
+    pub hits: u64,
+    pub misses: u64,
+    pub steps: usize,
+    /// The model's clock when it started, for `Model::used_since`.
+    pub clock: u64,
+}
+
+pub struct Engine {
+    pub model: Model,
+    pub text: Arc<Text>,
+    sampler: Sampler,
+    /// The tokens whose keys and values the model holds.
+    held: Vec<u32>,
+}
+
+enum Step {
+    Scores(Vec<f32>),
+    Stopped(Control),
+}
+
+/// Computes `ids` after the first `pos` tokens: the scores after each of them if `each`, or only
+/// after the last.
+fn step(model: &mut Model, ids: &[u32], pos: usize, each: bool, sink: &mut dyn Sink) -> std::result::Result<Step, Failure> {
+    let (mut control, mut failed) = (None, None);
+    let compute = if each { Model::forward_each } else { Model::forward };
+    let scores = compute(model, ids, pos, &mut || {
+        match sink.control() {
+            Ok(c) => control = c,
+            Err(e) => failed = Some(e),
+        }
+        control.is_some() || failed.is_some()
+    });
+    if let Some(e) = failed {
+        return Err(Failure::Sink(e));
+    }
+    Ok(match scores.map_err(Failure::Engine)? {
+        Some(scores) => Step::Scores(scores),
+        None => Step::Stopped(control.unwrap_or(Control::Cancel)),
+    })
+}
+
+impl Engine {
+    pub fn new(model: Model, text: Arc<Text>) -> Engine {
+        Engine { model, text, sampler: Sampler::default(), held: Vec::new() }
+    }
+
+    pub fn answer(&mut self, r: &Request, sink: &mut dyn Sink) -> std::result::Result<Report, Failure> {
+        let (model, held) = (&mut self.model, &mut self.held);
+        let ids = self.text.encode(r.prompt).map_err(Failure::Engine)?;
+        let (n, context) = (ids.len(), model.context());
+        if n == 0 {
+            return Err(Failure::EmptyPrompt);
+        }
+        if n >= context {
+            return Err(Failure::ContextExceeded { prompt: n, context });
+        }
+        sink.accept(n).map_err(Failure::Sink)?;
+
+        // at least one token has to be computed, to know what follows it
+        held.truncate(held.iter().zip(&ids[..n - 1]).take_while(|(a, b)| a == b).count());
+        let clock = model.clock();
+        let mut scores = Vec::new();
+        let mut control = None;
+        while held.len() < n && control.is_none() {
+            // a part at a time, so that a prompt cancelled half way keeps what it read
+            let part = held.len()..n.min(held.len() + model.chunk());
+            match step(model, &ids[part.clone()], part.start, false, sink)? {
+                Step::Scores(x) => {
+                    scores = x;
+                    held.extend(&ids[part]);
+                }
+                Step::Stopped(c) => control = Some(c),
+            }
+        }
+
+        let (start, read) = (Instant::now(), model.stats());
+        let (mut made, mut limited, mut steps) = (0, false, 1);
+        let vocab = model.config().vocab;
+        let most = r.max_tokens.min(context - n);
+        let mut seeded = r.seed.map(Sampler::new);
+        let sampler = seeded.as_mut().unwrap_or(&mut self.sampler);
+        let mut draft = Draft::new(std::mem::take(held));
+        let mut failed = None;
+        while control.is_none() {
+            let next = sampler.pick(&scores[draft.row() * vocab..][..vocab], r.temperature, r.top_p);
+            if self.text.stops().contains(&next) {
+                break;
+            }
+            if let Err(e) = sink.piece(self.text.piece(next)) {
+                failed = Some(Failure::Sink(e));
+                break;
+            }
+            made += 1;
+            if made == most {
+                limited = true;
+                break;
+            }
+            if draft.push(next) {
+                continue;
+            }
+            let (ids, pos) = draft.step(most - made);
+            match step(model, &ids, pos, true, sink) {
+                Ok(Step::Scores(x)) => scores = x,
+                Ok(Step::Stopped(c)) => {
+                    control = Some(c);
+                    break;
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            draft.computed(ids);
+            steps += 1;
+        }
+        *held = draft.held();
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let now = model.stats();
+        Ok(Report {
+            prompt: n,
+            made,
+            limited,
+            control,
+            time: start.elapsed(),
+            wait: now.wait - read.wait,
+            hits: now.hits - read.hits,
+            misses: now.misses - read.misses,
+            steps,
+            clock,
+        })
+    }
+}

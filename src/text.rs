@@ -20,10 +20,7 @@ impl Text {
         if !json.is_object() {
             return Err(bad("not a tokenizer".into()));
         }
-        let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-        let split = json!({"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": false});
-        json["normalizer"] = json!({"type": "NFC"});
-        json["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [split, bytes]});
+        qwen_rules(&mut json);
         let tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
         let added = tokenizer.get_added_tokens_decoder();
         let bytes = byte_chars();
@@ -58,8 +55,15 @@ impl Text {
     }
 }
 
-/// How Qwen2 and Qwen3 split text before merging. colibri's import does not know the name the
+/// Sets how Qwen2 and Qwen3 split text before merging. colibri's import does not know the name the
 /// GGUF gives this rule ("qwen2") and writes GPT-2's, which gives other tokens.
+pub fn qwen_rules(tokenizer: &mut serde_json::Value) {
+    let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
+    let split = json!({"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": false});
+    tokenizer["normalizer"] = json!({"type": "NFC"});
+    tokenizer["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [split, bytes]});
+}
+
 const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The character GPT-2's vocabularies write each byte as.

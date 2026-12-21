@@ -21,7 +21,10 @@ const CHUNK: usize = 1024;
 /// Code, tokenizer and the buffers of a chunk.
 const SCRATCH: u64 = 270 << 20;
 /// Two fill the M1's disk. With more, what was guessed wrong slows what is needed.
-const READ_THREADS: usize = 2;
+pub(crate) const READ_THREADS: usize = 2;
+
+/// The memory that the system keeps for itself, unless told otherwise.
+pub const SYSTEM: u64 = 1_200_000_000;
 
 struct Weight {
     kind: Kind,
@@ -85,7 +88,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         // what a 4 GB machine can spare its engine; a bigger one has more to give
-        let ram = sys::physical_memory().saturating_sub(1_200_000_000).min(sys::available_memory());
+        let ram = sys::physical_memory().saturating_sub(SYSTEM).min(sys::available_memory());
         Options { ram, context: 4096, chunk: CHUNK, threads: sys::fast_cores() }
     }
 }
@@ -130,24 +133,37 @@ fn gb(b: u64) -> f64 {
 }
 
 impl Model {
-    pub fn load(dir: &Path, o: &Options) -> Result<Model> {
-        let gguf = Arc::new(Gguf::open(dir)?);
-        let c = gguf.config().clone();
-        let (d, heads, kv) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let context = o.context.clamp(1, c.context);
+    /// The memory below which the model does not run.
+    pub fn least(gguf: &Gguf, context: usize) -> u64 {
+        let c = gguf.config();
+        dense_bytes(gguf) + SCRATCH + kv_bytes(c, context.clamp(1, c.context)) + (c.top_k * c.layers * gguf.slot_bytes()) as u64
+    }
 
-        // checked with the whole context, so that a long conversation cannot run out later
-        let dense = dense_bytes(&gguf);
-        let slots = |kv: u64| o.ram.saturating_sub(dense + SCRATCH + kv) / (gguf.slot_bytes() * c.layers) as u64;
-        if slots(kv_bytes(&c, context)) < c.top_k as u64 {
-            let need = dense + SCRATCH + kv_bytes(&c, context) + (c.top_k * c.layers * gguf.slot_bytes()) as u64;
+    /// The experts a layer that fit with the whole context, so that a long conversation cannot run
+    /// out later; or why the model does not fit.
+    pub fn plan(gguf: &Gguf, o: &Options) -> Result<usize> {
+        let c = gguf.config();
+        let context = o.context.clamp(1, c.context);
+        let slots = room(gguf, o.ram, context);
+        if slots < c.top_k {
+            let need = Model::least(gguf, context);
             return Err(Error::OutOfMemory(format!(
                 "this model needs {:.2} GB with a context of {context} tokens, and may use {:.2}. --ram gives it more",
                 gb(need),
                 gb(o.ram)
             )));
         }
+        Ok(slots.min(c.experts))
+    }
 
+    pub fn load(dir: &Path, o: &Options) -> Result<Model> {
+        let gguf = Arc::new(Gguf::open(dir)?);
+        let c = gguf.config().clone();
+        let (d, heads, kv) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let context = o.context.clamp(1, c.context);
+
+        Model::plan(&gguf, o)?;
+        let dense = dense_bytes(&gguf);
         let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path())? };
         let layers = (0..c.layers)
             .map(|i| {
@@ -175,7 +191,7 @@ impl Model {
         };
         let budget = o.ram - dense - SCRATCH;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build().map_err(|e| Error::OutOfMemory(e.to_string()))?;
-        let cache = Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, slots(0).min(c.experts as u64) as usize);
+        let cache = Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0).min(c.experts));
         Ok(Model { c, embed, norm, output, layers, cache, budget, context, chunk: o.chunk.max(1), pool: Arc::new(pool), gguf })
     }
 
@@ -450,6 +466,12 @@ fn normed(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 
 fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+}
+
+/// The experts a layer that fit in `ram` beside a conversation of `len` tokens.
+fn room(g: &Gguf, ram: u64, len: usize) -> usize {
+    let c = g.config();
+    (ram.saturating_sub(dense_bytes(g) + SCRATCH + kv_bytes(c, len)) / (g.slot_bytes() * c.layers) as u64) as usize
 }
 
 /// Keys and values of `len` positions, in whole steps.

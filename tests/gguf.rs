@@ -41,7 +41,7 @@ fn rejects_link_mode() {
     let d = edited("link", |_| ());
     let j = d.0.join("gguf.json");
     std::fs::write(&j, std::fs::read_to_string(&j).unwrap().replace("copy", "link")).unwrap();
-    assert!(message(Gguf::open(&d.0)).contains("coli import --mode copy"));
+    assert!(message(Gguf::open(&d.0)).contains("phoenix import"));
 }
 
 #[test]

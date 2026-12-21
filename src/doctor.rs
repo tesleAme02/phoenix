@@ -1,0 +1,98 @@
+//! Says whether this machine can run a model, and how well.
+
+use crate::gguf::Gguf;
+use crate::model::{Model, Options};
+use crate::prompt::Template;
+use crate::reader::Reader;
+use crate::sys::{self, AlignedBuf};
+use crate::text::Text;
+use crate::{Error, Result};
+use std::path::Path;
+use std::sync::mpsc::channel;
+use std::time::Instant;
+
+const SAMPLE: u64 = 1 << 30;
+
+fn gb(b: u64) -> f64 {
+    b as f64 / 1e9
+}
+
+/// Prints what it finds. False if something keeps the model from running.
+pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
+    let mut good = true;
+    let mut say = |ok: bool, what: String| {
+        good &= ok;
+        println!("{} {what}", if ok { "ok  " } else { "FAIL" });
+    };
+    if cfg!(target_arch = "aarch64") {
+        say(true, format!("processor: ARM with {} fast cores", sys::fast_cores()));
+    } else {
+        println!("slow processor: only ARM has fast code yet; the model runs, many times slower");
+    }
+    println!("ok   memory: {:.1} GB, {:.1} free now", gb(sys::physical_memory()), gb(sys::available_memory()));
+    let Some(dir) = dir else {
+        println!("Name a model's directory to check it too.");
+        return Ok(good);
+    };
+    let gguf = match Gguf::open(dir) {
+        Ok(g) => g,
+        Err(e) => {
+            say(false, format!("model: {e}"));
+            return Ok(false);
+        }
+    };
+    let c = gguf.config();
+    say(true, format!("model: {} layers, {} experts a layer, {} of them a token, {:.1} GB", c.layers, c.experts, c.top_k, gb(gguf.size())));
+    match Text::load(dir).and_then(|_| Template::load(dir)) {
+        Ok(Some(_)) => say(true, "tokenizer and chat template".into()),
+        Ok(None) => println!("note tokenizer: good; the model has no chat template, so it cannot chat"),
+        Err(e) => say(false, format!("tokenizer: {e}")),
+    }
+    match Model::plan(&gguf, options) {
+        Ok(slots) => {
+            let share = 100.0 * slots as f64 / c.experts as f64;
+            say(
+                true,
+                format!(
+                    "fits in {:.2} GB with {} tokens of context: {slots} experts a layer in memory ({share:.0} %)",
+                    gb(options.ram),
+                    options.context.min(c.context)
+                ),
+            );
+        }
+        Err(Error::OutOfMemory(e)) => say(false, e),
+        Err(e) => return Err(e),
+    }
+    let speed = disk(&gguf)?;
+    let slow =
+        if speed < 1.0 { ". Under 1 GB/s most of the time goes in waiting: a faster disk helps more than anything else" } else { "" };
+    println!("ok   disk: experts are read at {speed:.1} GB/s{slow}");
+    Ok(good)
+}
+
+/// GB a second, reading as the engine does.
+fn disk(g: &Gguf) -> Result<f64> {
+    let reader = Reader::new(g.path(), crate::model::READ_THREADS)?;
+    let (tx, rx) = channel();
+    let c = g.config();
+    let (each, all) = (g.slot_bytes(), c.layers * c.experts);
+    let n = (SAMPLE / each as u64).clamp(1, all as u64) as usize;
+    let mut buffers = (0..2 * crate::model::READ_THREADS).map(|_| AlignedBuf::new(each)).collect::<std::io::Result<Vec<_>>>()?;
+    let (start, mut bytes, mut done, mut next) = (Instant::now(), 0, 0, 0);
+    while done < n {
+        while next < n {
+            let Some(buf) = buffers.pop() else { break };
+            // apart from each other, as experts are
+            let i = next * (all / n);
+            let e = g.expert(i / c.experts, i % c.experts);
+            reader.submit(e.bytes as u64, e.offset, buf, e.bytes, &tx);
+            next += 1;
+        }
+        let d = rx.recv().expect("a sender is held here");
+        d.result?;
+        bytes += d.tag;
+        done += 1;
+        buffers.push(d.buf);
+    }
+    Ok(bytes as f64 / 1e9 / start.elapsed().as_secs_f64())
+}

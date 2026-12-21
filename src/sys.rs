@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Zeroed pages straight from the system. Untouched pages cost nothing and dropping it returns
 /// them at once, which an allocator does not promise.
@@ -144,6 +145,16 @@ pub fn available_memory() -> u64 {
     proc_kb("/proc/meminfo", "MemAvailable:").unwrap_or(u64::MAX)
 }
 
+/// The free bytes of the disk that holds `path`, or None when it cannot be told.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: the path is a C string, and the struct is plain integers that the call fills.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut s) == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+}
+
 /// The machine's memory, in bytes.
 pub fn physical_memory() -> u64 {
     // SAFETY: sysconf only reads settings.
@@ -165,4 +176,34 @@ pub fn fast_cores() -> usize {
         }
     }
     all
+}
+
+/// What Ctrl-C does.
+#[derive(Clone, Copy)]
+pub enum OnInterrupt {
+    Leave = 0,
+    /// `interrupted` tells of it.
+    Remember = 1,
+}
+
+static ON_INTERRUPT: AtomicU8 = AtomicU8::new(OnInterrupt::Leave as u8);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub fn on_interrupt(what: OnInterrupt) {
+    extern "C" fn handle(_: libc::c_int) {
+        if ON_INTERRUPT.load(Ordering::Relaxed) == OnInterrupt::Leave as u8 {
+            // SAFETY: a signal handler may call _exit.
+            unsafe { libc::_exit(130) }
+        }
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+    INTERRUPTED.store(false, Ordering::Relaxed);
+    ON_INTERRUPT.store(what as u8, Ordering::Relaxed);
+    // SAFETY: the handler only touches atomics and calls _exit, which signal handlers may do.
+    unsafe { libc::signal(libc::SIGINT, handle as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+}
+
+/// Whether there was a Ctrl-C since `on_interrupt`.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }

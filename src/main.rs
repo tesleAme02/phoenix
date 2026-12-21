@@ -1,22 +1,195 @@
+use phoenix::api;
 use phoenix::draft::Draft;
-use phoenix::model::{Model, Options};
+use phoenix::engine::Engine;
+use phoenix::gguf::Gguf;
+use phoenix::model::{Model, Options, SYSTEM};
 use phoenix::sample::likeliest;
 use phoenix::text::Text;
-use phoenix::{Error, Result, serve, sys};
+use phoenix::{Error, Result, serve, sys, terminal};
 use std::io::{BufReader, Write};
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE: &str = "usage: phoenix <model directory> --prompt <file> [--tokens N] [--ram GB] [--context N] [--threads N] [--chunk N]
-Continues the file's text, picking the likeliest token, and reports the speed.
-To serve it: COLI_ENGINE=<this program> coli serve --model <model directory> --ram GB
-The model comes from: coli import <model.gguf> <directory> --mode copy";
+const USAGE: &str = "phoenix runs large mixture-of-experts models in little memory.
+
+  phoenix import <model.gguf> [directory]   prepare a downloaded model
+  phoenix chat <directory>                  talk with it
+  phoenix serve <directory>                 an OpenAI- and Anthropic-compatible server
+  phoenix doctor [directory]                check this machine, and the model
+  phoenix run <directory> --prompt <file>   continue a text and report the speed
+
+  --ram GB         memory for the whole program (what is free, less what the system needs)
+  --ctx N          tokens a conversation may have (4096; serve 8192)
+  --threads N      (the fast cores)
+  chat:   --system TEXT  --temp T (0.7)
+  serve:  --port N (8000)  --host ADDRESS (127.0.0.1)  --api-key KEY  --name MODEL
+          --allow-host NAME, --origin URL: who else may use it; both can be repeated
+  run:    --tokens N (64)";
+
+fn usage() -> Error {
+    Error::Format(USAGE.into())
+}
+
+/// The options after a command, by name, and what is not one.
+struct Args {
+    plain: Vec<String>,
+    named: Vec<(String, String)>,
+}
+
+impl Args {
+    fn read(allowed: &[&str]) -> Result<Args> {
+        let mut a = Args { plain: Vec::new(), named: Vec::new() };
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            let Some(name) = arg.strip_prefix("--") else {
+                a.plain.push(arg);
+                continue;
+            };
+            if !allowed.contains(&name) && !["ram", "ctx", "context", "threads", "chunk"].contains(&name) {
+                return Err(Error::Format(format!("there is no --{name} here\n\n{USAGE}")));
+            }
+            let value = args.next().ok_or_else(|| Error::Format(format!("--{name} needs a value")))?;
+            a.named.push((name.into(), value));
+        }
+        Ok(a)
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        self.named.iter().rev().find(|n| n.0 == name).map(|n| n.1.as_str())
+    }
+    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T> {
+        self.get(name).map_or(Ok(default), |v| v.parse().map_err(|_| Error::Format(format!("--{name} {v}: not a number"))))
+    }
+    fn all(&self, name: &str) -> Vec<String> {
+        self.named.iter().filter(|n| n.0 == name).map(|n| n.1.clone()).collect()
+    }
+    fn dir(&self) -> Result<&Path> {
+        match &self.plain[..] {
+            [dir] => Ok(Path::new(dir)),
+            _ => Err(usage()),
+        }
+    }
+    fn options(&self, context: usize) -> Result<Options> {
+        let mut o = Options { context, ..Options::default() };
+        if self.get("ram").is_some() {
+            o.ram = (self.number("ram", 0.0f64)? * 1e9) as u64;
+        }
+        o.context = self.number("ctx", self.number("context", o.context)?)?;
+        o.threads = self.number("threads", o.threads)?;
+        o.chunk = self.number("chunk", o.chunk)?;
+        Ok(o)
+    }
+}
 
 fn main() {
+    // colibri starts its engines with a cache size as their only argument
     let served = std::env::var("SERVE").is_ok_and(|v| v == "1");
-    if let Err(e) = if served { run_server() } else { run() } {
+    let command = std::env::args().nth(1).unwrap_or_default();
+    let r = match command.as_str() {
+        _ if served => run_server(),
+        "import" => import(),
+        "chat" => chat(),
+        "serve" => serve_api(),
+        "doctor" => check(),
+        "run" => run(),
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("phoenix {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err(usage()),
+    };
+    if let Err(e) = r {
         eprintln!("phoenix: {e}");
         std::process::exit(1);
+    }
+}
+
+fn import() -> Result<()> {
+    let args = Args::read(&[])?;
+    let (source, dir) = match &args.plain[..] {
+        [source] => (Path::new(source), Path::new(source).with_extension("")),
+        [source, dir] => (Path::new(source), dir.into()),
+        _ => return Err(usage()),
+    };
+    let mut shown = 0;
+    phoenix::import::import(source, &dir, |done, all| {
+        let percent = done * 100 / all.max(1);
+        if percent > shown {
+            shown = percent;
+            eprint!("\r{percent} % of {:.1} GB", all as f64 / 1e9);
+        }
+    })?;
+    eprintln!();
+    println!("The model is ready. The GGUF is no longer needed. Talk with it:\n  phoenix chat {}", dir.display());
+    Ok(())
+}
+
+fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::Template>)> {
+    let (dir, mut o) = (args.dir()?, args.options(context)?);
+    if args.get("ram").is_none() {
+        // what is free now is a careful guess: the system can make room for what the model needs
+        let least = Model::least(&Gguf::open(dir)?, o.context);
+        if least > o.ram && least + SYSTEM <= phoenix::sys::physical_memory() {
+            eprintln!(
+                "Only {:.2} GB of memory are free and the model needs {:.2}: close other programs if it is slow.",
+                o.ram as f64 / 1e9,
+                least as f64 / 1e9
+            );
+            o.ram = least;
+        }
+    }
+    let (engine, template) = api::load(dir, &o)?;
+    eprintln!(
+        "{} experts a layer in {:.2} GB, {} tokens of context, {} threads",
+        engine.model.slots(),
+        o.ram as f64 / 1e9,
+        engine.model.context(),
+        o.threads
+    );
+    Ok((engine, template))
+}
+
+fn chat() -> Result<()> {
+    let args = Args::read(&["system", "temp"])?;
+    let temperature = args.number("temp", 0.7f32)?;
+    if !(0.0..=2.0).contains(&temperature) {
+        return Err(Error::Format("--temp goes from 0 to 2".into()));
+    }
+    let (mut engine, template) = open(&args, 4096)?;
+    let template = template.ok_or_else(|| Error::Unsupported("this model has no chat template".into()))?;
+    terminal::chat(&mut engine, &template, args.get("system"), temperature)
+}
+
+fn serve_api() -> Result<()> {
+    let args = Args::read(&["host", "port", "api-key", "name", "allow-host", "origin"])?;
+    let (host, port) = (args.get("host").unwrap_or("127.0.0.1"), args.number("port", 8000u16)?);
+    let key = args.get("api-key").map(str::to_string).or_else(|| std::env::var("PHOENIX_API_KEY").ok()).filter(|k| !k.is_empty());
+    // before the model, which takes longer: a port in use should be said at once
+    let listener = TcpListener::bind((host, port)).map_err(|e| std::io::Error::new(e.kind(), format!("{host}:{port}: {e}")))?;
+    let id = args.get("name").map_or_else(|| args.dir().map(api::model_id), |n| Ok(n.into()))?;
+    let (engine, template) = open(&args, 8192)?;
+    let address = listener.local_addr()?;
+    let mut hosts = args.all("allow-host");
+    hosts.push(host.into());
+    if !address.ip().is_loopback() && key.is_none() {
+        eprintln!("Anyone who reaches {address} can use this server: --api-key KEY asks for a key.");
+    }
+    eprintln!("The model {id} is served at http://{address}/v1");
+    let settings = api::Settings { id, key, hosts, origins: args.all("origin") };
+    Arc::new(api::Server::new(engine, template, settings)).run(listener)
+}
+
+fn check() -> Result<()> {
+    let args = Args::read(&[])?;
+    let dir = if args.plain.is_empty() { None } else { Some(args.dir()?) };
+    match phoenix::doctor::check(dir, &args.options(4096)?)? {
+        true => Ok(()),
+        false => Err(Error::Unsupported("this will not work until what FAILs is solved".into())),
     }
 }
 
@@ -48,10 +221,10 @@ fn run_server() -> Result<()> {
             model.context(),
             o.threads
         );
-        Ok((model, Text::load(&dir)?, slots))
+        Ok((Engine::new(model, Text::load(&dir)?.into()), slots))
     };
     match load() {
-        Ok((model, text, slots)) => serve::serve(model, text, slots, BufReader::new(std::io::stdin()), std::io::stdout()),
+        Ok((engine, slots)) => serve::serve(engine, slots, BufReader::new(std::io::stdin()), std::io::stdout()),
         Err(e) => {
             let kind = match e {
                 Error::Io(_) => "io",
@@ -66,32 +239,14 @@ fn run_server() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let usage = || Error::Format(USAGE.into());
-    let mut args = std::env::args().skip(1);
-    let (mut dir, mut prompt, mut tokens, mut o) = (None, None, 64usize, Options::default());
-    while let Some(a) = args.next() {
-        if !a.starts_with("--") {
-            dir = Some(PathBuf::from(a));
-            continue;
-        }
-        let v = args.next().ok_or_else(usage)?;
-        let n = || v.parse::<usize>().map_err(|_| usage());
-        match a.as_str() {
-            "--prompt" => prompt = Some(PathBuf::from(v)),
-            "--tokens" => tokens = n()?,
-            "--ram" => o.ram = (v.parse::<f64>().map_err(|_| usage())? * 1e9) as u64,
-            "--context" => o.context = n()?,
-            "--threads" => o.threads = n()?,
-            "--chunk" => o.chunk = n()?,
-            _ => return Err(usage()),
-        }
-    }
-    let (dir, prompt) = (dir.ok_or_else(usage)?, prompt.ok_or_else(usage)?);
+    let args = Args::read(&["prompt", "tokens"])?;
+    let (dir, prompt, tokens, o) =
+        (args.dir()?, args.get("prompt").ok_or_else(usage)?, args.number("tokens", 64usize)?, args.options(4096)?);
 
     let start = Instant::now();
-    let text = Text::load(&dir)?;
+    let text = Text::load(dir)?;
     let ids = text.encode(&std::fs::read_to_string(prompt)?)?;
-    let mut model = Model::load(&dir, &o)?;
+    let mut model = Model::load(dir, &o)?;
     eprintln!("loaded in {:.1} s: {} experts a layer, {} threads", start.elapsed().as_secs_f64(), model.slots(), o.threads);
 
     let start = Instant::now();

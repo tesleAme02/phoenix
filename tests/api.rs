@@ -1,0 +1,328 @@
+//! The server, over the network as its clients use it.
+mod common;
+use common::*;
+use phoenix::api::{Server, Settings, load};
+use phoenix::model::Options;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// ChatML, with the calls to tools written as the model writes them.
+const TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}{% for c in m.tool_calls or [] %}<tool_call>{{ c.function.name }} \
+{{ c.function.arguments | tojson }}</tool_call>{% endfor %}<|im_end|>\n{% endfor %}{% if tools %}{{ tools | tojson }}{% endif %}\
+{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+fn settings() -> Settings {
+    Settings { id: "tiny".into(), key: None, hosts: vec!["my.lan".into()], origins: vec!["http://page.test".into()] }
+}
+
+fn start(name: &str, context: usize, settings: Settings) -> SocketAddr {
+    let dir = edited(name, |_| ());
+    std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": TEMPLATE}).to_string()).unwrap();
+    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Arc::new(Server::new(engine, template, settings));
+    std::thread::spawn(move || {
+        let _dir = dir;
+        server.run(listener)
+    });
+    address
+}
+
+fn send(to: SocketAddr, bytes: &[u8]) -> String {
+    let mut s = TcpStream::connect(to).unwrap();
+    s.write_all(bytes).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn raw(method: &str, path: &str, headers: &str, body: &str) -> Vec<u8> {
+    let host = if headers.contains("Host:") { "" } else { "Host: localhost\r\n" };
+    format!("{method} {path} HTTP/1.1\r\n{host}{headers}Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+fn status(answer: &str) -> u16 {
+    answer.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+fn body(answer: &str) -> Value {
+    serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn post(to: SocketAddr, path: &str, mut b: Value) -> (u16, Value) {
+    if b.get("model").is_none() {
+        b["model"] = "tiny".into();
+    }
+    let a = send(to, &raw("POST", path, "", &b.to_string()));
+    (status(&a), body(&a))
+}
+
+/// The events of a stream, with their names if they have them.
+fn stream(to: SocketAddr, path: &str, mut b: Value) -> Vec<(String, Value)> {
+    b["model"] = "tiny".into();
+    b["stream"] = true.into();
+    let a = send(to, &raw("POST", path, "", &b.to_string()));
+    let (head, events) = a.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("text/event-stream"), "{a}");
+    let one = |e: &str| {
+        let (name, data) = e.strip_prefix("event: ").map_or(("", e), |e| e.split_once('\n').unwrap());
+        let data = data.strip_prefix("data: ").unwrap();
+        (name.to_string(), if data == "[DONE]" { Value::Null } else { serde_json::from_str(data).unwrap() })
+    };
+    events.trim_end().split("\n\n").map(one).collect()
+}
+
+fn hello() -> Value {
+    json!([{"role": "user", "content": "Hi"}])
+}
+
+#[test]
+fn the_same_answer_whole_and_in_pieces() {
+    let to = start("api-same", 600, settings());
+    let ask = json!({"messages": hello(), "max_tokens": 12, "temperature": 0});
+    let (s, whole) = post(to, "/v1/chat/completions", ask.clone());
+    let text = whole["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!((s, &whole["object"], &whole["choices"][0]["finish_reason"]), (200, &json!("chat.completion"), &json!("length")));
+    assert_eq!(whole["usage"]["completion_tokens"], 12);
+    assert_eq!(whole["usage"]["total_tokens"], whole["usage"]["prompt_tokens"].as_u64().unwrap() + 12);
+    assert!(!text.is_empty());
+
+    let mut ask = ask;
+    ask["stream_options"] = json!({"include_usage": true});
+    let events = stream(to, "/v1/chat/completions", ask);
+    let choice = |e: &(String, Value)| e.1["choices"][0].clone();
+    assert_eq!(choice(&events[0])["delta"], json!({"role": "assistant", "content": ""}));
+    let joined: String = events.iter().filter_map(|e| choice(e)["delta"]["content"].as_str().map(str::to_string)).collect();
+    assert_eq!(joined, text);
+    let n = events.len();
+    assert_eq!(events[n - 1].1, Value::Null);
+    assert_eq!((&events[n - 2].1["usage"], &events[n - 2].1["choices"]), (&whole["usage"], &json!([])));
+    assert_eq!(choice(&events[n - 3])["finish_reason"], "length");
+
+    // Anthropic's, of the same conversation
+    let ask = json!({"messages": hello(), "max_tokens": 12, "temperature": 0});
+    let (s, a) = post(to, "/v1/messages", ask.clone());
+    assert_eq!((s, &a["content"], &a["stop_reason"]), (200, &json!([{"type": "text", "text": text}]), &json!("max_tokens")));
+    assert_eq!(a["usage"], json!({"input_tokens": whole["usage"]["prompt_tokens"], "output_tokens": 12}));
+    let events = stream(to, "/v1/messages", ask.clone());
+    let names: Vec<&str> = events.iter().map(|e| &e.0[..]).filter(|n| *n != "content_block_delta").collect();
+    assert_eq!(names, ["message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop"]);
+    assert!(events.iter().all(|e| e.1["type"] == e.0));
+    assert_eq!(events.iter().filter_map(|e| e.1["delta"]["text"].as_str()).collect::<String>(), text);
+    let (_, n) = post(to, "/v1/messages/count_tokens", json!({"messages": hello()}));
+    assert_eq!(n["input_tokens"], whole["usage"]["prompt_tokens"]);
+
+    // and as plain text
+    let prompt = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+    let ask = json!({"prompt": prompt, "max_tokens": 12, "temperature": 0});
+    let (_, t) = post(to, "/v1/completions", ask.clone());
+    assert_eq!((&t["object"], t["choices"][0]["text"].as_str()), (&json!("text_completion"), Some(text)));
+    let events = stream(to, "/v1/completions", ask);
+    assert_eq!(events.iter().filter_map(|e| e.1["choices"][0]["text"].as_str()).collect::<String>(), text);
+}
+
+#[test]
+fn stops_and_seeds() {
+    let to = start("api-stops", 600, settings());
+    let ask = |more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 40, "temperature": 0});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(to, "/v1/chat/completions", b).1["choices"][0].clone()
+    };
+    let text = ask(json!({}))["message"]["content"].as_str().unwrap().to_string();
+    // cut inside of a token
+    let stop = &text[text.len() / 2..][..4];
+    let cut = ask(json!({"stop": [stop, "never"]}));
+    assert_eq!((cut["message"]["content"].as_str().unwrap(), &cut["finish_reason"]), (text.split(stop).next().unwrap(), &json!("stop")));
+    let (_, a) = post(to, "/v1/messages", json!({"messages": hello(), "max_tokens": 40, "temperature": 0, "stop_sequences": [stop]}));
+    assert_eq!((&a["stop_reason"], &a["stop_sequence"]), (&json!("stop_sequence"), &json!(stop)));
+
+    let hot = |seed: i64| ask(json!({"temperature": 2, "top_p": 1, "seed": seed}))["message"]["content"].clone();
+    assert_eq!(hot(-5), hot(-5));
+    assert_ne!(hot(1), hot(2));
+}
+
+#[test]
+fn bad_requests_say_what_is_wrong() {
+    let to = start("api-bad", 100, settings());
+    let tool = json!({"type": "function", "function": {"name": "f"}});
+    for (more, param) in [
+        (json!({"messages": []}), "messages"),
+        (json!({"messages": [{"role": "robot", "content": "x"}]}), "messages.0.role"),
+        (json!({"messages": [{"role": "user", "content": 5}]}), "messages.0.content"),
+        (json!({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}), "messages.0.content"),
+        (json!({"messages": ["x"]}), "messages.0.role"),
+        (json!({"max_tokens": 0}), "max_tokens"),
+        (json!({"max_completion_tokens": "9"}), "max_completion_tokens"),
+        (json!({"temperature": 2.5}), "temperature"),
+        (json!({"top_p": 0}), "top_p"),
+        (json!({"n": 2}), "n"),
+        (json!({"logprobs": true}), "logprobs"),
+        (json!({"stop": ["a", ""]}), "stop"),
+        (json!({"stop": 5}), "stop"),
+        (json!({"stop": ["a", 5]}), "stop"),
+        (json!({"stream": "yes"}), "stream"),
+        (json!({"seed": 1.5}), "seed"),
+        (json!({"tools": {}}), "tools"),
+        (json!({"tools": [{"function": {}}]}), "tools.0"),
+        (json!({"tools": [{"function": {"name": "f", "parameters": {"required": [1]}}}]}), "tools.0"),
+        (json!({"tool_choice": "required"}), "tool_choice"),
+        (json!({"tools": [tool], "tool_choice": {"function": {"name": "g"}}}), "tool_choice"),
+        (json!({"response_format": {"type": "xml"}}), "response_format"),
+        (json!({"messages": [{"role": "user", "content": "long ".repeat(200)}]}), "messages"),
+    ] {
+        let mut b = json!({"messages": hello()});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, e) = post(to, "/v1/chat/completions", b);
+        assert_eq!((s, e["error"]["param"].as_str()), (400, Some(param)), "{more}: {e}");
+        assert_eq!(e["error"]["type"], "invalid_request_error");
+    }
+    // the stream had not started, so this is an error like the others
+    let long = json!({"messages": [{"role": "user", "content": "long ".repeat(200)}], "stream": true});
+    let (s, e) = post(to, "/v1/chat/completions", long);
+    assert_eq!((s, &e["error"]["code"]), (400, &json!("context_length_exceeded")));
+    let (s, e) = post(to, "/v1/chat/completions", json!({"model": "gpt", "messages": hello()}));
+    assert_eq!((s, &e["error"]["code"]), (404, &json!("model_not_found")));
+    let (s, e) = post(to, "/v1/messages", json!({"messages": hello()}));
+    assert_eq!((s, &e["type"], &e["error"]["type"]), (400, &json!("error"), &json!("invalid_request_error")));
+    assert_eq!(post(to, "/v1/nothing", json!({})).0, 404);
+    // it still works
+    assert_eq!(post(to, "/v1/chat/completions", json!({"messages": hello(), "max_tokens": 2})).0, 200);
+}
+
+#[test]
+fn bad_http() {
+    let to = start("api-http", 100, settings());
+    for (bytes, want) in [
+        (&b"nonsense\r\n\r\n"[..], 400),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}", 400),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n", 400),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999999\r\n\r\n{}", 413),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{\"a\"", 400),
+        (b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n[]", 400),
+        (b"PUT /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n", 405),
+    ] {
+        assert_eq!(status(&send(to, bytes)), want, "{}", String::from_utf8_lossy(bytes));
+    }
+    let long = format!("GET / HTTP/1.1\r\nHost: localhost\r\nX: {}\r\n\r\n", "a".repeat(200_000));
+    assert_eq!(status(&send(to, long.as_bytes())), 431);
+    let deep = format!("{}1{}", "[".repeat(100_000), "]".repeat(100_000));
+    assert_eq!(status(&send(to, &raw("POST", "/v1/completions", "", &deep))), 400);
+    // a request in pieces, and one that hangs up in the middle
+    drop(TcpStream::connect(to).unwrap().write_all(b"POST /v1/comp"));
+    let mut s = TcpStream::connect(to).unwrap();
+    for part in raw("GET", "/v1/models", "", "").chunks(7) {
+        s.write_all(part).unwrap();
+        s.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert_eq!(body(&out)["data"][0]["id"], "tiny");
+}
+
+#[test]
+fn who_may_use_it() {
+    let to = start("api-auth", 100, Settings { key: Some("secret".into()), ..settings() });
+    let models = |headers: &str| send(to, &raw("GET", "/v1/models", headers, ""));
+    assert_eq!(status(&models("")), 401);
+    assert_eq!(status(&models("Authorization: Bearer secreT\r\n")), 401);
+    assert_eq!(status(&models("Authorization: Bearer secret\r\n")), 200);
+    assert_eq!(status(&models("x-api-key: secret\r\n")), 200);
+    // a name that someone else's page made point here
+    assert_eq!(status(&models("Host: evil.test\r\nx-api-key: secret\r\n")), 403);
+    assert_eq!(status(&models("Host: my.lan:8000\r\nx-api-key: secret\r\n")), 200);
+    assert_eq!(status(&models("Host: [::1]:8000\r\nx-api-key: secret\r\n")), 200);
+    let health = send(to, &raw("GET", "/health", "", ""));
+    assert_eq!(body(&health), json!({"status": "ok"}));
+
+    let ask = json!({"model": "tiny", "prompt": "Hi", "max_tokens": 1}).to_string();
+    let from = |origin: &str| send(to, &raw("POST", "/v1/completions", &format!("x-api-key: secret\r\nOrigin: {origin}\r\n"), &ask));
+    assert_eq!(status(&from("http://evil.test")), 403);
+    assert_eq!(status(&from("http://localhost")), 200);
+    let known = from("http://page.test");
+    assert!(status(&known) == 200 && known.contains("Access-Control-Allow-Origin: http://page.test\r\n"));
+    let ask = send(to, &raw("OPTIONS", "/v1/completions", "Origin: http://page.test\r\n", ""));
+    assert!(status(&ask) == 204 && ask.contains("Access-Control-Allow-Headers"));
+}
+
+#[test]
+fn who_leaves_frees_the_engine() {
+    let to = start("api-leave", 4096, settings());
+    let long = json!({"model": "tiny", "prompt": "Hi", "max_tokens": 4000, "temperature": 2, "top_p": 1, "stream": true}).to_string();
+    let mut s = TcpStream::connect(to).unwrap();
+    s.write_all(&raw("POST", "/v1/completions", "", &long)).unwrap();
+    s.read_exact(&mut [0; 600]).unwrap();
+    // another waits, and gives up
+    let mut waits = TcpStream::connect(to).unwrap();
+    waits.write_all(&raw("POST", "/v1/completions", "", &long)).unwrap();
+    let queued = |n: u64| {
+        let start = Instant::now();
+        while body(&send(to, &raw("GET", "/health", "", "")))["queued"] != n {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    queued(1);
+    drop(waits);
+    queued(0);
+    drop(s);
+    let start = Instant::now();
+    assert_eq!(post(to, "/v1/completions", json!({"prompt": "Hi", "max_tokens": 2})).0, 200);
+    assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_full_queue_says_so() {
+    let to = start("api-queue", 4096, settings());
+    let ask = |n: usize| json!({"model": "tiny", "prompt": "Hi", "max_tokens": n, "temperature": 2, "top_p": 1}).to_string();
+    let open = |n: usize| {
+        let mut s = TcpStream::connect(to).unwrap();
+        s.write_all(&raw("POST", "/v1/completions", "", &ask(n))).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s
+    };
+    let _busy = open(4000);
+    let waiting: Vec<TcpStream> = (0..8).map(|_| open(1)).collect();
+    let full = send(to, &raw("POST", "/v1/completions", "", &ask(1)));
+    assert!(status(&full) == 429 && full.contains("Retry-After"), "{full}");
+    drop(_busy);
+    for mut s in waiting {
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert_eq!(status(&out), 200);
+    }
+}
+
+#[test]
+fn conversations_reach_the_template() {
+    let to = start("api-template", 4096, settings());
+    let count = |path: &str, b: Value| post(to, path, b).1;
+    let tools = json!([{"name": "f", "input_schema": {"type": "object", "properties": {}}}]);
+    let anthropic = json!({"system": [{"type": "text", "text": "Be brief."}], "max_tokens": 1, "tools": tools, "messages": [
+        {"role": "user", "content": "Go"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm", "signature": "s"}, {"type": "text", "text": "Yes"},
+                                          {"type": "tool_use", "id": "1", "name": "f", "input": {"a": 1}}]},
+        {"role": "user", "content": [{"type": "text", "text": "and"}, {"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": "done"}]}]}]});
+    let openai = json!({"max_tokens": 1, "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}], "messages": [
+        {"role": "developer", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "Go"}]},
+        {"role": "assistant", "content": "Yes", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "done"},
+        {"role": "user", "content": "and"}]});
+    let a = count("/v1/messages/count_tokens", anthropic)["input_tokens"].as_u64().unwrap();
+    let o = count("/v1/chat/completions", openai.clone())["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert_eq!(a, o);
+    let with = |choice: Value| {
+        let mut b = openai.clone();
+        b["tool_choice"] = choice;
+        count("/v1/chat/completions", b)["usage"]["prompt_tokens"].as_u64().unwrap()
+    };
+    assert!(with("none".into()) < o && with("required".into()) > o && with("auto".into()) == o);
+    assert_eq!(with("required".into()), with(json!({"type": "function", "function": {"name": "f"}})));
+}

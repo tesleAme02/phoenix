@@ -5,35 +5,47 @@ The dense weights stay in memory and the experts come from the disk as each toke
 through a cache that computes what it holds while it reads what it lacks, and what comes next.
 When it repeats a passage, as in an edit of code, it checks many tokens in one step.
 
-It is a companion to [colibri](https://github.com/JustVugg/colibri) and reads the model files
-that colibri imports. `coli serve` and `coli chat` run it in place of their own engine.
+It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
+[roadmap](docs/roadmap.md). Today it runs one family, Qwen3-Coder and the other `qwen3moe` models,
+on the CPU, and needs neither colibri nor Python.
 
 ## Use
 
 ```sh
-# in a colibri checkout: pack the experts, one read each
-c/coli import Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf <directory> --mode copy
-
 cargo build --release
 
-# chat, or an OpenAI-compatible server on port 8000, from the colibri checkout
-COLI_ENGINE=<this checkout>/target/release/phoenix RAM_GB=2.8 c/coli chat --model <directory> --ctx 4096
-COLI_ENGINE=<this checkout>/target/release/phoenix RAM_GB=2.8 c/coli serve --model <directory> --ctx 4096
+# once: pack the GGUF so that each expert is one read. The GGUF is not needed afterwards.
+phoenix import Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf model
 
-# or one prompt, with its speed
-target/release/phoenix <directory> --prompt prompt.txt --tokens 200 --ram 2.8
+phoenix doctor model        # can this machine run it, and how well
+phoenix chat model          # talk with it
+phoenix serve model         # http://127.0.0.1:8000/v1
 ```
 
-The memory is for the whole engine, and colibri's server takes up to 80 MB more. Without a limit it
-uses what is free, and leaves the system 1.2 GB. coli's own `--ram` takes whole gigabytes only.
-`--prompt` sends the file as it is, so write the model's chat marks in it.
+`phoenix help` lists the options. `--ram 2.8` sets the memory for the whole program, in GB; without
+it, phoenix uses what is free. The model has to be a GGUF whose weights are Q2_K to Q6_K, in one
+file or in parts, on macOS or Linux. Only ARM has fast code: on x86 it works through slow portable
+code.
 
-Served, it answers one request at a time and keeps the last conversation, so its next turn reads
-only what is new. `--cap` has no effect. Log probabilities (and `/v1/systemone`, which needs them),
-grammars and images get an error, and a `seed` is ignored.
+### The server
 
-It runs `qwen3moe` GGUFs whose weights are Q2_K to Q6_K, on macOS and Linux. Only ARM has fast
-kernels: on x86 it works through slow portable code.
+| Path | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI's, with tools and streaming |
+| `POST /v1/completions` | text as it is |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's, with tools and streaming |
+| `GET /v1/models`, `/health` | |
+
+It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
+next turn reads only what is new. `response_format` is accepted and not enforced. Images, log
+probabilities and token penalties get an error that says so.
+
+It listens to this machine only. `--host 0.0.0.0` opens it to the network; add `--api-key`.
+
+### Behind colibri's server
+
+colibri can still run phoenix as its engine: `COLI_ENGINE=target/release/phoenix c/coli serve
+--model model`.
 
 ## Speed
 
@@ -41,8 +53,9 @@ Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 
 ## Develop
 
-`cargo test` needs no model. `tools/make_fixture.py` and `tools/make_golden.sh` rebuild the test
-model and the C engine's reference scores from a colibri checkout. `cargo bench --bench kernels`
+`cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh` and
+`tools/make_chat_golden.py` rebuild, from a colibri checkout, the test model, the C engine's scores
+and the server's prompts and tool calls that the tests compare with. `cargo bench --bench kernels`
 and `cargo bench --bench disk -- <directory>` measure the parts.
 
 Apache-2.0. See [NOTICE](NOTICE).
