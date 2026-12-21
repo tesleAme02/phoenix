@@ -47,7 +47,11 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
         }
     };
     let c = gguf.config();
-    say(true, format!("model: {} layers, {} experts a layer, {} of them a token, {:.1} GB", c.layers, c.experts, c.top_k, gb(gguf.size())));
+    let experts = match c.experts {
+        0 => "no experts".into(),
+        n => format!("{n} experts a layer, {} of them a token", c.top_k),
+    };
+    say(true, format!("model: {}, {} layers, {experts}, {:.1} GB", c.arch.name(), c.layers, gb(gguf.size())));
     match Text::load(dir).and_then(|_| Template::load(dir)) {
         Ok(Some(_)) => say(true, "tokenizer and chat template".into()),
         Ok(None) => println!("note tokenizer: good; the model has no chat template, so it cannot chat"),
@@ -55,18 +59,18 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
     }
     match Model::plan(&gguf, options) {
         Ok(slots) => {
-            let share = 100.0 * slots as f64 / c.experts as f64;
-            say(
-                true,
-                format!(
-                    "fits in {:.2} GB with {} tokens of context: {slots} experts a layer in memory ({share:.0} %)",
-                    gb(options.ram),
-                    options.context.min(c.context)
-                ),
-            );
+            let held = match c.experts {
+                0 => "all of it in memory".into(),
+                n => format!("{slots} experts a layer in memory ({:.0} %)", 100.0 * slots as f64 / n as f64),
+            };
+            say(true, format!("fits in {:.2} GB with {} tokens of context: {held}", gb(options.ram), options.context.min(c.context)));
         }
         Err(Error::OutOfMemory(e)) => say(false, e),
         Err(e) => return Err(e),
+    }
+    if c.experts == 0 {
+        // read once, when it starts
+        return Ok(good);
     }
     let speed = disk(&gguf)?;
     let slow =

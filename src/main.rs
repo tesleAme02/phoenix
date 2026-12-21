@@ -148,13 +148,11 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
         }
     }
     let (engine, template) = api::load(dir, &o)?;
-    eprintln!(
-        "{} experts a layer in {:.2} GB, {} tokens of context, {} threads",
-        engine.model.slots(),
-        o.ram as f64 / 1e9,
-        engine.model.context(),
-        o.threads
-    );
+    let experts = match engine.model.config().experts {
+        0 => String::new(),
+        _ => format!("{} experts a layer in {:.2} GB, ", engine.model.slots(), o.ram as f64 / 1e9),
+    };
+    eprintln!("{experts}{} tokens of context, {} threads", engine.model.context(), o.threads);
     Ok((engine, template))
 }
 

@@ -50,7 +50,10 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    con puerta), razonamiento aparte y llamadas a herramientas en JSON. En los modelos diminutos,
    los logits coinciden con el motor C a la millonésima durante 9 pasos o más, hasta el primer
    empate de redondeo; en Mac y en Linux x86.
-   **Falta en estas familias:** probar modelos reales, imágenes, borradores (la memoria recurrente
+   Con Qwen3-0.6B y Qwen3.5-0.8B reales (Q4_K_M), tres de seis textos de 80 tokens son idénticos a
+   los del motor C; los otros tres se separan donde dos tokens casi empatan (0,003, 0,04 y 0,06 de
+   diferencia). Herramientas, razonamiento y la API de Anthropic funcionan con los dos.
+   **Falta en estas familias:** un Qwen3.6 real con expertos, imágenes, borradores (la memoria recurrente
    no se puede rebobinar) y la cabeza MTP.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.

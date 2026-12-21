@@ -161,3 +161,13 @@ fn a_dense_model_needs_all_of_itself() {
     let e = Model::load(&dir.0, &Options { ram: 100 << 20, context: 600, chunk: 32, threads: 1 }).err().unwrap();
     assert!(e.to_string().contains("this model needs"), "{e}");
 }
+
+#[test]
+fn the_doctor_knows_them_all() {
+    for arch in FAMILIES {
+        let dir = imported(arch, "doctor");
+        let options = |ram| Options { ram, context: 600, chunk: 32, threads: 1 };
+        assert!(phoenix::doctor::check(Some(&dir.0), &options(1 << 30)).unwrap(), "{arch}");
+        assert!(!phoenix::doctor::check(Some(&dir.0), &options(1 << 20)).unwrap(), "{arch}");
+    }
+}

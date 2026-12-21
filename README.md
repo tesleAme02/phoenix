@@ -11,9 +11,9 @@ It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in 
 | Models | GGUF architecture | |
 |---|---|---|
 | Qwen3-Coder, Qwen3 with experts | `qwen3moe` | used and measured |
-| Qwen3 | `qwen3` | checked on a tiny model, not yet on a real one |
-| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | the same; text only |
-| Qwen3.5 and Qwen3.6 | `qwen35` | the same; text only |
+| Qwen3 | `qwen3` | used: Qwen3-0.6B |
+| Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
+| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | checked on a tiny model, not yet on a real one; text only |
 
 Those without experts stay in memory whole: only experts come from the disk.
 
