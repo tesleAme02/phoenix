@@ -12,9 +12,9 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 
 | Parte | Líneas | Hecho en phoenix |
 |---|---|---|
-| Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3-Coder (1 modelo de 1 familia) |
+| Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3, Qwen3-Coder, Qwen3.5 y Qwen3.6 (solo texto) |
 | GPU: CUDA, Vulkan, Metal | 131.000 | nada |
-| Importar, convertir y medir modelos | 43.000 | importar GGUF de `qwen3moe` |
+| Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
 Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 5.287.
@@ -46,6 +46,12 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    Quedan fuera `MXFP8` y `F8_E4M3`: solo los usan las tablas de DeepSeek y Hy4 (fase 5).
 3. **Familias que caben en equipos normales.** Resto de Qwen3.6 (con visión), OLMoE, Inkling-2-Mini,
    Flint, Bonsai. Prueba: los mismos logits que el motor C en su modelo diminuto, y uno real.
+   **Hecho (2026-12-20):** `qwen3`, `qwen35` y `qwen35moe` (DeltaNet, experto compartido, atención
+   con puerta), razonamiento aparte y llamadas a herramientas en JSON. En los modelos diminutos,
+   los logits coinciden con el motor C a la millonésima durante 9 pasos o más, hasta el primer
+   empate de redondeo; en Mac y en Linux x86.
+   **Falta en estas familias:** probar modelos reales, imágenes, borradores (la memoria recurrente
+   no se puede rebobinar) y la cabeza MTP.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,

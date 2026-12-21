@@ -2,14 +2,14 @@
 //! Hugging Face uses, and the weights with every expert in one piece, aligned to be read at once.
 //! It is the directory that `coli import --mode copy` makes.
 
-use crate::gguf::{ALIGN, Gguf, Raw, Value, kind};
-use crate::{Error, Result, sys, text};
+use crate::gguf::{ALIGN, Arch, Config, Gguf, Raw, Value, config, kind};
+use crate::text::{Rules, Text};
+use crate::{Error, Result, sys};
 use serde_json::{Value as Json, json};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const ARCH: &str = "qwen3moe";
 const PACKED: &str = "model.colibri.gguf";
 const PARTS: [&str; 3] = ["gate", "up", "down"];
 
@@ -46,12 +46,12 @@ fn files(path: &Path) -> Result<Vec<PathBuf>> {
 /// Writes `dir`. `progress` gets the bytes written and how many there will be.
 pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     let paths = files(source)?;
-    let raws = paths.iter().map(|p| Raw::read(p, |key| key.starts_with("tokenizer."))).collect::<Result<Vec<_>>>()?;
+    let raws = paths
+        .iter()
+        .map(|p| Raw::read(p, |key| key.starts_with("tokenizer.") || key.ends_with("head_count_kv")))
+        .collect::<Result<Vec<_>>>()?;
     let head = &raws[0];
-    match head.str("general.architecture") {
-        Some(ARCH) => {}
-        a => return Err(Error::Unsupported(format!("architecture {}: phoenix runs {ARCH} so far", a.unwrap_or("unknown")))),
-    }
+    let arch = Arch::from_name(head.str("general.architecture").ok_or_else(|| bad(format!("{}: no architecture", source.display())))?)?;
     if head.kv.contains_key("colibri.layout") {
         return Err(bad(format!("{}: is already packed: import the original GGUF", source.display())));
     }
@@ -69,7 +69,8 @@ pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> 
             tensors.push((t.name.clone(), Tensor { dims: t.dims.clone(), ty: t.ty, part, offset, bytes }));
         }
     }
-    let plan = plan(&paths[0], head, tensors)?;
+    let c = config(arch, &head.kv)?;
+    let plan = plan(&paths[0], head, &c, tensors)?;
 
     std::fs::create_dir_all(dir)?;
     if let Some(free) = sys::free_space(dir).filter(|&f| f < plan.size + (64 << 20)) {
@@ -82,7 +83,7 @@ pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> 
         ))));
     }
     let (tokenizer, tokenizer_config, generation) = tokenizer(head)?;
-    let config = config(head, &plan, source)?;
+    let config = config_json(head, &c, &plan, source)?;
     let part = dir.join(format!("{PACKED}.tmp"));
     if let Err(e) = write(&plan, &paths, &part, &mut progress) {
         let _ = std::fs::remove_file(&part);
@@ -100,9 +101,9 @@ pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> 
     ] {
         std::fs::write(dir.join(name), json.to_string())?;
     }
-    let about = json!({"format": "colibri-gguf-v1", "gguf": PACKED, "mode": "copy", "arch": ARCH, "parts": 1, "size": plan.size});
+    let about = json!({"format": "colibri-gguf-v1", "gguf": PACKED, "mode": "copy", "arch": arch.name(), "parts": 1, "size": plan.size});
     std::fs::write(&manifest, about.to_string())?;
-    if let Err(e) = Gguf::open(dir).and_then(|_| text::Text::load(dir)) {
+    if let Err(e) = Gguf::open(dir).and_then(|_| Text::load(dir)) {
         // it would fail at every start
         let _ = std::fs::remove_file(&manifest);
         return Err(e);
@@ -132,13 +133,9 @@ fn string(out: &mut Vec<u8>, s: &str) {
 }
 
 /// Decides where everything goes, and writes the header that says it.
-fn plan(source: &Path, head: &Raw, tensors: Vec<(String, Tensor)>) -> Result<Plan> {
-    let int = |k: &str| head.int(&format!("{ARCH}.{k}")).ok_or_else(|| bad(format!("GGUF: no {k}")));
-    let (n, experts) = (int("block_count")?, int("expert_count")?);
-    if n == 0 || n > 1024 || experts == 0 || experts > 4096 {
-        return Err(bad("GGUF: the layers or the experts are out of range"));
-    }
-    let mut found: Vec<[Option<Tensor>; 3]> = (0..n).map(|_| [None, None, None]).collect();
+fn plan(source: &Path, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -> Result<Plan> {
+    let experts = c.experts as u64;
+    let mut found: Vec<[Option<Tensor>; 3]> = (0..c.layers).map(|_| [None, None, None]).collect();
     let mut dense = Vec::new();
     for (name, t) in tensors {
         let place = name.strip_prefix("blk.").and_then(|s| s.strip_suffix("_exps.weight")).and_then(|s| {
@@ -147,8 +144,9 @@ fn plan(source: &Path, head: &Raw, tensors: Vec<(String, Tensor)>) -> Result<Pla
         });
         match place {
             Some((l, p)) if l < found.len() && t.dims.len() == 3 && t.dims[2] == experts => found[l][p] = Some(t),
-            Some(_) => return Err(bad(format!("{name}: disagrees with the model's layers or experts"))),
-            None => dense.push((name, t, 0)),
+            // those of a layer that only guesses tokens are left as they are
+            Some((l, _)) if l < found.len() => return Err(bad(format!("{name}: disagrees with the model's layers or experts"))),
+            _ => dense.push((name, t, 0)),
         }
     }
     let mut at = 0u64;
@@ -157,7 +155,7 @@ fn plan(source: &Path, head: &Raw, tensors: Vec<(String, Tensor)>) -> Result<Pla
         at = *offset + t.bytes;
     }
     let mut layers = Vec::new();
-    for (l, [gate, up, down]) in found.into_iter().enumerate() {
+    for (l, [gate, up, down]) in found.into_iter().enumerate().filter(|_| experts > 0) {
         let (Some(gate), Some(up), Some(down)) = (gate, up, down) else { return Err(bad(format!("layer {l}: its experts are missing"))) };
         let parts = [gate, up, down];
         let stride = parts.iter().map(|t| t.bytes / experts).sum::<u64>().next_multiple_of(ALIGN);
@@ -186,10 +184,15 @@ fn plan(source: &Path, head: &Raw, tensors: Vec<(String, Tensor)>) -> Result<Pla
     let extra = &mut kv;
     text(extra, "colibri.layout", "expert-packed-v1");
     text(extra, "colibri.source", &source.file_name().unwrap_or_default().to_string_lossy());
-    ints(extra, "colibri.expert_types", false, all(|t, _| vec![t.ty as u64]));
-    ints(extra, "colibri.expert_bytes", true, all(|t, n| vec![t.bytes / n]));
-    ints(extra, "colibri.expert_stride", true, layers.iter().map(|l| l.stride).collect());
-    ints(extra, "colibri.expert_dims", true, all(|t, _| t.dims[..2].to_vec()));
+    // zeros for a model without experts
+    let whole = |mut v: Vec<u64>, each: usize| {
+        v.resize(each * c.layers, 0);
+        v
+    };
+    ints(extra, "colibri.expert_types", false, whole(all(|t, _| vec![t.ty as u64]), 3));
+    ints(extra, "colibri.expert_bytes", true, whole(all(|t, n| vec![t.bytes / n]), 3));
+    ints(extra, "colibri.expert_stride", true, whole(layers.iter().map(|l| l.stride).collect(), 1));
+    ints(extra, "colibri.expert_dims", true, whole(all(|t, _| t.dims[..2].to_vec()), 6));
 
     let mut infos = Vec::new();
     let mut info = |name: &str, dims: &[u64], ty: u32, offset: u64| {
@@ -254,13 +257,11 @@ fn write(plan: &Plan, sources: &[PathBuf], to: &Path, progress: &mut impl FnMut(
     Ok(())
 }
 
-fn config(head: &Raw, plan: &Plan, source: &Path) -> Result<Json> {
-    let int = |k: &str| head.int(&format!("{ARCH}.{k}")).ok_or_else(|| bad(format!("GGUF: no {k}")));
-    let float = |k: &str, d: f64| head.float(&format!("{ARCH}.{k}")).unwrap_or(d);
+/// config.json: what other programs, colibri's among them, read of a model.
+fn config_json(head: &Raw, c: &Config, plan: &Plan, source: &Path) -> Result<Json> {
     let find = |name: &str| plan.dense.iter().find(|t| t.0 == name);
-    let layers = int("block_count")?;
     let vocab = find("token_embd.weight").and_then(|t| t.1.dims.get(1)).ok_or_else(|| bad("GGUF: no token_embd.weight"))?;
-    let mut about = json!({"arch": ARCH, "mode": "copy", "source": source.display().to_string()});
+    let mut about = json!({"arch": c.arch.name(), "mode": "copy", "source": source.display().to_string()});
     let named = |k: &str| head.str(&format!("general.{k}")).filter(|v| !v.trim().is_empty());
     let parts: Vec<&str> = ["basename", "size_label"].into_iter().filter_map(named).collect();
     let name = named("name").map_or(parts.join("-"), str::to_string);
@@ -270,39 +271,68 @@ fn config(head: &Raw, plan: &Plan, source: &Path) -> Result<Json> {
             about["size"] = size.into();
         }
     }
-    Ok(json!({
-        "model_type": "qwen3_moe",
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "hidden_size": int("embedding_length")?,
-        "num_hidden_layers": layers,
-        "num_attention_heads": int("attention.head_count")?,
-        "num_key_value_heads": int("attention.head_count_kv")?,
-        "head_dim": int("attention.key_length")?,
-        "num_experts": plan.experts,
-        "num_experts_per_tok": int("expert_used_count")?,
-        "moe_intermediate_size": int("expert_feed_forward_length")?,
-        "intermediate_size": int("feed_forward_length").or_else(|_| int("expert_feed_forward_length"))?,
-        "norm_topk_prob": true,
+    let kind = |l| if c.attends(l) { "full_attention" } else { "linear_attention" };
+    let (model_type, class) = match c.arch {
+        Arch::Qwen3Moe => ("qwen3_moe", "Qwen3MoeForCausalLM"),
+        Arch::Qwen3 => ("qwen3", "Qwen3ForCausalLM"),
+        Arch::Qwen35Moe => ("qwen3_5_moe_text", "Qwen3_5MoeForCausalLM"),
+        Arch::Qwen35 => ("qwen3_5_text", "Qwen3_5ForCausalLM"),
+    };
+    let mut config = json!({
+        "model_type": model_type,
+        "architectures": [class],
+        "hidden_size": c.hidden,
+        "num_hidden_layers": c.layers,
+        "num_attention_heads": c.heads,
+        "num_key_value_heads": c.kv_heads,
+        "head_dim": c.head_dim,
         "vocab_size": vocab,
-        "rms_norm_eps": float("attention.layer_norm_rms_epsilon", 1e-6),
-        "max_position_embeddings": int("context_length")?,
-        "rope_theta": float("rope.freq_base", 1e6),
-        "layer_types": vec!["full_attention"; layers as usize],
+        "rms_norm_eps": c.eps as f64,
+        "max_position_embeddings": c.context,
+        "layer_types": (0..c.layers).map(kind).collect::<Vec<_>>(),
         "tie_word_embeddings": find("output.weight").is_none(),
         "hidden_act": "silu",
         "colibri_gguf": about,
-    }))
+    });
+    let mut more = |v: Json| config.as_object_mut().zip(v.as_object()).into_iter().for_each(|(c, v)| c.extend(v.clone()));
+    if c.experts > 0 {
+        more(json!({"num_experts": c.experts, "num_experts_per_tok": c.top_k, "moe_intermediate_size": c.inter}));
+    }
+    let dense = head.int(&format!("{}.feed_forward_length", c.arch.name())).unwrap_or(c.inter as u64);
+    match &c.delta {
+        None => more(json!({"intermediate_size": dense, "rope_theta": c.theta as f64})),
+        Some(d) => {
+            let part = c.rotary as f64 / c.head_dim as f64;
+            let width = if c.experts > 0 { "shared_expert_intermediate_size" } else { "intermediate_size" };
+            more(json!({
+                width: c.shared,
+                "partial_rotary_factor": part,
+                "rope_parameters": {"rope_type": "default", "rope_theta": c.theta as f64, "partial_rotary_factor": part},
+                "linear_conv_kernel_dim": d.conv,
+                "linear_key_head_dim": d.key_dim,
+                "linear_value_head_dim": d.value_dim,
+                "linear_num_key_heads": d.key_heads,
+                "linear_num_value_heads": d.value_heads,
+                "full_attention_interval": c.attention_every,
+            }));
+        }
+    }
+    if c.arch == Arch::Qwen3Moe {
+        more(json!({"norm_topk_prob": true}));
+    }
+    Ok(config)
 }
 
 /// tokenizer.json, tokenizer_config.json and generation_config.json.
 fn tokenizer(head: &Raw) -> Result<(Json, Json, Json)> {
     let key = |k: &str| format!("tokenizer.ggml.{k}");
-    match (head.str(&key("model")), head.str(&key("pre"))) {
-        (Some("gpt2"), Some("qwen2")) => {}
+    let rules = match (head.str(&key("model")), head.str(&key("pre"))) {
+        (Some("gpt2"), Some("qwen2")) => Rules::Qwen2,
+        (Some("gpt2"), Some("qwen35")) => Rules::Qwen35,
         (m, p) => {
             return Err(Error::Unsupported(format!("tokenizer {}/{}: only Qwen's is supported", m.unwrap_or("none"), p.unwrap_or("none"))));
         }
-    }
+    };
     let (Some(Value::Strs(tokens)), Some(Value::Strs(merges))) = (head.kv.get(&key("tokens")), head.kv.get(&key("merges"))) else {
         return Err(bad("GGUF: no tokenizer"));
     };
@@ -329,7 +359,7 @@ fn tokenizer(head: &Raw) -> Result<(Json, Json, Json)> {
         "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null,
                   "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": merges},
     });
-    text::qwen_rules(&mut tokenizer);
+    rules.set(&mut tokenizer);
 
     let id = |k: &str| head.int(&key(&format!("{k}_token_id")));
     let name = |k: &str| id(k).and_then(|i| tokens.get(i as usize));

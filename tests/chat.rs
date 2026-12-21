@@ -1,5 +1,5 @@
 use phoenix::prompt::Template;
-use phoenix::reply::{Call, Stops, ToolText, Utf8, calls};
+use phoenix::reply::{Call, Stops, Thinking, ToolText, Utf8, calls};
 use serde_json::{Value, json};
 
 fn golden() -> Value {
@@ -13,7 +13,7 @@ fn prompts_match_colibri() {
     let t = Template::new(include_str!("golden/qwen3_coder_chat_template.jinja").into()).unwrap();
     for case in golden()["prompts"].as_array().unwrap() {
         let tools = Some(&case["tools"]).filter(|t| !t.is_null());
-        assert_eq!(t.render(case["messages"].as_array().unwrap(), tools, false).unwrap(), case["prompt"], "{}", case["name"]);
+        assert_eq!(t.render(case["messages"].as_array().unwrap(), tools, false, false).unwrap(), case["prompt"], "{}", case["name"]);
     }
 }
 
@@ -81,12 +81,12 @@ fn stops_are_never_shown() {
 fn an_open_answer_is_gone_on_with() {
     let t = Template::new(include_str!("golden/qwen3_coder_chat_template.jinja").into()).unwrap();
     let messages = [json!({"role": "user", "content": "Count"}), json!({"role": "assistant", "content": "1, 2, "})];
-    assert_eq!(t.render(&messages, None, true).unwrap(), "<|im_start|>user\nCount<|im_end|>\n<|im_start|>assistant\n1, 2, ");
+    assert_eq!(t.render(&messages, None, true, false).unwrap(), "<|im_start|>user\nCount<|im_end|>\n<|im_start|>assistant\n1, 2, ");
 }
 
 #[test]
 fn python_in_templates() {
-    let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"a": [true, null, "it's", 1.5, {"k": "<v>"}]})], None, false);
+    let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"a": [true, null, "it's", 1.5, {"k": "<v>"}]})], None, false, false);
     assert_eq!(t("{{ messages[0].a | string }}").unwrap(), r#"[True, None, "it's", 1.5, {'k': '<v>'}]"#);
     assert_eq!(t("{{ messages[0].a | tojson }}").unwrap(), r#"[true, null, "it's", 1.5, {"k": "<v>"}]"#);
     assert_eq!(t("{{ ' ab '.strip().upper() }}").unwrap(), "AB");
@@ -96,6 +96,49 @@ fn python_in_templates() {
 
 #[test]
 fn what_a_tool_leaves_out() {
-    let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"role": "user"})], None, false);
+    let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"role": "user"})], None, false, false);
     assert_eq!(t("[{{ messages[0].description | trim }}]{{ messages[0].description is defined }}").unwrap(), "[]False");
+}
+
+#[test]
+fn thoughts_and_answer() {
+    let split = |prompt: &str, reply: &str, size: usize| {
+        let mut t = Thinking::after(prompt);
+        let (mut a, mut b) = (String::new(), String::new());
+        for part in reply.chars().collect::<Vec<_>>().chunks(size) {
+            let (x, y) = t.feed(&part.iter().collect::<String>());
+            (a, b) = (a + &x, b + &y);
+        }
+        let (x, y) = t.finish();
+        (a + &x, b + &y)
+    };
+    for size in [1, 2, 5, 100] {
+        for (prompt, reply, want) in [
+            ("a\n<think>\n", "It is 4.\n</think>\n\nFour. <think> is a mark", ("It is 4.\n", "Four. <think> is a mark")),
+            ("a\n", "\n<think>\nIt is 4.</think>Four", ("\nIt is 4.", "Four")),
+            ("a\n", "Four </think> is a mark, and <think> too", ("", "Four </think> is a mark, and <think> too")),
+            ("a<think>", "cut in the mid", ("cut in the mid", "")),
+            ("a<think>\n\n</think>\n\n", " x < y", ("", " x < y")),
+            ("a", "<thin", ("", "<thin")),
+        ] {
+            assert_eq!(split(prompt, reply, size), (want.0.into(), want.1.into()), "{reply:?} in {size}");
+        }
+    }
+}
+
+#[test]
+fn calls_as_json() {
+    let tools = [json!({"type": "function", "function": {"name": "f"}})];
+    let ok =
+        "Now:\n<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": [1, \"}\"]}}\n</tool_call>\n<tool_call>{\"name\": \"f\"}</tool_call>";
+    let (text, found) = calls(ok, &tools);
+    assert_eq!((text.trim(), plain(&found)), ("Now:", json!([["f", {"a": [1, "}"]}], ["f", {}]])));
+    for bad in [
+        "<tool_call>{\"name\": \"g\"}</tool_call>",
+        "<tool_call>{\"name\": </tool_call>",
+        "<tool_call>{\"name\": \"f\", \"arguments\": 5}</tool_call>",
+        "<tool_call>{\"name\"",
+    ] {
+        assert_eq!(calls(bad, &tools), (bad.into(), Vec::new()));
+    }
 }

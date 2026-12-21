@@ -70,6 +70,9 @@ pub struct Report {
     pub clock: u64,
 }
 
+/// Tokens at the end of a prompt that the next one may write otherwise.
+const TAIL: usize = 16;
+
 pub struct Engine {
     pub model: Model,
     pub text: Arc<Text>,
@@ -122,18 +125,27 @@ impl Engine {
         sink.accept(n).map_err(Failure::Sink)?;
 
         // at least one token has to be computed, to know what follows it
-        held.truncate(held.iter().zip(&ids[..n - 1]).take_while(|(a, b)| a == b).count());
+        let same = held.iter().zip(&ids[..n - 1]).take_while(|(a, b)| a == b).count();
+        held.truncate(model.rewind(same));
+        // the next prompt is this one up to its end, where templates write past answers another way
+        let mark = if model.one_way() { n.saturating_sub(TAIL) } else { n };
         let clock = model.clock();
         let mut scores = Vec::new();
         let mut control = None;
         while held.len() < n && control.is_none() {
             // a part at a time, so that a prompt cancelled half way keeps what it read
-            let part = held.len()..n.min(held.len() + model.chunk());
-            match step(model, &ids[part.clone()], part.start, false, sink)? {
-                Step::Scores(x) => {
-                    scores = x;
-                    held.extend(&ids[part]);
+            let part = held.len()..(held.len() + model.chunk()).min(if held.len() < mark { mark } else { n });
+            let r = step(model, &ids[part.clone()], part.start, false, sink);
+            if let Ok(Step::Scores(_)) = r {
+                held.extend(&ids[part]);
+                if held.len() == mark {
+                    model.keep();
                 }
+            } else {
+                held.truncate(model.rewind(held.len()));
+            }
+            match r? {
+                Step::Scores(x) => scores = x,
                 Step::Stopped(c) => control = Some(c),
             }
         }
@@ -163,7 +175,8 @@ impl Engine {
             if draft.push(next) {
                 continue;
             }
-            let (ids, pos) = draft.step(most - made);
+            // a wrong guess has to be undone, which these cannot
+            let (ids, pos) = draft.step(if model.one_way() { 1 } else { most - made });
             match step(model, &ids, pos, true, sink) {
                 Ok(Step::Scores(x)) => scores = x,
                 Ok(Step::Stopped(c)) => {
@@ -179,6 +192,7 @@ impl Engine {
             steps += 1;
         }
         *held = draft.held();
+        held.truncate(model.rewind(held.len()));
         if let Some(e) = failed {
             return Err(e);
         }

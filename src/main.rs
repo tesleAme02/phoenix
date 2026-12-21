@@ -23,7 +23,7 @@ const USAGE: &str = "phoenix runs large mixture-of-experts models in little memo
   --ram GB         memory for the whole program (what is free, less what the system needs)
   --ctx N          tokens a conversation may have (4096; serve 8192)
   --threads N      (the fast cores)
-  chat:   --system TEXT  --temp T (0.7)
+  chat:   --system TEXT  --temp T (0.7)  --think on (for the models that can)
   serve:  --port N (8000)  --host ADDRESS (127.0.0.1)  --api-key KEY  --name MODEL
           --allow-host NAME, --origin URL: who else may use it; both can be repeated
   run:    --tokens N (64)";
@@ -159,14 +159,14 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
 }
 
 fn chat() -> Result<()> {
-    let args = Args::read(&["system", "temp"])?;
+    let args = Args::read(&["system", "temp", "think"])?;
     let temperature = args.number("temp", 0.7f32)?;
     if !(0.0..=2.0).contains(&temperature) {
         return Err(Error::Format("--temp goes from 0 to 2".into()));
     }
     let (mut engine, template) = open(&args, 4096)?;
     let template = template.ok_or_else(|| Error::Unsupported("this model has no chat template".into()))?;
-    terminal::chat(&mut engine, &template, args.get("system"), temperature)
+    terminal::chat(&mut engine, &template, args.get("system"), temperature, args.get("think") == Some("on"))
 }
 
 fn serve_api() -> Result<()> {
@@ -274,7 +274,7 @@ fn run() -> Result<()> {
             break;
         }
         if !draft.push(next) {
-            let (step, pos) = draft.step(tokens - made);
+            let (step, pos) = draft.step(if model.one_way() { 1 } else { tokens - made });
             scores = model.forward_each(&step, pos, &mut || false)?.unwrap_or_default();
             draft.computed(step);
             steps += 1;

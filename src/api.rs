@@ -4,7 +4,7 @@ use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
 use crate::http::{ApiError, Http, Refused};
 use crate::model::Model;
 use crate::prompt::{Template, python_json};
-use crate::reply::{Call, Stops, ToolText, Utf8};
+use crate::reply::{Call, Stops, Thinking, ToolText, Utf8};
 use crate::text::Text;
 use crate::{Error, Result};
 use serde_json::{Map, Value as Json, json};
@@ -23,6 +23,8 @@ const CONNECTIONS: usize = 64;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// The ends of a turn: small models sometimes spell them out instead of using their token.
 const TURN_ENDS: [&str; 2] = ["<|im_end|>", "<|im_start|>"];
+/// Anthropic signs the thoughts, and its clients send them back signed.
+const SIGNATURE: &str = "phoenix";
 const MUST_CALL: &str = "You must call one of the functions. Do not answer directly.";
 
 type Answer<T> = std::result::Result<T, ApiError>;
@@ -138,6 +140,8 @@ struct Ask {
     stops: Vec<String>,
     stream: bool,
     usage: bool,
+    /// The client wants to see the thoughts, where that is asked for.
+    think: bool,
 }
 
 impl Server {
@@ -352,6 +356,14 @@ impl Server {
         }
         let tools = tools(body)?;
         let choice = tool_choice(get("tool_choice"), &tools)?;
+        // off unless asked for, as in OpenAI's API
+        let effort = match get("reasoning_effort").map(Json::as_str) {
+            None => None,
+            Some(Some(e @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh"))) => Some(e != "none"),
+            _ => return Err(invalid("`reasoning_effort` must be none, minimal, low, medium, high or xhigh.", "reasoning_effort")),
+        };
+        let own = get("enable_thinking").or_else(|| get("chat_template_kwargs")?.get("enable_thinking"));
+        let think = if own.is_some() { flag(own, "enable_thinking")? } else { effort.unwrap_or(false) };
         let prompt = match shape {
             Shape::Text => match get("prompt") {
                 Some(Json::String(s)) if !s.is_empty() => s.clone(),
@@ -359,7 +371,7 @@ impl Server {
             },
             _ => {
                 stops.extend(TURN_ENDS.map(Into::into));
-                self.prompt(get("messages"), &tools, &choice)?
+                self.prompt(get("messages"), &tools, &choice, think)?
             }
         };
         Ok(Ask {
@@ -375,11 +387,12 @@ impl Server {
             },
             stops,
             stream: flag(get("stream"), "stream")?,
+            think,
             usage: flag(get("stream_options").and_then(|o| o.get("include_usage")), "stream_options.include_usage")?,
         })
     }
 
-    fn prompt(&self, raw: Option<&Json>, tools: &[Json], choice: &Choice) -> Answer<String> {
+    fn prompt(&self, raw: Option<&Json>, tools: &[Json], choice: &Choice, think: bool) -> Answer<String> {
         let mut messages = messages(raw)?;
         let offered: Vec<Json> = match choice {
             Choice::None => Vec::new(),
@@ -402,7 +415,7 @@ impl Server {
         let template =
             self.template.as_ref().ok_or_else(|| invalid("This model has no chat template: use /v1/completions.", "messages"))?;
         let offered = (!offered.is_empty()).then(|| Json::Array(offered));
-        template.render(&messages, offered.as_ref(), open).map_err(|e| invalid(e.to_string(), "messages"))
+        template.render(&messages, offered.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))
     }
 
     fn generate(&self, http: &mut Http, ask: &Ask) -> Answer<()> {
@@ -429,6 +442,11 @@ impl Server {
             stops,
             tools,
             text: String::new(),
+            // plain text is given as it is
+            thinking: (ask.shape != Shape::Text).then(|| Thinking::after(&ask.prompt)),
+            thoughts: String::new(),
+            block: None,
+            blocks: 0,
         };
         let request =
             Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed };
@@ -465,6 +483,11 @@ struct Live<'a> {
     tools: Option<ToolText>,
     /// What was not sent as it came.
     text: String,
+    thinking: Option<Thinking>,
+    thoughts: String,
+    /// The kind of Anthropic's block that is open, and how many have been.
+    block: Option<&'static str>,
+    blocks: usize,
 }
 
 impl Live<'_> {
@@ -497,14 +520,62 @@ impl Live<'_> {
         match self.ask.shape {
             Shape::Chat => self.delta(json!({"content": text}), None),
             Shape::Text => self.chunk(json!([{"index": 0, "text": text, "logprobs": null, "finish_reason": null}]), None),
-            Shape::Anthropic => self.event(
-                "content_block_delta",
-                &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
-            ),
+            Shape::Anthropic => self.show_block("text", json!({"type": "text_delta", "text": text})),
         }
     }
 
+    fn show_thoughts(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !self.ask.stream {
+            self.thoughts.push_str(text);
+            return Ok(());
+        }
+        match self.ask.shape {
+            Shape::Anthropic if self.ask.think => self.show_block("thinking", json!({"type": "thinking_delta", "thinking": text})),
+            // it was not asked for, and its clients do not expect it
+            Shape::Anthropic => Ok(()),
+            _ => self.delta(json!({"reasoning_content": text}), None),
+        }
+    }
+
+    /// A piece of one of Anthropic's blocks, which is opened if it is not.
+    fn show_block(&mut self, kind: &'static str, delta: Json) -> Result<()> {
+        if self.block != Some(kind) {
+            self.close_block()?;
+            let mut block = json!({"type": kind});
+            block[kind] = "".into();
+            if kind == "thinking" {
+                block["signature"] = "".into();
+            }
+            self.event("content_block_start", &json!({"type": "content_block_start", "index": self.blocks, "content_block": block}))?;
+            self.block = Some(kind);
+        }
+        self.event("content_block_delta", &json!({"type": "content_block_delta", "index": self.blocks, "delta": delta}))
+    }
+
+    fn close_block(&mut self) -> Result<()> {
+        let Some(kind) = self.block.take() else { return Ok(()) };
+        if kind == "thinking" {
+            let delta = json!({"type": "signature_delta", "signature": SIGNATURE});
+            self.event("content_block_delta", &json!({"type": "content_block_delta", "index": self.blocks, "delta": delta}))?;
+        }
+        self.event("content_block_stop", &json!({"type": "content_block_stop", "index": self.blocks}))?;
+        self.blocks += 1;
+        Ok(())
+    }
+
     fn write(&mut self, text: String) -> Result<()> {
+        let (thoughts, text) = match &mut self.thinking {
+            Some(t) => t.feed(&text),
+            None => (String::new(), text),
+        };
+        self.show_thoughts(&thoughts)?;
+        self.answer(text)
+    }
+
+    fn answer(&mut self, text: String) -> Result<()> {
         let text = match &mut self.tools {
             Some(t) => t.feed(&text),
             None => text,
@@ -515,6 +586,10 @@ impl Live<'_> {
     fn finish(mut self, r: &Report) -> Result<()> {
         let text = self.stops.feed(self.utf8.finish()) + &self.stops.finish();
         self.write(text)?;
+        if let Some((thoughts, text)) = self.thinking.as_mut().map(Thinking::finish) {
+            self.show_thoughts(&thoughts)?;
+            self.answer(text)?;
+        }
         let mut calls = Vec::new();
         if let Some(t) = self.tools.take() {
             let (rest, found) = t.finish(&self.ask.tools);
@@ -558,6 +633,9 @@ impl Live<'_> {
             let text = if self.ask.tools.is_empty() { &self.text[..] } else { self.text.trim() };
             let content = if text.is_empty() && !calls.is_empty() { Json::Null } else { text.into() };
             choice["message"] = json!({"role": "assistant", "content": content, "refusal": null});
+            if !self.thoughts.is_empty() {
+                choice["message"]["reasoning_content"] = std::mem::take(&mut self.thoughts).into();
+            }
             if !calls.is_empty() {
                 choice["message"]["tool_calls"] = calls.into();
             }
@@ -581,13 +659,17 @@ impl Live<'_> {
         };
         let usage = json!({"input_tokens": r.prompt, "output_tokens": r.made});
         if self.ask.stream {
-            self.event("content_block_stop", &json!({"type": "content_block_stop", "index": 0}))?;
-            for (i, c) in calls.iter().enumerate() {
+            if self.blocks == 0 && self.block.is_none() && calls.is_empty() {
+                // clients expect a block, if an empty one
+                self.show_block("text", json!({"type": "text_delta", "text": ""}))?;
+            }
+            self.close_block()?;
+            for (i, c) in (self.blocks..).zip(calls) {
                 let block = json!({"type": "tool_use", "id": unique("toolu_"), "name": c.name, "input": {}});
                 let delta = json!({"type": "input_json_delta", "partial_json": Json::Object(c.arguments.clone()).to_string()});
-                self.event("content_block_start", &json!({"type": "content_block_start", "index": i + 1, "content_block": block}))?;
-                self.event("content_block_delta", &json!({"type": "content_block_delta", "index": i + 1, "delta": delta}))?;
-                self.event("content_block_stop", &json!({"type": "content_block_stop", "index": i + 1}))?;
+                self.event("content_block_start", &json!({"type": "content_block_start", "index": i, "content_block": block}))?;
+                self.event("content_block_delta", &json!({"type": "content_block_delta", "index": i, "delta": delta}))?;
+                self.event("content_block_stop", &json!({"type": "content_block_stop", "index": i}))?;
             }
             let delta = json!({"stop_reason": reason, "stop_sequence": matched});
             self.event("message_delta", &json!({"type": "message_delta", "delta": delta, "usage": usage}))?;
@@ -595,6 +677,9 @@ impl Live<'_> {
         }
         let text = if calls.is_empty() { &self.text[..] } else { self.text.trim() };
         let mut content = Vec::new();
+        if self.ask.think && !self.thoughts.is_empty() {
+            content.push(json!({"type": "thinking", "thinking": self.thoughts, "signature": SIGNATURE}));
+        }
         if !text.is_empty() {
             content.push(json!({"type": "text", "text": text}));
         }
@@ -617,9 +702,7 @@ impl Sink for Live<'_> {
             Shape::Anthropic => {
                 let message = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
                                      "stop_sequence": null, "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}});
-                self.event("message_start", &json!({"type": "message_start", "message": message}))?;
-                let block = json!({"type": "text", "text": ""});
-                self.event("content_block_start", &json!({"type": "content_block_start", "index": 0, "content_block": block}))
+                self.event("message_start", &json!({"type": "message_start", "message": message}))
             }
         }
     }
@@ -700,6 +783,10 @@ fn messages(raw: Option<&Json>) -> Answer<Vec<Json>> {
             r => return Err(invalid(format!("Role `{}` is not supported.", r.unwrap_or_default()), &at("role"))),
         };
         let mut message = json!({"role": role, "content": content(&m["content"], &at("content"))?});
+        // some templates write back what was thought since the last question
+        if let Some(thoughts) = m["reasoning_content"].as_str().filter(|_| role == "assistant") {
+            message["reasoning_content"] = thoughts.into();
+        }
         let calls = match &m["tool_calls"] {
             Json::Array(c) if role == "assistant" && !c.is_empty() => c,
             Json::Null | Json::Array(_) => return Ok(message),
@@ -802,7 +889,7 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
             messages.push(json!({"role": role, "content": content(&m["content"], &at)?}));
             continue;
         };
-        let (mut text, mut calls, mut results) = (String::new(), Vec::new(), Vec::new());
+        let (mut text, mut calls, mut results, mut thoughts) = (String::new(), Vec::new(), Vec::new(), String::new());
         for b in blocks {
             match (b["type"].as_str(), role) {
                 (Some("tool_use"), "assistant") => {
@@ -811,8 +898,8 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
                 (Some("tool_result"), "user") => {
                     results.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": content(&b["content"], &at)?}))
                 }
-                // the model has no use for how another one thought
-                (Some("thinking" | "redacted_thinking"), "assistant") => {}
+                (Some("thinking"), "assistant") => thoughts += b["thinking"].as_str().unwrap_or_default(),
+                (Some("redacted_thinking"), "assistant") => {}
                 _ => text += &content(&json!([b]), &at)?,
             }
         }
@@ -822,6 +909,9 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
         messages.extend(results);
         if !empty || !answered {
             let mut message = json!({"role": role, "content": text});
+            if !thoughts.is_empty() {
+                message["reasoning_content"] = thoughts.into();
+            }
             if !calls.is_empty() {
                 message["tool_calls"] = calls.into();
             }
@@ -850,6 +940,14 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
             _ => return Err(invalid("`tool_choice.type` must be auto, any, none or tool.", "tool_choice.type")),
         };
         body.insert("tool_choice".into(), choice);
+    }
+    if let Some(t) = body.remove("thinking").filter(|t| !t.is_null()) {
+        let think = match t["type"].as_str() {
+            Some("enabled" | "adaptive") => true,
+            Some("disabled") => false,
+            _ => return Err(invalid("`thinking.type` must be enabled, disabled or adaptive.", "thinking.type")),
+        };
+        body.insert("enable_thinking".into(), think.into());
     }
     if let Some(stop) = body.remove("stop_sequences") {
         body.insert("stop".into(), stop);

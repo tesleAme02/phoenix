@@ -269,7 +269,7 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
 
 /// e^x within 2 ulp or so; written so that the compiler vectorises the loops that use it.
 #[inline(always)]
-fn exp(x: f32) -> f32 {
+pub(crate) fn exp(x: f32) -> f32 {
     let x = x.clamp(-87.0, 88.0);
     // the rounded quotient is in the low bits of z
     let z = x * std::f32::consts::LOG2_E + 12_582_912.0;
@@ -313,9 +313,9 @@ pub fn rope_angles(pos: usize, head_dim: usize, theta: f32, out: &mut Vec<(f32, 
     }));
 }
 
-/// Rotates the pairs (j, j + half).
+/// Rotates the pairs (j, j + half) of as much of the head as there are angles for.
 pub fn rope(head: &mut [f32], angles: &[(f32, f32)]) {
-    let (lo, hi) = head.split_at_mut(angles.len());
+    let (lo, hi) = head[..2 * angles.len()].split_at_mut(angles.len());
     for ((a, b), (cos, sin)) in lo.iter_mut().zip(hi).zip(angles) {
         (*a, *b) = (*a * cos - *b * sin, *b * cos + *a * sin);
     }

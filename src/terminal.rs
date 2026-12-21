@@ -2,6 +2,7 @@
 
 use crate::engine::{Control, Engine, Failure, Request, Sink};
 use crate::prompt::Template;
+use crate::reply::Thinking;
 use crate::{Error, Result, sys};
 use serde_json::{Value as Json, json};
 use std::io::{BufRead, Write};
@@ -32,7 +33,7 @@ impl Sink for Screen<'_> {
 }
 
 /// Talks until the input ends or `:q`.
-pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temperature: f32) -> Result<()> {
+pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temperature: f32, think: bool) -> Result<()> {
     let start: Vec<Json> = system.map(|s| json!({"role": "system", "content": s})).into_iter().collect();
     let mut messages = start.clone();
     let mut input = std::io::stdin().lock();
@@ -57,7 +58,7 @@ pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temp
             text => messages.push(json!({"role": "user", "content": text})),
         }
         sys::on_interrupt(sys::OnInterrupt::Remember);
-        let prompt = template.render(&messages, None, false)?;
+        let prompt = template.render(&messages, None, false, think)?;
         let mut answer = Vec::new();
         println!();
         let request = Request { prompt: &prompt, max_tokens: usize::MAX, temperature, top_p: 0.9, seed: None };
@@ -65,7 +66,9 @@ pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temp
             Ok(r) => {
                 let rate = r.made as f64 / r.time.as_secs_f64().max(1e-9);
                 println!("\n\n({} tokens, {rate:.1} a second)", r.made);
-                messages.push(json!({"role": "assistant", "content": String::from_utf8_lossy(&answer)}));
+                let mut parts = Thinking::after(&prompt);
+                let (first, last) = (parts.feed(&String::from_utf8_lossy(&answer)), parts.finish());
+                messages.push(json!({"role": "assistant", "content": first.1 + &last.1, "reasoning_content": first.0 + &last.0}));
             }
             Err(Failure::ContextExceeded { prompt, context }) => {
                 messages.pop();

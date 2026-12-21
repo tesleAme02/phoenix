@@ -20,7 +20,14 @@ impl Text {
         if !json.is_object() {
             return Err(bad("not a tokenizer".into()));
         }
-        qwen_rules(&mut json);
+        // colibri's import does not know the names that GGUFs give these rules and writes GPT-2's,
+        // which gives other tokens; phoenix's writes the right one, which has a normalizer
+        if json.get("normalizer").is_none_or(serde_json::Value::is_null) {
+            let about: serde_json::Value =
+                std::fs::read(dir.join("gguf.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let new = about["arch"].as_str().is_some_and(|a| a.starts_with("qwen35"));
+            if new { Rules::Qwen35 } else { Rules::Qwen2 }.set(&mut json);
+        }
         let tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
         let added = tokenizer.get_added_tokens_decoder();
         let bytes = byte_chars();
@@ -55,16 +62,30 @@ impl Text {
     }
 }
 
-/// Sets how Qwen2 and Qwen3 split text before merging. colibri's import does not know the name the
-/// GGUF gives this rule ("qwen2") and writes GPT-2's, which gives other tokens.
-pub fn qwen_rules(tokenizer: &mut serde_json::Value) {
-    let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-    let split = json!({"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": false});
-    tokenizer["normalizer"] = json!({"type": "NFC"});
-    tokenizer["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [split, bytes]});
+/// How a family splits text before merging.
+#[derive(Clone, Copy)]
+pub enum Rules {
+    /// Qwen2, 2.5 and 3
+    Qwen2,
+    /// Qwen3.5 and 3.6: marks go with their letters
+    Qwen35,
 }
 
-const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+impl Rules {
+    pub fn set(self, tokenizer: &mut serde_json::Value) {
+        let (letters, not) = match self {
+            Rules::Qwen2 => (r"\p{L}", r"\p{L}"),
+            Rules::Qwen35 => (r"[\p{L}\p{M}]", r"\p{L}\p{M}"),
+        };
+        let rule = format!(
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{{L}}\p{{N}}]?{letters}+|\p{{N}}| ?[^\s{not}\p{{N}}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        );
+        let bytes = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
+        let split = json!({"type": "Split", "pattern": {"Regex": rule}, "behavior": "Isolated", "invert": false});
+        tokenizer["normalizer"] = json!({"type": "NFC"});
+        tokenizer["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [split, bytes]});
+    }
+}
 
 /// The character GPT-2's vocabularies write each byte as.
 fn byte_chars() -> Vec<char> {

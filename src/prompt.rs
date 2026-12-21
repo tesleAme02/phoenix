@@ -55,11 +55,12 @@ impl Template {
     }
 
     /// `messages` as the template wants them (`api::messages` makes them so). With `open`, the last
-    /// one is an answer to go on with.
-    pub fn render(&self, messages: &[Json], tools: Option<&Json>, open: bool) -> Result<String> {
+    /// one is an answer to go on with. `think` is for the models that can do it or not.
+    pub fn render(&self, messages: &[Json], tools: Option<&Json>, open: bool, think: bool) -> Result<String> {
         let mut with = serde_json::Map::new();
         with.insert("messages".into(), messages.into());
         with.insert("add_generation_prompt".into(), (!open).into());
+        with.insert("enable_thinking".into(), think.into());
         if let Some(tools) = tools {
             with.insert("tools".into(), tools.clone());
         }

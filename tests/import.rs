@@ -122,8 +122,8 @@ fn same_directory_as_colibri() {
     assert_eq!(got, want);
     let (mut got, mut want) = (json(out.join("tokenizer.json")), json(fixture().join("tokenizer.json")));
     // colibri writes another splitting rule, which this engine replaces
-    phoenix::text::qwen_rules(&mut got);
-    phoenix::text::qwen_rules(&mut want);
+    phoenix::text::Rules::Qwen2.set(&mut got);
+    phoenix::text::Rules::Qwen2.set(&mut want);
     assert_eq!(got, want);
     assert!(!out.join("model.colibri.gguf.tmp").exists());
 }

@@ -6,8 +6,16 @@ through a cache that computes what it holds while it reads what it lacks, and wh
 When it repeats a passage, as in an edit of code, it checks many tokens in one step.
 
 It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
-[roadmap](docs/roadmap.md). Today it runs one family, Qwen3-Coder and the other `qwen3moe` models,
-on the CPU, and needs neither colibri nor Python.
+[roadmap](docs/roadmap.md). It runs on the CPU and needs neither colibri nor Python.
+
+| Models | GGUF architecture | |
+|---|---|---|
+| Qwen3-Coder, Qwen3 with experts | `qwen3moe` | used and measured |
+| Qwen3 | `qwen3` | checked on a tiny model, not yet on a real one |
+| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | the same; text only |
+| Qwen3.5 and Qwen3.6 | `qwen35` | the same; text only |
+
+Those without experts stay in memory whole: only experts come from the disk.
 
 ## Use
 
@@ -45,7 +53,8 @@ x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older o
 | `GET /v1/models`, `/health` | |
 
 It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
-next turn reads only what is new. `response_format` is accepted and not enforced. Images, log
+next turn reads only what is new. Models that think do it when `enable_thinking`, `reasoning_effort` or
+Anthropic's `thinking` asks for it, and it comes apart from the answer. `response_format` is accepted and not enforced. Images, log
 probabilities and token penalties get an error that says so.
 
 It listens to this machine only. `--host 0.0.0.0` opens it to the network; add `--api-key`.
@@ -61,8 +70,8 @@ Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 
 ## Develop
 
-`cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh` and
-`tools/make_chat_golden.py` rebuild, from a colibri checkout, the test model, the C engine's scores
+`cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh`,
+`tools/make_chat_golden.py` and `tools/make_families.py` rebuild, from a colibri checkout, the test models, the C engine's scores
 and the server's prompts and tool calls that the tests compare with. `tools/linux.sh` runs the tests on
 Linux in Docker, for ARM or x86. `cargo bench --bench kernels`
 and `cargo bench --bench disk -- <directory>` measure the parts.

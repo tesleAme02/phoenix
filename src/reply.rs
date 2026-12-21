@@ -77,6 +77,71 @@ impl Stops {
     }
 }
 
+const THINK: [&str; 2] = ["<think>", "</think>"];
+
+/// Takes apart what the model thinks aloud, between `<think>` and `</think>`, and its answer.
+#[derive(Default)]
+pub struct Thinking {
+    inside: bool,
+    /// Something other than space was said: a `<think>` after it is only text.
+    begun: bool,
+    /// Just out of the thoughts, where there are blank lines that are of neither.
+    leaving: bool,
+    pending: String,
+}
+
+impl Thinking {
+    /// For the answer to `prompt`, which may open the thoughts itself.
+    pub fn after(prompt: &str) -> Thinking {
+        Thinking { inside: prompt.trim_end().ends_with(THINK[0]), ..Default::default() }
+    }
+    /// The new thoughts, and the new text.
+    pub fn feed(&mut self, text: &str) -> (String, String) {
+        self.pending.push_str(text);
+        let (mut thoughts, mut answer) = (String::new(), String::new());
+        loop {
+            if self.leaving {
+                let rest = self.pending.trim_start().len();
+                self.pending.drain(..self.pending.len() - rest);
+                self.leaving = self.pending.is_empty();
+            }
+            let mark = THINK[self.inside as usize];
+            let (upto, found) = match self.pending.find(mark) {
+                // the thoughts only open at the start
+                Some(at) if self.inside || !self.begun && self.pending[..at].trim().is_empty() => (at, true),
+                _ if self.inside || !self.begun => {
+                    let upto = self.pending.len() - may_start(&self.pending, &[mark]);
+                    // blank so far: thoughts may follow
+                    let blank = !self.inside && self.pending[..upto].trim().is_empty();
+                    (if blank { 0 } else { upto }, false)
+                }
+                _ => (self.pending.len(), false),
+            };
+            let part: String = self.pending.drain(..upto).collect();
+            if self.inside {
+                thoughts += &part;
+            } else {
+                self.begun |= !part.trim().is_empty();
+                // the space before the thoughts is dropped with them
+                if !found {
+                    answer += &part;
+                }
+            }
+            if !found {
+                return (thoughts, answer);
+            }
+            self.pending.drain(..mark.len());
+            self.begun |= self.inside;
+            self.leaving = self.inside;
+            self.inside = !self.inside;
+        }
+    }
+    pub fn finish(&mut self) -> (String, String) {
+        let rest = std::mem::take(&mut self.pending);
+        if self.inside { (rest, String::new()) } else { (String::new(), rest) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub name: String,
@@ -114,7 +179,8 @@ impl ToolText {
 }
 
 /// `<tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>`, as
-/// Qwen3-Coder writes them: the text without them, and the calls. What is not a call to one of
+/// Qwen3-Coder and Qwen3.5 write them, or `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`,
+/// as Qwen3: the text without them, and the calls. What is not a call to one of
 /// `tools` stays in the text; no tools, and any name will do.
 pub fn calls(reply: &str, tools: &[Json]) -> (String, Vec<Call>) {
     let mut found = blocks(reply, true);
@@ -136,7 +202,7 @@ pub fn calls(reply: &str, tools: &[Json]) -> (String, Vec<Call>) {
     }
     let (mut text, mut calls, mut end) = (String::new(), Vec::new(), 0);
     for b in found {
-        match call(b.name.trim(), b.body, tools) {
+        match if b.body.starts_with('{') && b.name.is_empty() { json_call(b.body, tools) } else { call(b.name.trim(), b.body, tools) } {
             Ok(c) => {
                 calls.push(c);
                 text.push_str(&reply[end..b.start]);
@@ -179,6 +245,11 @@ fn blocks(reply: &str, wrapped: bool) -> Vec<Block<'_>> {
 /// The block that `text` starts with: its length, name and body.
 fn block(text: &str, wrapped: bool) -> Option<(usize, &str, &str)> {
     let inner = if wrapped { text.strip_prefix(MARKS[0])?.trim_start() } else { text };
+    if wrapped && inner.starts_with('{') {
+        let end = "</tool_call>";
+        let at = inner.find(end)?;
+        return Some((text.len() - inner.len() + at + end.len(), "", &inner[..at]));
+    }
     let inner = inner.strip_prefix(MARKS[1])?;
     let (name, body) = inner.split_at(inner.find(['>', '\n'])?);
     let body = body.strip_prefix('>').filter(|_| !name.is_empty())?.trim_start();
@@ -193,13 +264,28 @@ fn block(text: &str, wrapped: bool) -> Option<(usize, &str, &str)> {
     None
 }
 
-fn call(name: &str, body: &str, tools: &[Json]) -> Result<Call, String> {
-    let function = |t: &Json| t.get("function").cloned().unwrap_or_else(|| t.clone());
-    let tool = tools.iter().map(function).find(|f| f["name"] == name);
-    if tool.is_none() && !tools.is_empty() {
-        return Err("the request declares no such tool".into());
+fn json_call(body: &str, tools: &[Json]) -> Result<Call, String> {
+    let mut v: Json = serde_json::from_str(body.trim()).map_err(|_| "it is not JSON")?;
+    let name = v["name"].as_str().ok_or("it has no name")?.to_string();
+    declared(&name, tools)?;
+    match v["arguments"].take() {
+        Json::Object(arguments) => Ok(Call { name, arguments }),
+        Json::Null => Ok(Call { name, arguments: Map::new() }),
+        _ => Err("its arguments are not an object".into()),
     }
-    let tool = tool.unwrap_or_default();
+}
+
+/// The function of that name. Null if any will do.
+fn declared(name: &str, tools: &[Json]) -> Result<Json, String> {
+    let function = |t: &Json| t.get("function").cloned().unwrap_or_else(|| t.clone());
+    match tools.iter().map(function).find(|f| f["name"] == name) {
+        None if !tools.is_empty() => Err("the request declares no such tool".into()),
+        f => Ok(f.unwrap_or_default()),
+    }
+}
+
+fn call(name: &str, body: &str, tools: &[Json]) -> Result<Call, String> {
+    let tool = declared(name, tools)?;
     let schema = &tool["parameters"];
     let mut arguments = Map::new();
     let mut rest = body;

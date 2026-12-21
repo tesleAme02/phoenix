@@ -1,5 +1,6 @@
 pub mod api;
 pub mod cache;
+pub mod delta;
 pub mod doctor;
 pub mod draft;
 pub mod engine;

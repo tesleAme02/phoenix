@@ -1,7 +1,7 @@
-//! Qwen3 mixture-of-experts: the dense weights and the conversation in memory, the experts
-//! through the cache.
+//! The models: the dense weights and the conversation in memory, the experts through the cache.
 
 use crate::cache::{self, Cache};
+use crate::delta::{self, Gates, State};
 use crate::gguf::{Config, ExpertSlot, Gguf, Kind};
 use crate::kernels::{self as k, Activations};
 use crate::reader::{self, Reader};
@@ -46,19 +46,56 @@ impl Weight {
     }
 }
 
-struct Layer {
-    attn_norm: Vec<f32>,
+struct Attention {
+    /// With a gate after each head's query where the family has them.
     q: Weight,
     k: Weight,
     v: Weight,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     out: Weight,
-    ffn_norm: Vec<f32>,
-    router: Vec<f32>,
     /// Blocks of KV_STEP positions of keys, and of values: f16 [position][kv head][head_dim]
     keys: Vec<AlignedBuf>,
     values: Vec<AlignedBuf>,
+}
+
+struct DeltaNet {
+    qkv: Weight,
+    z: Weight,
+    out: Weight,
+    gates: Gates,
+    state: State,
+}
+
+enum Mixer {
+    Attention(Attention),
+    Delta(DeltaNet),
+}
+
+/// down(silu(gate(x)) * up(x))
+struct Mlp {
+    gate: Weight,
+    up: Weight,
+    down: Weight,
+    /// How much of it a row takes, if the family says: sigmoid(row . share)
+    share: Option<Vec<f32>>,
+}
+
+struct Layer {
+    norm: Vec<f32>,
+    mixer: Mixer,
+    ffn_norm: Vec<f32>,
+    /// Which experts a row goes to. Empty without them.
+    router: Vec<f32>,
+    mlp: Option<Mlp>,
+}
+
+/// Where the DeltaNet layers' memories are. They cannot go back, so a copy is kept.
+#[derive(Default)]
+struct Memory {
+    /// None: halfway through a step, or never filled.
+    at: Option<usize>,
+    kept: Option<(usize, Vec<State>)>,
 }
 
 pub struct Model {
@@ -69,7 +106,9 @@ pub struct Model {
     /// None: the embedding's weights
     output: Option<Weight>,
     layers: Vec<Layer>,
-    cache: Cache,
+    memory: Memory,
+    /// None without experts.
+    cache: Option<Cache>,
     /// Memory for the conversation and the experts.
     budget: u64,
     context: usize,
@@ -116,11 +155,15 @@ impl Loader<'_> {
     }
     fn floats(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
         let t = self.gguf.tensor(name)?;
-        if (t.rows, t.cols, t.kind) != (rows, cols, Kind::F32) {
-            return Err(Error::Format(format!("{name} is not {rows} x {cols} F32")));
+        // of one row, or of rows of one: some converters write the dimensions the other way
+        if (t.rows, t.cols) != (rows, cols) && (rows.min(cols) > 1 || t.rows * t.cols != rows * cols) {
+            return Err(Error::Format(format!("{name} is {} x {}, not {rows} x {cols}", t.rows, t.cols)));
         }
         let mut v = vec![0.0; rows * cols];
-        k::dequantize(Kind::F32, self.load(t.kind, rows, t.offset, t.bytes)?.data(), &mut v)?;
+        let (w, bytes) = (self.load(t.kind, rows, t.offset, t.bytes)?, t.bytes / t.rows);
+        for (v, w) in v.chunks_exact_mut(t.cols).zip(w.data().chunks_exact(bytes)) {
+            k::dequantize(t.kind, w, v)?;
+        }
         Ok(v)
     }
 }
@@ -133,7 +176,7 @@ impl Model {
     /// The memory below which the model does not run.
     pub fn least(gguf: &Gguf, context: usize) -> u64 {
         let c = gguf.config();
-        dense_bytes(gguf) + SCRATCH + kv_bytes(c, context.clamp(1, c.context)) + (c.top_k * c.layers * gguf.slot_bytes()) as u64
+        dense_bytes(gguf) + SCRATCH + conversation_bytes(c, context.clamp(1, c.context)) + (c.top_k * c.layers * gguf.slot_bytes()) as u64
     }
 
     /// The experts a layer that fit with the whole context, so that a long conversation cannot run
@@ -141,9 +184,8 @@ impl Model {
     pub fn plan(gguf: &Gguf, o: &Options) -> Result<usize> {
         let c = gguf.config();
         let context = o.context.clamp(1, c.context);
-        let slots = room(gguf, o.ram, context);
-        if slots < c.top_k {
-            let need = Model::least(gguf, context);
+        let (slots, need) = (room(gguf, o.ram, context), Model::least(gguf, context));
+        if need > o.ram {
             return Err(Error::OutOfMemory(format!(
                 "this model needs {:.2} GB with a context of {context} tokens, and may use {:.2}. --ram gives it more",
                 gb(need),
@@ -153,33 +195,71 @@ impl Model {
         Ok(slots.min(c.experts))
     }
 
+    fn layer(l: &Loader, c: &Config, i: usize) -> Result<Layer> {
+        let (d, heads, kv) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let n = |s: &str| format!("blk.{i}.{s}.weight");
+        let mixer = match &c.delta {
+            Some(s) if !c.attends(i) => {
+                let (inner, channels) = (s.value_heads * s.value_dim, s.channels());
+                let bias = [n("ssm_dt").replace(".weight", ".bias"), format!("blk.{i}.ssm_dt")];
+                let bias = if l.gguf.tensor(&bias[0]).is_ok() { &bias[0] } else { &bias[1] };
+                let mut taps = vec![0.0; s.conv * channels];
+                k::transpose(&mut taps, &l.floats(&n("ssm_conv1d"), channels, s.conv)?, s.conv);
+                let gates = Gates {
+                    beta: l.floats(&n("ssm_beta"), s.value_heads, d)?,
+                    alpha: l.floats(&n("ssm_alpha"), s.value_heads, d)?,
+                    decay: l.floats(&format!("blk.{i}.ssm_a"), 1, s.value_heads)?,
+                    bias: l.floats(bias, 1, s.value_heads)?,
+                    norm: l.floats(&n("ssm_norm"), 1, s.value_dim)?,
+                    taps,
+                };
+                Mixer::Delta(DeltaNet {
+                    qkv: l.weight(&n("attn_qkv"), channels, d)?,
+                    z: l.weight(&n("attn_gate"), inner, d)?,
+                    out: l.weight(&n("ssm_out"), d, inner)?,
+                    gates,
+                    state: State::new(s),
+                })
+            }
+            _ => Mixer::Attention(Attention {
+                q: l.weight(&n("attn_q"), if c.arch.has_delta() { 2 * heads } else { heads }, d)?,
+                k: l.weight(&n("attn_k"), kv, d)?,
+                v: l.weight(&n("attn_v"), kv, d)?,
+                q_norm: l.floats(&n("attn_q_norm"), 1, c.head_dim)?,
+                k_norm: l.floats(&n("attn_k_norm"), 1, c.head_dim)?,
+                out: l.weight(&n("attn_output"), d, heads)?,
+                keys: Vec::new(),
+                values: Vec::new(),
+            }),
+        };
+        let experts = c.experts > 0;
+        let part = |p: &str, rows, cols| l.weight(&n(&format!("ffn_{p}{}", if experts { "_shexp" } else { "" })), rows, cols);
+        let mlp = match c.shared {
+            0 => None,
+            w => Some(Mlp {
+                gate: part("gate", w, d)?,
+                up: part("up", w, d)?,
+                down: part("down", d, w)?,
+                share: if experts { Some(l.floats(&n("ffn_gate_inp_shexp"), 1, d)?) } else { None },
+            }),
+        };
+        Ok(Layer {
+            norm: l.floats(&n("attn_norm"), 1, d)?,
+            mixer,
+            ffn_norm: l.floats(&n(if c.arch.has_delta() { "post_attention_norm" } else { "ffn_norm" }), 1, d)?,
+            router: if experts { l.floats(&n("ffn_gate_inp"), c.experts, d)? } else { Vec::new() },
+            mlp,
+        })
+    }
+
     pub fn load(dir: &Path, o: &Options) -> Result<Model> {
         let gguf = Arc::new(Gguf::open(dir)?);
         let c = gguf.config().clone();
-        let (d, heads, kv) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let context = o.context.clamp(1, c.context);
-
+        let (d, context) = (c.hidden, o.context.clamp(1, c.context));
         Model::plan(&gguf, o)?;
         let dense = dense_bytes(&gguf);
         let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path())? };
-        let layers = (0..c.layers)
-            .map(|i| {
-                let n = |s: &str| format!("blk.{i}.{s}.weight");
-                Ok(Layer {
-                    attn_norm: l.floats(&n("attn_norm"), 1, d)?,
-                    q: l.weight(&n("attn_q"), heads, d)?,
-                    k: l.weight(&n("attn_k"), kv, d)?,
-                    v: l.weight(&n("attn_v"), kv, d)?,
-                    q_norm: l.floats(&n("attn_q_norm"), 1, c.head_dim)?,
-                    k_norm: l.floats(&n("attn_k_norm"), 1, c.head_dim)?,
-                    out: l.weight(&n("attn_output"), d, heads)?,
-                    ffn_norm: l.floats(&n("ffn_norm"), 1, d)?,
-                    router: l.floats(&n("ffn_gate_inp"), c.experts, d)?,
-                    keys: Vec::new(),
-                    values: Vec::new(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let layers = (0..c.layers).map(|i| Model::layer(&l, &c, i)).collect::<Result<Vec<_>>>()?;
         let embed = l.weight("token_embd.weight", c.vocab, d)?;
         let norm = l.floats("output_norm.weight", 1, d)?;
         let output = match gguf.tensor("output.weight") {
@@ -188,8 +268,12 @@ impl Model {
         };
         let budget = o.ram - dense - SCRATCH;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build().map_err(|e| Error::OutOfMemory(e.to_string()))?;
-        let cache = Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0).min(c.experts));
-        Ok(Model { c, embed, norm, output, layers, cache, budget, context, chunk: o.chunk.max(1), pool: Arc::new(pool), gguf })
+        let cache = match c.experts {
+            0 => None,
+            n => Some(Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0).min(n))),
+        };
+        let memory = Memory::default();
+        Ok(Model { c, embed, norm, output, layers, memory, cache, budget, context, chunk: o.chunk.max(1), pool: Arc::new(pool), gguf })
     }
 
     pub fn config(&self) -> &Config {
@@ -199,10 +283,10 @@ impl Model {
         self.context
     }
     pub fn slots(&self) -> usize {
-        self.cache.slots()
+        self.cache.as_ref().map_or(0, Cache::slots)
     }
     pub fn stats(&self) -> cache::Stats {
-        self.cache.stats()
+        self.cache.as_ref().map(Cache::stats).unwrap_or_default()
     }
 
     /// The tokens computed at once.
@@ -211,22 +295,61 @@ impl Model {
     }
     /// A moment, for `used_since`.
     pub fn clock(&self) -> u64 {
-        self.cache.clock()
+        self.cache.as_ref().map_or(0, Cache::clock)
     }
     /// Which experts were used after `clock`, a layer after another.
     pub fn used_since(&self, clock: u64) -> Vec<bool> {
-        self.every_expert(|l, e| self.cache.used_since(l, e, clock))
+        self.every_expert(|cache, l, e| cache.used_since(l, e, clock))
     }
     /// Which experts are in memory, a layer after another.
     pub fn held(&self) -> Vec<bool> {
-        self.every_expert(|l, e| self.cache.holds(l, e))
+        self.every_expert(|cache, l, e| cache.holds(l, e))
     }
-    fn every_expert(&self, f: impl Fn(usize, usize) -> bool) -> Vec<bool> {
-        (0..self.c.layers * self.c.experts).map(|i| f(i / self.c.experts, i % self.c.experts)).collect()
+    fn every_expert(&self, f: impl Fn(&Cache, usize, usize) -> bool) -> Vec<bool> {
+        let Some(cache) = &self.cache else { return Vec::new() };
+        (0..self.c.layers * self.c.experts).map(|i| f(cache, i / self.c.experts, i % self.c.experts)).collect()
+    }
+
+    /// Whether what the model holds of a conversation can only grow.
+    pub fn one_way(&self) -> bool {
+        self.c.delta.is_some()
+    }
+
+    fn states(&mut self) -> impl Iterator<Item = &mut State> {
+        self.layers.iter_mut().filter_map(|l| match &mut l.mixer {
+            Mixer::Delta(d) => Some(&mut d.state),
+            _ => None,
+        })
+    }
+
+    /// Goes back to the first `len` tokens, or to as many of them as it can. How many those are.
+    pub fn rewind(&mut self, len: usize) -> usize {
+        if !self.one_way() || self.memory.at == Some(len) {
+            return len;
+        }
+        if self.memory.kept.as_ref().is_some_and(|k| k.0 > len) {
+            self.memory.kept = None;
+        }
+        let kept = self.memory.kept.take();
+        match &kept {
+            Some((_, states)) => self.states().zip(states).for_each(|(s, k)| s.clone_from(k)),
+            None => self.states().for_each(State::clear),
+        }
+        let at = kept.as_ref().map_or(0, |k| k.0);
+        self.memory = Memory { at: Some(at), kept };
+        at
+    }
+
+    /// Keeps a copy of what it holds now, for `rewind`.
+    pub fn keep(&mut self) {
+        if let Some(at) = self.memory.at.filter(|_| self.one_way()) {
+            let states = self.states().map(|s| s.clone()).collect();
+            self.memory.kept = Some((at, states));
+        }
     }
 
     /// Continues the conversation's first `pos` tokens with `ids`. The scores of the next token,
-    /// or None if `stop` said so; the first `pos` positions are still good then, and after an error.
+    /// or None if `stop` said so; `rewind` says what is still good then, and after an error.
     pub fn forward(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
         self.compute(ids, pos, self.chunk, 1, stop)
     }
@@ -250,27 +373,40 @@ impl Model {
         if ids.is_empty() || pos + ids.len() > self.context {
             return Err(Error::Format(format!("{} tokens after {pos} do not fit a context of {}", ids.len(), self.context)));
         }
+        if self.one_way() && self.memory.at.unwrap_or(0) != pos {
+            return Err(Error::Format(format!("the model holds {:?} tokens and is asked to go on after {pos}", self.memory.at)));
+        }
         self.reserve(pos + ids.len())?;
-        self.pool.clone().install(|| {
+        self.memory.at = None;
+        let scores = self.pool.clone().install(|| {
             let mut last = None;
             for (i, part) in ids.chunks(chunk).enumerate() {
                 let Some(x) = self.layers(part, pos + i * chunk, stop)? else { return Ok(None) };
                 last = Some(x);
             }
             Ok(last.map(|x| self.logits(x, rows)))
-        })
+        });
+        if let Ok(Some(_)) = &scores {
+            self.memory.at = Some(pos + ids.len());
+        }
+        scores
     }
 
     /// Room for `len` positions and no more: the experts have the rest of the memory.
     fn reserve(&mut self, len: usize) -> Result<()> {
         let (c, steps) = (&self.c, len.div_ceil(KV_STEP));
-        let held = self.layers[0].keys.len();
-        let slots = self.budget.saturating_sub(kv_bytes(c, len)) as usize / (self.gguf.slot_bytes() * c.layers);
-        let slots = slots.clamp(1, c.experts);
-        if steps > held && slots != self.cache.slots() {
-            self.cache.resize(slots);
+        let kv = |l: &Layer| if let Mixer::Attention(a) = &l.mixer { Some(a.keys.len()) } else { None };
+        let held = self.layers.iter().find_map(kv).unwrap_or(steps);
+        let slots = match c.experts {
+            0 => 0,
+            n => (self.budget.saturating_sub(conversation_bytes(c, len)) as usize / (self.gguf.slot_bytes() * c.layers)).clamp(1, n),
+        };
+        let mut cache = self.cache.as_mut().filter(|cache| slots != cache.slots());
+        if let Some(cache) = cache.as_mut().filter(|_| steps > held) {
+            cache.resize(slots);
         }
         for l in &mut self.layers {
+            let Mixer::Attention(l) = &mut l.mixer else { continue };
             for b in [&mut l.keys, &mut l.values] {
                 b.truncate(steps);
                 while b.len() < steps {
@@ -279,8 +415,8 @@ impl Model {
                 }
             }
         }
-        if steps < held && slots != self.cache.slots() {
-            self.cache.resize(slots);
+        if let Some(cache) = cache.filter(|_| steps < held) {
+            cache.resize(slots);
         }
         Ok(())
     }
@@ -303,24 +439,34 @@ impl Model {
         }
         let mut angles = vec![Vec::new(); ids.len()];
         for (s, a) in angles.iter_mut().enumerate() {
-            k::rope_angles(pos + s, self.c.head_dim, self.c.theta, a);
+            k::rope_angles(pos + s, self.c.rotary, self.c.theta, a);
         }
         let mut a = Activations::default();
         for l in 0..self.c.layers {
             if stop() {
                 return Ok(None);
             }
-            a.set(&normed(&x, &self.layers[l].attn_norm, self.c.eps), d);
-            add(&mut x, &self.attention(l, &a, pos, &angles));
+            let h = normed(&x, &self.layers[l].norm, self.c.eps);
+            a.set(&h, d);
+            let y = match self.c.attends(l) {
+                true => self.attention(l, &a, pos, &angles),
+                false => self.delta(l, &h, &a),
+            };
+            add(&mut x, &y);
             let h = normed(&x, &self.layers[l].ffn_norm, self.c.eps);
             a.set(&h, d);
-            self.experts(l, &h, &a, &mut x)?;
+            if self.cache.is_some() {
+                self.experts(l, &h, &a, &mut x)?;
+            }
+            if let Some(mlp) = &self.layers[l].mlp {
+                mlp.add(&h, &a, &mut x);
+            }
         }
         Ok(Some(x))
     }
 
     fn attention(&mut self, l: usize, a: &Activations, pos: usize, angles: &[Vec<(f32, f32)>]) -> Vec<f32> {
-        let (c, layer) = (&self.c, &mut self.layers[l]);
+        let (c, Mixer::Attention(layer)) = (&self.c, &mut self.layers[l].mixer) else { unreachable!("layer {l} attends") };
         let (hd, rows, kv) = (c.head_dim, a.rows(), c.kv_heads * c.head_dim);
         let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
             m.par_chunks_exact_mut(per_row * hd).with_min_len(16).zip(angles).for_each(|(m, angles)| {
@@ -331,6 +477,13 @@ impl Model {
             })
         };
         let (mut q, mut key, value) = (layer.q.mul(a), layer.k.mul(a), layer.v.mul(a));
+        let gates = c.arch.has_delta().then(|| {
+            // each head's query, and then its gate
+            let half = |skip: usize| q.chunks_exact(hd).skip(skip).step_by(2).flatten().copied().collect::<Vec<f32>>();
+            let gates = half(1);
+            q = half(0);
+            gates
+        });
         heads(&mut q, c.heads, &layer.q_norm);
         heads(&mut key, c.kv_heads, &layer.k_norm);
         for s in 0..rows {
@@ -358,9 +511,20 @@ impl Model {
             let (ks, vs) = (&keys[h * len * hd..][..seen], &values[h * len * hd..][..seen]);
             out.par_chunks_mut(4 * hd).zip(q.par_chunks(4 * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, scale));
         });
+        if let Some(gates) = gates {
+            out.iter_mut().zip(gates).for_each(|(o, g)| *o *= sigmoid(g));
+        }
         let mut o = Activations::default();
         o.set(&out, c.heads * hd);
         layer.out.mul(&o)
+    }
+
+    fn delta(&mut self, l: usize, h: &[f32], a: &Activations) -> Vec<f32> {
+        let (Some(shape), Mixer::Delta(layer)) = (&self.c.delta, &mut self.layers[l].mixer) else {
+            unreachable!("layer {l} does not attend")
+        };
+        let (qkv, z) = (layer.qkv.mul(a), layer.z.mul(a));
+        layer.out.mul(&delta::step(shape, &layer.gates, &mut layer.state, h, &qkv, &z))
     }
 
     /// The experts that layer `l` will likely choose, judged by the state `x` before the layer
@@ -403,7 +567,8 @@ impl Model {
         // added in the experts' order, whatever order the disk gives them in: floats care
         let (mut outs, mut next) = (vec![None; ids.len()], 0);
         let guess = self.guess(l + 1, x);
-        self.cache.run(l, &ids, guess.as_ref().map(|(l, ids)| (*l, &ids[..])), |batch| {
+        let Some(cache) = &mut self.cache else { return Ok(()) };
+        cache.run(l, &ids, guess.as_ref().map(|(l, ids)| (*l, &ids[..])), |batch| {
             let done: Vec<(usize, Vec<f32>)> = batch.par_iter().map(|&(i, w)| (i, expert(w, &slot, a, &rows[ids[i]].0, c))).collect();
             for (i, y) in done {
                 outs[i] = Some(y);
@@ -418,6 +583,26 @@ impl Model {
                 next += 1;
             }
         })
+    }
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + k::exp(-x))
+}
+
+impl Mlp {
+    /// x += its output for `h`, which `a` holds too.
+    fn add(&self, h: &[f32], a: &Activations, x: &mut [f32]) {
+        let (mut g, u) = rayon::join(|| self.gate.mul(a), || self.up.mul(a));
+        k::silu_mul(&mut g, &u);
+        let mut inner = Activations::default();
+        inner.set(&g, self.gate.rows);
+        let y = self.down.mul(&inner);
+        let d = self.down.rows;
+        for ((x, y), h) in x.chunks_exact_mut(d).zip(y.chunks_exact(d)).zip(h.chunks_exact(d)) {
+            let share = self.share.as_ref().map_or(1.0, |s| sigmoid(k::dot(h, s)));
+            x.iter_mut().zip(y).for_each(|(x, y)| *x += share * y);
+        }
     }
 }
 
@@ -468,12 +653,14 @@ fn add(x: &mut [f32], y: &[f32]) {
 /// The experts a layer that fit in `ram` beside a conversation of `len` tokens.
 fn room(g: &Gguf, ram: u64, len: usize) -> usize {
     let c = g.config();
-    (ram.saturating_sub(dense_bytes(g) + SCRATCH + kv_bytes(c, len)) / (g.slot_bytes() * c.layers) as u64) as usize
+    let left = ram.saturating_sub(dense_bytes(g) + SCRATCH + conversation_bytes(c, len));
+    (left / (g.slot_bytes() * c.layers).max(1) as u64) as usize
 }
 
-/// Keys and values of `len` positions, in whole steps.
-fn kv_bytes(c: &Config, len: usize) -> u64 {
-    (len.next_multiple_of(KV_STEP) * c.layers * c.kv_heads * c.head_dim * 4) as u64
+/// Keys and values of `len` positions, in whole steps, and the other layers' memories and their copy.
+fn conversation_bytes(c: &Config, len: usize) -> u64 {
+    let kv = (len.next_multiple_of(KV_STEP) * c.attending() * c.kv_heads * c.head_dim * 4) as u64;
+    kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
 }
 
 fn dense_bytes(g: &Gguf) -> u64 {

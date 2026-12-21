@@ -21,6 +21,8 @@ fn settings() -> Settings {
 fn start(name: &str, context: usize, settings: Settings) -> SocketAddr {
     let dir = edited(name, |_| ());
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": TEMPLATE}).to_string()).unwrap();
+    // one that never ends by itself: how long an answer takes is not left to chance
+    std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
     let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -325,4 +327,45 @@ fn conversations_reach_the_template() {
     };
     assert!(with("none".into()) < o && with("required".into()) > o && with("auto".into()) == o);
     assert_eq!(with("required".into()), with(json!({"type": "function", "function": {"name": "f"}})));
+}
+
+/// The tiny model repeats itself: a template that opens the thoughts makes all it says one.
+#[test]
+fn thoughts_go_apart() {
+    let dir = edited("api-think", |_| ());
+    let template = "{{ messages[0].content }}{% if enable_thinking %}<think>\n{% endif %}";
+    std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
+    std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
+    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2 }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = listener.local_addr().unwrap();
+    std::thread::spawn(move || Arc::new(Server::new(engine, template, settings())).run(listener));
+    let ask = |more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 6, "temperature": 0});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    let plain = post(to, "/v1/chat/completions", ask(json!({}))).1["choices"][0]["message"].clone();
+    assert!(!plain["content"].as_str().unwrap().is_empty() && plain.get("reasoning_content").is_none());
+    for how in
+        [json!({"enable_thinking": true}), json!({"reasoning_effort": "high"}), json!({"chat_template_kwargs": {"enable_thinking": true}})]
+    {
+        let m = post(to, "/v1/chat/completions", ask(how)).1["choices"][0]["message"].clone();
+        assert_eq!(m["content"], "");
+        let thoughts = m["reasoning_content"].as_str().unwrap().to_string();
+        assert!(!thoughts.is_empty());
+        let events = stream(to, "/v1/chat/completions", ask(json!({"enable_thinking": true})));
+        assert_eq!(events.iter().filter_map(|e| e.1["choices"][0]["delta"]["reasoning_content"].as_str()).collect::<String>(), thoughts);
+    }
+    let on = json!({"thinking": {"type": "enabled", "budget_tokens": 1024}});
+    let a = post(to, "/v1/messages", ask(on.clone())).1;
+    assert_eq!((&a["content"][0]["type"], a["content"].as_array().unwrap().len()), (&json!("thinking"), 1));
+    let events = stream(to, "/v1/messages", ask(on));
+    assert_eq!(
+        events.iter().filter_map(|e| e.1["delta"]["thinking"].as_str()).collect::<String>(),
+        a["content"][0]["thinking"].as_str().unwrap()
+    );
+    assert!(events.iter().any(|e| e.1["delta"]["type"] == "signature_delta"));
+    let (s, e) = post(to, "/v1/chat/completions", ask(json!({"reasoning_effort": "lots"})));
+    assert_eq!((s, &e["error"]["param"]), (400, &json!("reasoning_effort")));
 }

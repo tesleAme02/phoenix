@@ -10,20 +10,96 @@ use std::path::{Path, PathBuf};
 
 pub const ALIGN: u64 = 4096;
 
+/// The families of models, by the names that GGUFs give them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// Qwen3 and Qwen3-Coder with experts: attention everywhere.
+    Qwen3Moe,
+    /// The same without experts.
+    Qwen3,
+    /// Qwen3.5 and Qwen3.6 with experts: attention in one layer of four, DeltaNet in the others.
+    Qwen35Moe,
+    /// The same without experts.
+    Qwen35,
+}
+
+impl Arch {
+    pub const ALL: [Arch; 4] = [Arch::Qwen3Moe, Arch::Qwen3, Arch::Qwen35Moe, Arch::Qwen35];
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Qwen3Moe => "qwen3moe",
+            Arch::Qwen3 => "qwen3",
+            Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen35 => "qwen35",
+        }
+    }
+    pub fn from_name(name: &str) -> Result<Arch> {
+        Arch::ALL.into_iter().find(|a| a.name() == name).ok_or_else(|| {
+            let all: Vec<&str> = Arch::ALL.iter().map(|a| a.name()).collect();
+            Error::Unsupported(format!("architecture {name}: phoenix runs {} so far", all.join(", ")))
+        })
+    }
+    pub fn has_experts(self) -> bool {
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen35Moe)
+    }
+    pub fn has_delta(self) -> bool {
+        matches!(self, Arch::Qwen35Moe | Arch::Qwen35)
+    }
+}
+
+/// The sizes of the DeltaNet layers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delta {
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// Tokens that the convolution spans.
+    pub conv: usize,
+    pub eps: f32,
+}
+
+impl Delta {
+    /// Of a token's queries, keys and values together.
+    pub fn channels(&self) -> usize {
+        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub arch: Arch,
     pub layers: usize,
     pub hidden: usize,
     pub heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
+    /// How much of a head turns with the position.
+    pub rotary: usize,
+    /// 0 without experts, as `top_k` and `inter`.
     pub experts: usize,
     pub top_k: usize,
     pub inter: usize,
+    /// The width of what every token goes through: the whole layer's without experts, or that of
+    /// the expert all share; 0 for none.
+    pub shared: usize,
     pub vocab: usize,
     pub context: usize,
     pub theta: f32,
     pub eps: f32,
+    pub delta: Option<Delta>,
+    /// One layer of this many attends, the last of them.
+    pub attention_every: usize,
+}
+
+impl Config {
+    pub fn attends(&self, layer: usize) -> bool {
+        (layer + 1).is_multiple_of(self.attention_every)
+    }
+    /// How many layers do.
+    pub fn attending(&self) -> usize {
+        self.layers / self.attention_every
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -232,12 +308,6 @@ impl Raw {
             _ => None,
         }
     }
-    pub fn float(&self, key: &str) -> Option<f64> {
-        match self.kv.get(key) {
-            Some(Value::Float(v)) => Some(*v),
-            _ => None,
-        }
-    }
 }
 
 impl Gguf {
@@ -265,48 +335,21 @@ impl Gguf {
     }
 
     fn read(path: PathBuf) -> Result<Gguf> {
-        let raw = Raw::read(&path, |key| key.starts_with("colibri."))?;
+        let raw = Raw::read(&path, |key| key.starts_with("colibri.") || key.ends_with("head_count_kv"))?;
         let (size, data, kv, infos) = (raw.size, raw.data, raw.kv, raw.infos);
         Self::index(path, size, data, &kv, infos)
     }
 
     fn index(path: PathBuf, size: u64, data: u64, kv: &HashMap<String, Value>, infos: Vec<Info>) -> Result<Gguf> {
-        match kv.get("general.architecture") {
-            Some(Value::Str(a)) if a == "qwen3moe" => {}
-            Some(Value::Str(a)) => return Err(Error::Unsupported(format!("architecture {a}: this engine runs qwen3moe"))),
+        let arch = match kv.get("general.architecture") {
+            Some(Value::Str(a)) => Arch::from_name(a)?,
             _ => return Err(bad("GGUF: no general.architecture")),
-        }
+        };
         match kv.get("colibri.layout") {
             Some(Value::Str(l)) if l == "expert-packed-v1" => {}
-            _ => return Err(Error::Unsupported("the experts are not packed. Import the model again with: phoenix import".into())),
+            _ => return Err(Error::Unsupported("this GGUF was not prepared. Import the model with: phoenix import".into())),
         }
-        let int = |k: &str, max: u64| match kv.get(&format!("qwen3moe.{k}")) {
-            Some(Value::Int(v)) if (1..=max).contains(v) => Ok(*v as usize),
-            Some(Value::Int(v)) => Err(bad(format!("GGUF: {k} = {v} is out of range"))),
-            _ => Err(bad(format!("GGUF: no {k}"))),
-        };
-        let float = |k: &str| match kv.get(&format!("qwen3moe.{k}")) {
-            Some(Value::Float(v)) if v.is_finite() && *v > 0.0 => Ok(*v as f32),
-            _ => Err(bad(format!("GGUF: no valid {k}"))),
-        };
-        let mut config = Config {
-            layers: int("block_count", 1024)?,
-            hidden: int("embedding_length", 1 << 16)?,
-            heads: int("attention.head_count", 1024)?,
-            kv_heads: int("attention.head_count_kv", 1024)?,
-            head_dim: int("attention.key_length", 4096)?,
-            experts: int("expert_count", 4096)?,
-            top_k: int("expert_used_count", 64)?,
-            inter: int("expert_feed_forward_length", 1 << 18)?,
-            vocab: 0,
-            context: int("context_length", 1 << 24)?,
-            theta: float("rope.freq_base")?,
-            eps: float("attention.layer_norm_rms_epsilon")?,
-        };
-        if !config.heads.is_multiple_of(config.kv_heads) || !config.head_dim.is_multiple_of(4) || config.top_k > config.experts {
-            return Err(bad("GGUF: the attention or expert counts disagree"));
-        }
-
+        let mut config = config(arch, kv)?;
         let ints = |k: &str, n: usize| match kv.get(k) {
             Some(Value::Ints(v)) if v.len() == n => Ok(v),
             _ => Err(bad(format!("GGUF: {k} disagrees with the layer count"))),
@@ -346,11 +389,11 @@ impl Gguf {
                 packed[l] = Some(PackedLayer { offset, stride, kinds, parts });
                 continue;
             }
-            let (cols, rows) = match t.dims[..] {
-                [c] => (c, 1),
-                [c, r] => (c, r),
-                _ => return Err(Error::Unsupported(format!("{}: {} dimensions", t.name, t.dims.len()))),
-            };
+            if !used(&t.name, n) {
+                continue;
+            }
+            let (cols, rows) = t.dims.split_first().ok_or_else(over)?;
+            let (cols, rows) = (*cols, rows.iter().try_fold(1u64, |n, d| n.checked_mul(*d)).ok_or_else(over)?);
             let kind = kind(&t.name, t.ty as u64)?;
             let bytes = usize::try_from(cols)
                 .ok()
@@ -360,11 +403,11 @@ impl Gguf {
             inside(bytes as u64)?;
             tensors.insert(t.name, Tensor { kind, rows: rows as usize, cols: cols as usize, offset, bytes });
         }
-        let packed = packed
-            .into_iter()
-            .enumerate()
-            .map(|(l, p)| p.ok_or_else(|| bad(format!("layer {l} has no packed experts"))))
-            .collect::<Result<Vec<_>>>()?;
+        let missing = |(l, p): (usize, Option<PackedLayer>)| p.ok_or_else(|| bad(format!("layer {l} has no packed experts")));
+        let packed = match arch.has_experts() {
+            true => packed.into_iter().enumerate().map(missing).collect::<Result<Vec<_>>>()?,
+            false => Vec::new(),
+        };
         config.vocab = tensors.get("token_embd.weight").ok_or_else(|| bad("GGUF: no token_embd.weight"))?.rows;
         Ok(Gguf { path, size, config, tensors, packed })
     }
@@ -395,6 +438,92 @@ impl Gguf {
     pub fn slot_bytes(&self) -> usize {
         self.packed.iter().map(|p| p.stride as usize).max().unwrap_or(0)
     }
+}
+
+/// Whether a tensor belongs to what is run here: some files bring the parts that see pictures or
+/// guess tokens too.
+fn used(name: &str, layers: usize) -> bool {
+    match name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
+        Some((l, _)) => l.parse::<usize>().is_ok_and(|l| l < layers),
+        None => matches!(name, "token_embd.weight" | "output.weight" | "output_norm.weight"),
+    }
+}
+
+/// What the metadata says of the model, all but the vocabulary's size.
+pub(crate) fn config(arch: Arch, kv: &HashMap<String, Value>) -> Result<Config> {
+    let get = |k: &str| kv.get(&format!("{}.{k}", arch.name()));
+    let or = |k: &str, max: u64, default: Option<u64>| {
+        let v = match get(k) {
+            Some(Value::Int(v)) => Some(*v),
+            // some converters write one a layer, and 0 where it does not attend
+            Some(Value::Ints(v)) => v.iter().max().copied(),
+            _ => default,
+        };
+        match v {
+            Some(v) if (1..=max).contains(&v) => Ok(v as usize),
+            Some(v) => Err(bad(format!("GGUF: {k} = {v} is out of range"))),
+            None => Err(bad(format!("GGUF: no {k}"))),
+        }
+    };
+    let int = |k: &str, max: u64| or(k, max, None);
+    let float = |k: &str| match get(k) {
+        Some(Value::Float(v)) if v.is_finite() && *v > 0.0 => Ok(*v as f32),
+        _ => Err(bad(format!("GGUF: no valid {k}"))),
+    };
+    let eps = float("attention.layer_norm_rms_epsilon")?;
+    let head_dim = int("attention.key_length", 4096)?;
+    let delta = match arch.has_delta() {
+        false => None,
+        true => {
+            let (value_heads, inner) = (int("ssm.time_step_rank", 1024)?, int("ssm.inner_size", 1 << 18)?);
+            let (key_heads, key_dim, conv) = (int("ssm.group_count", 1024)?, int("ssm.state_size", 4096)?, int("ssm.conv_kernel", 64)?);
+            if inner % value_heads != 0 || value_heads % key_heads != 0 || conv < 2 {
+                return Err(bad("GGUF: the sizes of the DeltaNet layers disagree"));
+            }
+            Some(Delta { key_heads, value_heads, key_dim, value_dim: inner / value_heads, conv, eps })
+        }
+    };
+    // the last ones only guess tokens
+    let guessing = match get("nextn_predict_layers") {
+        Some(Value::Int(n)) => *n as usize,
+        _ => 0,
+    };
+    let experts = arch.has_experts();
+    let shared = match arch {
+        Arch::Qwen3Moe => 0,
+        Arch::Qwen35Moe => or("expert_shared_feed_forward_length", 1 << 18, Some(int("expert_feed_forward_length", 1 << 18)? as u64))?,
+        Arch::Qwen3 | Arch::Qwen35 => int("feed_forward_length", 1 << 18)?,
+    };
+    let c = Config {
+        arch,
+        layers: int("block_count", 1024)?.checked_sub(guessing).filter(|n| *n > 0).ok_or_else(|| bad("GGUF: no layers"))?,
+        hidden: int("embedding_length", 1 << 16)?,
+        heads: int("attention.head_count", 1024)?,
+        kv_heads: int("attention.head_count_kv", 1024)?,
+        head_dim,
+        rotary: or("rope.dimension_count", 4096, Some(if delta.is_some() { head_dim / 4 } else { head_dim } as u64))?,
+        experts: if experts { int("expert_count", 4096)? } else { 0 },
+        top_k: if experts { int("expert_used_count", 64)? } else { 0 },
+        inter: if experts { int("expert_feed_forward_length", 1 << 18)? } else { 0 },
+        shared,
+        vocab: 0,
+        context: int("context_length", 1 << 24)?,
+        theta: float("rope.freq_base")?,
+        eps,
+        attention_every: if delta.is_some() { or("full_attention_interval", 1024, Some(4))? } else { 1 },
+        delta,
+    };
+    let whole = [c.hidden, c.heads * c.head_dim, c.inter, c.shared].iter().all(|n| n.is_multiple_of(32));
+    if !c.heads.is_multiple_of(c.kv_heads) || !c.head_dim.is_multiple_of(4) || c.top_k > c.experts || !whole {
+        return Err(bad("GGUF: the attention or expert counts disagree"));
+    }
+    if c.rotary > c.head_dim || !c.rotary.is_multiple_of(2) {
+        return Err(bad("GGUF: the rotation does not fit its heads"));
+    }
+    if let Some(d) = c.delta.as_ref().filter(|d| !(d.value_heads * d.value_dim).is_multiple_of(32)) {
+        return Err(Error::Unsupported(format!("DeltaNet layers of {} x {}", d.value_heads, d.value_dim)));
+    }
+    Ok(c)
 }
 
 pub(crate) fn kind(name: &str, id: u64) -> Result<Kind> {
