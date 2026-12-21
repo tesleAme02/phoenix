@@ -1,7 +1,7 @@
 mod common;
-use colibri_rs::reader::Reader;
-use colibri_rs::sys::AlignedBuf;
 use common::fixture;
+use phoenix::reader::Reader;
+use phoenix::sys::AlignedBuf;
 use std::sync::mpsc::channel;
 
 #[test]

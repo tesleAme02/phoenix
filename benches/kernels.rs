@@ -1,6 +1,6 @@
 //! GB/s of weights through the kernels: cargo bench --bench kernels
-use colibri_rs::gguf::Kind;
-use colibri_rs::kernels::*;
+use phoenix::gguf::Kind;
+use phoenix::kernels::*;
 use std::time::Instant;
 
 fn main() {

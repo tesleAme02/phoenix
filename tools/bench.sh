@@ -7,5 +7,5 @@ for i in 1 2 3; do
     echo "run $i, C:"
     SNAP=$model Q36_MAXT=4096 N_NEW=$n COLI_TEMP=0 COLI_LOOKUP=0 COLI_TIMERS=1 "$c" "$slots" 8 "$prompt" 2>&1 >/dev/null | grep -E 'step\(\) total|TTFT|PEAK'
     echo "run $i, Rust:"
-    "$here/target/release/colibri-rs" "$model" --prompt "$prompt" --tokens "$n" --ram "$ram" 2>&1 >/dev/null | grep -v '^$'
+    "$here/target/release/phoenix" "$model" --prompt "$prompt" --tokens "$n" --ram "$ram" 2>&1 >/dev/null | grep -v '^$'
 done

@@ -1,4 +1,4 @@
-use colibri_rs::sample::{Sampler, likeliest};
+use phoenix::sample::{Sampler, likeliest};
 
 #[test]
 fn greedy_ignores_nan() {

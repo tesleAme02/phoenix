@@ -1,7 +1,7 @@
 mod common;
-use colibri_rs::gguf::{Gguf, Kind};
-use colibri_rs::{Error, Result};
 use common::*;
+use phoenix::gguf::{Gguf, Kind};
+use phoenix::{Error, Result};
 
 fn message(r: Result<Gguf>) -> String {
     match r {

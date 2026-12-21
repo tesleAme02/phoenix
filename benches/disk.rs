@@ -1,5 +1,5 @@
 //! GB/s of random expert-sized reads: cargo bench --bench disk -- <model directory>
-use colibri_rs::{gguf::Gguf, reader::Reader, sys::AlignedBuf};
+use phoenix::{gguf::Gguf, reader::Reader, sys::AlignedBuf};
 use std::{path::Path, sync::mpsc::channel, time::Instant};
 
 fn main() {

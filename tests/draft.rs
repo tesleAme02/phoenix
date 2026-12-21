@@ -1,8 +1,8 @@
 mod common;
-use colibri_rs::draft::{Draft, draft};
-use colibri_rs::model::{Model, Options};
-use colibri_rs::sample::likeliest;
 use common::fixture;
+use phoenix::draft::{Draft, draft};
+use phoenix::model::{Model, Options};
+use phoenix::sample::likeliest;
 
 #[test]
 fn nothing_after_a_short_match() {

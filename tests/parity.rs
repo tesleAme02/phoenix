@@ -1,7 +1,7 @@
 mod common;
-use colibri_rs::Error;
-use colibri_rs::model::{Model, Options};
 use common::*;
+use phoenix::Error;
+use phoenix::model::{Model, Options};
 
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
 

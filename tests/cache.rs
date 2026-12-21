@@ -1,8 +1,8 @@
 mod common;
-use colibri_rs::cache::Cache;
-use colibri_rs::gguf::Gguf;
-use colibri_rs::reader::Reader;
 use common::*;
+use phoenix::cache::Cache;
+use phoenix::gguf::Gguf;
+use phoenix::reader::Reader;
 use std::path::Path;
 use std::sync::Arc;
 

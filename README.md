@@ -1,4 +1,4 @@
-# colibri-rs
+# phoenix
 
 Runs a 30-billion-parameter mixture-of-experts model in under 2.8 GB of memory, on the CPU.
 The dense weights stay in memory and the experts come from the disk as each token needs them,
@@ -17,11 +17,11 @@ c/coli import Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf <directory> --mode copy
 cargo build --release
 
 # chat, or an OpenAI-compatible server on port 8000, from the colibri checkout
-COLI_ENGINE=<this checkout>/target/release/colibri-rs RAM_GB=2.8 c/coli chat --model <directory> --ctx 4096
-COLI_ENGINE=<this checkout>/target/release/colibri-rs RAM_GB=2.8 c/coli serve --model <directory> --ctx 4096
+COLI_ENGINE=<this checkout>/target/release/phoenix RAM_GB=2.8 c/coli chat --model <directory> --ctx 4096
+COLI_ENGINE=<this checkout>/target/release/phoenix RAM_GB=2.8 c/coli serve --model <directory> --ctx 4096
 
 # or one prompt, with its speed
-target/release/colibri-rs <directory> --prompt prompt.txt --tokens 200 --ram 2.8
+target/release/phoenix <directory> --prompt prompt.txt --tokens 200 --ram 2.8
 ```
 
 The memory is for the whole engine, and colibri's server takes up to 80 MB more. Without a limit it

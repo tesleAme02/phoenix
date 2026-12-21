@@ -72,7 +72,7 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     match File::options().read(true).custom_flags(libc::O_DIRECT).open(path) {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-            eprintln!("colibri-rs: {} cannot be read directly: the system's file cache will use memory too", path.display());
+            eprintln!("phoenix: {} cannot be read directly: the system's file cache will use memory too", path.display());
             File::open(path)
         }
         r => r,
@@ -85,7 +85,7 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
     let f = File::open(path)?;
     // SAFETY: plain fcntl on an open descriptor.
     if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-        eprintln!("colibri-rs: {} cannot be read directly: the system's file cache will use memory too", path.display());
+        eprintln!("phoenix: {} cannot be read directly: the system's file cache will use memory too", path.display());
     }
     Ok(f)
 }

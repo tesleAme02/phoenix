@@ -96,7 +96,7 @@ pub fn serve(mut model: Model, text: Text, slots: usize, mut input: impl BufRead
                     }
                 }
                 Ok(None) => return,
-                Err(e) => return eprintln!("colibri-rs: no more requests can be read: {e}"),
+                Err(e) => return eprintln!("phoenix: no more requests can be read: {e}"),
             }
         }
     });
@@ -250,7 +250,7 @@ fn answer<W: Write + Send>(
 }
 
 fn fail<W: Write>(wire: &mut Wire<W>, id: &str, e: Error) -> Result<()> {
-    eprintln!("colibri-rs: request {id}: {e}");
+    eprintln!("phoenix: request {id}: {e}");
     wire.say(format_args!("ERROR {id} {}", e.to_string().replace('\n', " ")))
 }
 

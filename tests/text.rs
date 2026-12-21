@@ -1,6 +1,6 @@
 mod common;
-use colibri_rs::text::Text;
 use common::fixture;
+use phoenix::text::Text;
 
 #[test]
 fn pieces_are_raw_bytes() {

@@ -14,7 +14,7 @@ impl Drop for Edited {
 }
 
 pub fn edited(name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Edited {
-    let dir = std::env::temp_dir().join(format!("colibri-rs-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("phoenix-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for e in std::fs::read_dir(fixture()).unwrap() {
         let p = e.unwrap().path();

@@ -29,7 +29,7 @@ impl Drop for Engine {
 
 impl Engine {
     fn spawn(dir: &Path, env: &[(&str, &str)]) -> Engine {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_colibri-rs"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_phoenix"));
         // as openai_server.py does: the cache size is the only argument
         c.arg("8").env("SNAP", dir).env("SERVE", "1").env("SERVE_BATCH", "1").env("RAM_GB", "1").env("Q36_MAXT", "600");
         c.envs(env.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());

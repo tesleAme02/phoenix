@@ -1,4 +1,4 @@
-colibri-rs
+phoenix
 Based on colibri (https://github.com/JustVugg/colibri), Apache-2.0: the packed
 expert container, the serving protocol and the integer kernels' arithmetic.
 The K-quant block formats are ggml's (https://github.com/ggml-org/ggml), MIT.

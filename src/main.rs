@@ -1,13 +1,13 @@
-use colibri_rs::draft::Draft;
-use colibri_rs::model::{Model, Options};
-use colibri_rs::sample::likeliest;
-use colibri_rs::text::Text;
-use colibri_rs::{Error, Result, serve, sys};
+use phoenix::draft::Draft;
+use phoenix::model::{Model, Options};
+use phoenix::sample::likeliest;
+use phoenix::text::Text;
+use phoenix::{Error, Result, serve, sys};
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "usage: colibri-rs <model directory> --prompt <file> [--tokens N] [--ram GB] [--context N] [--threads N] [--chunk N]
+const USAGE: &str = "usage: phoenix <model directory> --prompt <file> [--tokens N] [--ram GB] [--context N] [--threads N] [--chunk N]
 Continues the file's text, picking the likeliest token, and reports the speed.
 To serve it: COLI_ENGINE=<this program> coli serve --model <model directory> --ram GB
 The model comes from: coli import <model.gguf> <directory> --mode copy";
@@ -15,7 +15,7 @@ The model comes from: coli import <model.gguf> <directory> --mode copy";
 fn main() {
     let served = std::env::var("SERVE").is_ok_and(|v| v == "1");
     if let Err(e) = if served { run_server() } else { run() } {
-        eprintln!("colibri-rs: {e}");
+        eprintln!("phoenix: {e}");
         std::process::exit(1);
     }
 }
@@ -42,7 +42,7 @@ fn run_server() -> Result<()> {
         let model = Model::load(&dir, &o)?;
         // coli's first argument is a cache size from its own plan, which is for the C engine
         eprintln!(
-            "colibri-rs: {} experts a layer in {:.2} GB, {} tokens of context, {} threads (--ram and --ctx set them, not --cap)",
+            "phoenix: {} experts a layer in {:.2} GB, {} tokens of context, {} threads (--ram and --ctx set them, not --cap)",
             model.slots(),
             o.ram as f64 / 1e9,
             model.context(),

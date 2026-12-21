@@ -1,5 +1,5 @@
-use colibri_rs::gguf::Kind;
-use colibri_rs::kernels::*;
+use phoenix::gguf::Kind;
+use phoenix::kernels::*;
 
 const KINDS: [Kind; 5] = [Kind::Q2K, Kind::Q3K, Kind::Q4K, Kind::Q5K, Kind::Q6K];
 
