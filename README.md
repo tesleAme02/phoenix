@@ -29,8 +29,8 @@ ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats
 | | |
 |---|---|
 | macOS, ARM | what it is developed and measured on |
-| Linux, ARM and x86 with AVX2 | the tests pass; x86 only under emulation, so its speed is not known |
-| Windows, x86 with AVX2 | it compiles; nobody has run it yet |
+| Linux, ARM and x86 with AVX2 | the tests pass; not measured with a real model |
+| Windows, x86 with AVX2 | the tests pass; nobody has run a real model yet |
 
 x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older ones, build with
 `RUSTFLAGS="-Ctarget-cpu=x86-64-v2"`: it works, many times slower.
