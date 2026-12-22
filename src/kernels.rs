@@ -2,11 +2,14 @@
 //!
 //! An activation row is rounded to int8 in blocks of 32 with a float scale each, as colibri's
 //! integer kernels do. Weights are 256 values at a time in 16 groups with a scale each, so their
-//! products are exact integers per group and only the 16 group sums become floats. The NEON, the
-//! AVX2 and the scalar kernels do the same float operations in the same order: same bits.
+//! products are exact integers per group and only the 16 group sums become floats. Q2_K and Q3_K
+//! go further, as llama.cpp's K kernels do: their scales are small integers too, so with the row
+//! rounded again in blocks of 256 a block's whole sum is an exact integer, which becomes a float
+//! once. The NEON, the AVX2 and the scalar kernels do the same float operations in the same order:
+//! same bits.
 #![allow(unsafe_code)]
 
-use crate::formats::{Block, Kind, for_kind, unpack};
+use crate::formats::{Block, Kind, for_kind, small_k, unpack};
 use crate::{Error, Result};
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
@@ -56,11 +59,17 @@ pub struct Activations {
     cols: usize,
     /// `cols` filled up with zeros to whole blocks of 256.
     stride: usize,
+    /// In blocks of 32 with a scale each, as colibri rounds them.
     codes: Vec<i8>,
     scale: Vec<f32>,
     sum: Vec<i32>,
     /// scale * sum: what a weight group's min multiplies.
     offset: Vec<f32>,
+    /// The same rows in blocks of 256 with a scale each, for Q2_K and Q3_K, whose sums over a
+    /// block are then exact integers, as llama.cpp rounds them for its K kinds. Sums per 16.
+    wide: Vec<i8>,
+    wide_scale: Vec<f32>,
+    wide_sum: Vec<i32>,
 }
 
 impl Activations {
@@ -73,38 +82,68 @@ impl Activations {
             *self = Activations { cols, stride, ..Default::default() };
         }
         let (n, g) = (x.len() / cols * stride, stride / 16);
-        self.codes.resize(n, 0);
+        for v in [&mut self.codes, &mut self.wide] {
+            v.resize(n, 0);
+        }
         for v in [&mut self.scale, &mut self.offset] {
             v.resize(n / 16, 0.0);
         }
-        self.sum.resize(n / 16, 0);
+        for v in [&mut self.sum, &mut self.wide_sum] {
+            v.resize(n / 16, 0);
+        }
+        self.wide_scale.resize(n / 256, 0.0);
         let rows = (x.par_chunks_exact(cols), self.codes.par_chunks_exact_mut(stride), self.scale.par_chunks_exact_mut(g));
         let sums = (self.sum.par_chunks_exact_mut(g), self.offset.par_chunks_exact_mut(g));
-        (rows, sums).into_par_iter().with_min_len(8).for_each(|((x, codes, scales), (sums, offsets))| {
-            for (b, (x, codes)) in x.chunks_exact(32).zip(codes.chunks_exact_mut(32)).enumerate() {
-                let (scale, s) = quantize(x.try_into().unwrap(), codes.try_into().unwrap());
-                for (i, s) in s.into_iter().enumerate() {
-                    scales[2 * b + i] = scale;
-                    sums[2 * b + i] = s;
-                    offsets[2 * b + i] = scale * s as f32;
+        let wide = (
+            self.wide.par_chunks_exact_mut(stride),
+            self.wide_scale.par_chunks_exact_mut(stride / 256),
+            self.wide_sum.par_chunks_exact_mut(g),
+        );
+        (rows, sums, wide).into_par_iter().with_min_len(8).for_each(
+            |((x, codes, scales), (sums, offsets), (wide, wide_scale, wide_sum))| {
+                for (b, (x, codes)) in x.chunks_exact(32).zip(codes.chunks_exact_mut(32)).enumerate() {
+                    let s = &mut sums[2 * b..][..2];
+                    let scale = quantize(x, codes, s);
+                    scales[2 * b..][..2].fill(scale);
+                    offsets[2 * b] = scale * s[0] as f32;
+                    offsets[2 * b + 1] = scale * s[1] as f32;
                 }
-            }
-        });
+                for (b, (wide, scale)) in wide.chunks_exact_mut(256).zip(wide_scale).enumerate() {
+                    let (x, sums) = (&x[256 * b..x.len().min(256 * b + 256)], &mut wide_sum[16 * b..][..16]);
+                    *scale = if x.len() == 256 {
+                        quantize(x, wide, sums)
+                    } else {
+                        // the end of a row, and zeros after it
+                        let mut whole = [0.0; 256];
+                        whole[..x.len()].copy_from_slice(x);
+                        quantize(&whole, wide, sums)
+                    };
+                }
+            },
+        );
     }
     /// The chosen rows of `src`, in order.
     pub fn gather(&mut self, src: &Activations, rows: &[u32]) {
         let (c, g) = (src.stride, src.stride / 16);
         (self.cols, self.stride) = (src.cols, src.stride);
-        self.codes.clear();
-        self.scale.clear();
-        self.sum.clear();
-        self.offset.clear();
+        for v in [&mut self.codes, &mut self.wide] {
+            v.clear();
+        }
+        for v in [&mut self.scale, &mut self.offset, &mut self.wide_scale] {
+            v.clear();
+        }
+        for v in [&mut self.sum, &mut self.wide_sum] {
+            v.clear();
+        }
         for &r in rows {
             let r = r as usize;
             self.codes.extend_from_slice(&src.codes[r * c..][..c]);
             self.scale.extend_from_slice(&src.scale[r * g..][..g]);
             self.sum.extend_from_slice(&src.sum[r * g..][..g]);
             self.offset.extend_from_slice(&src.offset[r * g..][..g]);
+            self.wide.extend_from_slice(&src.wide[r * c..][..c]);
+            self.wide_scale.extend_from_slice(&src.wide_scale[r * c / 256..][..c / 256]);
+            self.wide_sum.extend_from_slice(&src.wide_sum[r * g..][..g]);
         }
     }
     pub fn rows(&self) -> usize {
@@ -115,16 +154,19 @@ impl Activations {
 #[cfg(not(target_arch = "aarch64"))]
 use quantize_scalar as quantize;
 
+/// `x` as int8 with one scale, which it returns, and the sums of each 16 codes.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn quantize_scalar(x: &[f32; 32], codes: &mut [i8; 32]) -> (f32, [i32; 2]) {
+fn quantize_scalar(x: &[f32], codes: &mut [i8], sums: &mut [i32]) -> f32 {
     let max = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
-    let mut sums = [0; 2];
-    for i in 0..32 {
-        codes[i] = ((x[i] * inv).round_ties_even() as i32).clamp(-127, 127) as i8;
-        sums[i / 16] += codes[i] as i32;
+    for ((x, codes), sum) in x.chunks_exact(16).zip(codes.chunks_exact_mut(16)).zip(sums) {
+        *sum = 0;
+        for (x, c) in x.iter().zip(codes) {
+            *c = ((x * inv).round_ties_even() as i32).clamp(-127, 127) as i8;
+            *sum += *c as i32;
+        }
     }
-    (max / 127.0, sums)
+    max / 127.0
 }
 
 /// `out[r * rows + s]` = weight row `first + r` . activation row `s`, for as many weight rows as
@@ -182,6 +224,13 @@ fn total(t: &[f32; 16]) -> f32 {
     (lane(0) + lane(1)) + (lane(2) + lane(3))
 }
 
+/// A block of Q2_K or Q3_K times 256 activations, from the exact sums of scale x code x activation
+/// (`s1`) and of min x activation (`s2`): the only roundings, in f64, far below a f32's.
+#[inline(always)]
+fn block_sum(d: f32, dmin: f32, s1: i32, s2: i32, scale: f32) -> f64 {
+    (d as f64 * s1 as f64 - dmin as f64 * s2 as f64) * scale as f64
+}
+
 /// The reference for `rows`: the same operations, a lane at a time.
 #[doc(hidden)]
 pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
@@ -189,6 +238,26 @@ pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize
         return rows_float(out, a, from, w, kind);
     }
     let n = from.len();
+    if matches!(kind, Kind::Q2K | Kind::Q3K) {
+        let mut blocks = Vec::new();
+        for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).unwrap())) {
+            unpack_row(kind, w, &mut blocks);
+            for (y, r) in y.iter_mut().zip(from.clone()) {
+                let mut acc = 0f64;
+                for (b, (u, raw)) in blocks.iter().zip(w.chunks_exact(kind.span())).enumerate() {
+                    let (d, dmin, scales, mins) = small_k(kind, raw);
+                    let at = r * a.stride + 256 * b;
+                    let (x, g) = (&a.wide[at..][..256], at / 16);
+                    let group = |k: usize| (16 * k..16 * k + 16).map(|i| u.codes[i] as i8 as i32 * x[i] as i32).sum::<i32>();
+                    let s1 = (0..16).map(|k| scales[k] * group(k)).sum();
+                    let s2 = (0..16).map(|k| mins[k] * a.wide_sum[g + k]).sum();
+                    acc += block_sum(d, dmin, s1, s2, a.wide_scale[at / 256]);
+                }
+                *y = acc as f32;
+            }
+        }
+        return;
+    }
     let (mut acc, mut blocks) = (vec![[0f32; 16]; n], Vec::new());
     for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).unwrap())) {
         acc.fill([0.0; 16]);
@@ -387,23 +456,27 @@ mod neon {
     use crate::formats::six_bits;
     use std::arch::aarch64::*;
 
-    pub fn quantize(x: &[f32; 32], codes: &mut [i8; 32]) -> (f32, [i32; 2]) {
-        // SAFETY: NEON is part of aarch64; every load and store is inside the two arrays.
+    pub fn quantize(x: &[f32], codes: &mut [i8], sums: &mut [i32]) -> f32 {
+        assert!(x.len() == codes.len() && x.len() == 16 * sums.len());
+        // SAFETY: NEON is part of aarch64; every load and store is inside the slices, whose
+        // lengths are checked above.
         unsafe {
-            let v: [float32x4_t; 8] = std::array::from_fn(|i| vld1q_f32(x.as_ptr().add(4 * i)));
-            let m = v.iter().fold(vdupq_n_f32(0.0), |m, &v| vmaxnmq_f32(m, vabsq_f32(v)));
-            let max = vmaxnmvq_f32(m);
+            let ld = |i: usize| vld1q_f32(x.as_ptr().add(4 * i));
+            let mut m = [vdupq_n_f32(0.0); 4];
+            for i in 0..x.len() / 4 {
+                m[i % 4] = vmaxnmq_f32(m[i % 4], vabsq_f32(ld(i)));
+            }
+            let max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m[0], m[1]), vmaxnmq_f32(m[2], m[3])));
             let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
-            let q = v.map(|v| vcvtnq_s32_f32(vmulq_n_f32(v, inv)));
-            let mut sums = [0; 2];
-            for h in 0..2 {
-                let n = |i| vcombine_s16(vqmovn_s32(q[4 * h + i]), vqmovn_s32(q[4 * h + i + 1]));
+            for (h, sum) in sums.iter_mut().enumerate() {
+                let q: [int32x4_t; 4] = std::array::from_fn(|i| vcvtnq_s32_f32(vmulq_n_f32(ld(4 * h + i), inv)));
+                let n = |i: usize| vcombine_s16(vqmovn_s32(q[i]), vqmovn_s32(q[i + 1]));
                 let b = vcombine_s8(vqmovn_s16(n(0)), vqmovn_s16(n(2)));
                 let b = vmaxq_s8(b, vdupq_n_s8(-127));
                 vst1q_s8(codes.as_mut_ptr().add(16 * h), b);
-                sums[h] = vaddlvq_s8(b) as i32;
+                *sum = vaddlvq_s8(b) as i32;
             }
-            (max / 127.0, sums)
+            max / 127.0
         }
     }
 
@@ -480,13 +553,18 @@ mod neon {
         }
     }
 
+    /// Bytes as four vectors of i32.
     #[inline(always)]
-    unsafe fn widen(v: int8x16_t, d: f32) -> [float32x4_t; 4] {
+    unsafe fn wide(v: int8x16_t) -> [int32x4_t; 4] {
         unsafe {
             let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
             [vmovl_s16(vget_low_s16(lo)), vmovl_high_s16(lo), vmovl_s16(vget_low_s16(hi)), vmovl_high_s16(hi)]
-                .map(|v| vmulq_n_f32(vcvtq_f32_s32(v), d))
         }
+    }
+
+    #[inline(always)]
+    unsafe fn widen(v: int8x16_t, d: f32) -> [float32x4_t; 4] {
+        unsafe { wide(v).map(|v| vmulq_n_f32(vcvtq_f32_s32(v), d)) }
     }
 
     /// `scales` in vectors.
@@ -496,20 +574,6 @@ mod neon {
             let f16 = |at: usize| half::f16::from_bits(u16::from_le_bytes([*b.add(at), *b.add(at + 1)])).to_f32_const();
             let zero = [vdupq_n_f32(0.0); 4];
             match K {
-                Q2 => {
-                    let v = vld1q_u8(b);
-                    let (s, m) = (vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v));
-                    (widen(vreinterpretq_s8_u8(s), f16(80)), widen(vreinterpretq_s8_u8(m), f16(82)))
-                }
-                Q3 => {
-                    let lo = vld1_u8(b.add(96));
-                    let lo = vcombine_u8(vand_u8(lo, vdup_n_u8(15)), vshr_n_u8::<4>(lo));
-                    let hi = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes([*b.add(104), *b.add(105), *b.add(106), *b.add(107)])));
-                    const SHIFT: [i8; 16] = [4, 4, 4, 4, 2, 2, 2, 2, 0, 0, 0, 0, -2, -2, -2, -2];
-                    let hi = vandq_u8(vshlq_u8(hi, vld1q_s8(SHIFT.as_ptr())), vdupq_n_u8(0x30));
-                    let s = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, hi)), vdupq_n_s8(32));
-                    (widen(s, f16(108)), zero)
-                }
                 Q6 => (widen(vld1q_s8(b.add(192).cast()), f16(208)), zero),
                 _ => {
                     let (s, m) = six_bits(std::slice::from_raw_parts(b, 16));
@@ -527,8 +591,8 @@ mod neon {
     pub unsafe fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
         unsafe {
             match kind {
-                Kind::Q2K => rows_k::<Q2>(out, a, from, w, kind),
-                Kind::Q3K => rows_k::<Q3>(out, a, from, w, kind),
+                Kind::Q2K => rows_small::<Q2>(out, a, from, w, kind),
+                Kind::Q3K => rows_small::<Q3>(out, a, from, w, kind),
                 Kind::Q4K => rows_k::<Q4>(out, a, from, w, kind),
                 Kind::Q5K => rows_k::<Q5>(out, a, from, w, kind),
                 Kind::Q6K => rows_k::<Q6>(out, a, from, w, kind),
@@ -579,19 +643,162 @@ mod neon {
             let zero = vdupq_n_s32(0);
             let d: [int32x4_t; 4] = std::array::from_fn(|j| vdotq_s32(zero, w[j], x[j]));
             let mut p = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
-            if K == Q3 || K == Q6 {
-                let bias = if K == Q3 { 4 } else { 32 };
-                p = vmlsq_s32(p, sum, vdupq_n_s32(bias));
+            if K == Q6 {
+                p = vmlsq_s32(p, sum, vdupq_n_s32(32));
             }
             let v = vmulq_f32(vcvtq_f32_s32(p), sc);
             let acc = vfmaq_f32(acc, v, scale);
-            if matches!(K, Q3 | Q6 | ANY) { acc } else { vfmsq_f32(acc, min, off) }
+            if matches!(K, Q6 | ANY) { acc } else { vfmsq_f32(acc, min, off) }
         }
     }
 
     #[inline(always)]
     unsafe fn total(t: &[float32x4_t; 4]) -> f32 {
         unsafe { vaddvq_f32(vaddq_f32(vaddq_f32(t[0], t[1]), vaddq_f32(t[2], t[3]))) }
+    }
+
+    /// A block of Q2_K or Q3_K ready for the integer dot with several activation rows: each code
+    /// times its group's scale in a byte (Q3_K's scale negated: -s * (c - 4) is within -128..=124,
+    /// s * (c - 4) could be 128), and d, dmin and the mins.
+    struct Small {
+        w: [int8x16_t; 16],
+        d: f32,
+        dmin: f32,
+        mins: [int32x4_t; 4],
+    }
+
+    /// The 16 scales of a block of Q2_K or Q3_K, as the integers they are.
+    #[inline(always)]
+    unsafe fn small_scales<const K: u8>(p: *const u8) -> int8x16_t {
+        unsafe {
+            if K == Q2 {
+                return vreinterpretq_s8_u8(vandq_u8(vld1q_u8(p), vdupq_n_u8(15)));
+            }
+            let lo = vld1_u8(p.add(96));
+            let lo = vcombine_u8(vand_u8(lo, vdup_n_u8(15)), vshr_n_u8::<4>(lo));
+            let hi = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes([*p.add(104), *p.add(105), *p.add(106), *p.add(107)])));
+            const SHIFT: [i8; 16] = [4, 4, 4, 4, 2, 2, 2, 2, 0, 0, 0, 0, -2, -2, -2, -2];
+            let hi = vandq_u8(vshlq_u8(hi, vld1q_s8(SHIFT.as_ptr())), vdupq_n_u8(0x30));
+            vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, hi)), vdupq_n_s8(32))
+        }
+    }
+
+    /// d and dmin, and Q2_K's 16 mins.
+    #[inline(always)]
+    unsafe fn small_rest<const K: u8>(p: *const u8) -> (f32, f32, [int32x4_t; 4]) {
+        unsafe {
+            let f16 = |at: usize| half::f16::from_bits(u16::from_le_bytes([*p.add(at), *p.add(at + 1)])).to_f32_const();
+            if K == Q2 {
+                (f16(80), f16(82), wide(vreinterpretq_s8_u8(vshrq_n_u8::<4>(vld1q_u8(p)))))
+            } else {
+                (f16(108), 0.0, [vdupq_n_s32(0); 4])
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn small<const K: u8>(p: *const u8) -> Small {
+        unsafe {
+            let q = [quad::<K, 0>(p), quad::<K, 1>(p), quad::<K, 2>(p), quad::<K, 3>(p)];
+            let s = small_scales::<K>(p);
+            let (s, less) = if K == Q3 { (vnegq_s8(s), vdupq_n_s8(4)) } else { (s, vdupq_n_s8(0)) };
+            // group g's scale in every lane
+            let all = |g: usize| vreinterpretq_s8_u8(vqtbl1q_u8(vreinterpretq_u8_s8(s), vdupq_n_u8(g as u8)));
+            let w = std::array::from_fn(|g| vmulq_s8(vsubq_s8(q[g / 4][g % 4], less), all(g)));
+            let (d, dmin, mins) = small_rest::<K>(p);
+            Small { w, d, dmin, mins }
+        }
+    }
+
+    /// Q2_K's sum of min x activation.
+    #[inline(always)]
+    unsafe fn small_s2(mins: &[int32x4_t; 4], sum: &[int32x4_t; 4]) -> i32 {
+        unsafe {
+            vaddvq_s32(vmlaq_s32(vmlaq_s32(vmlaq_s32(vmulq_s32(mins[0], sum[0]), mins[1], sum[1]), mins[2], sum[2]), mins[3], sum[3]))
+        }
+    }
+
+    /// The activations' sums of the 16 groups at `g`.
+    #[inline(always)]
+    unsafe fn small_sums(a: &Activations, g: usize) -> [int32x4_t; 4] {
+        unsafe { std::array::from_fn(|i| vld1q_s32(a.wide_sum.as_ptr().add(g + 4 * i))) }
+    }
+
+    /// The block against the 256 activations at `at`.
+    #[inline(always)]
+    unsafe fn dot_small<const K: u8>(s: &Small, a: &Activations, at: usize) -> f64 {
+        unsafe {
+            let x = a.wide.as_ptr().add(at);
+            let mut p = [vdupq_n_s32(0); 4];
+            for (j, w) in s.w.iter().enumerate() {
+                p[j % 4] = vdotq_s32(p[j % 4], *w, vld1q_s8(x.add(16 * j)));
+            }
+            let s1 = vaddvq_s32(vaddq_s32(vaddq_s32(p[0], p[1]), vaddq_s32(p[2], p[3])));
+            let s2 = if K == Q2 { small_s2(&s.mins, &small_sums(a, at / 16)) } else { 0 };
+            block_sum(s.d, s.dmin, if K == Q3 { -s1 } else { s1 }, s2, *a.wide_scale.get_unchecked(at / 256))
+        }
+    }
+
+    /// Quarter Q's four groups of code x activation, Q3_K's codes less 4.
+    #[inline(always)]
+    unsafe fn quarter<const K: u8, const Q: usize>(p: *const u8, x: *const i8, sum: int32x4_t) -> int32x4_t {
+        unsafe {
+            let (w, zero) = (quad::<K, Q>(p), vdupq_n_s32(0));
+            let d: [int32x4_t; 4] = std::array::from_fn(|j| vdotq_s32(zero, w[j], vld1q_s8(x.add(64 * Q + 16 * j))));
+            let s = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
+            if K == Q3 { vmlsq_s32(s, sum, vdupq_n_s32(4)) } else { s }
+        }
+    }
+
+    /// The block against a single activation row. With no other rows to share the work, the
+    /// scales multiply the groups' sums rather than the codes: the same integers, fewer steps.
+    #[inline(always)]
+    unsafe fn one_small<const K: u8>(p: *const u8, a: &Activations, at: usize) -> f64 {
+        unsafe {
+            let (x, g) = (a.wide.as_ptr().add(at), at / 16);
+            let sum = small_sums(a, g);
+            let groups = [
+                quarter::<K, 0>(p, x, sum[0]),
+                quarter::<K, 1>(p, x, sum[1]),
+                quarter::<K, 2>(p, x, sum[2]),
+                quarter::<K, 3>(p, x, sum[3]),
+            ];
+            let sc = wide(small_scales::<K>(p));
+            let s1 = vmlaq_s32(vmlaq_s32(vmlaq_s32(vmulq_s32(groups[0], sc[0]), groups[1], sc[1]), groups[2], sc[2]), groups[3], sc[3]);
+            let (d, dmin, mins) = small_rest::<K>(p);
+            let s2 = if K == Q2 { small_s2(&mins, &sum) } else { 0 };
+            block_sum(d, dmin, vaddvq_s32(s1), s2, *a.wide_scale.get_unchecked(at / 256))
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn rows_small<const K: u8>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        unsafe {
+            let (n, blocks, bytes) = (from.len(), a.cols / 256, kind.block().1);
+            if n == 1 {
+                let base = from.start * a.stride;
+                for (y, w) in out.iter_mut().zip(w.chunks_exact(blocks * bytes)) {
+                    let mut acc = 0f64;
+                    for b in 0..blocks {
+                        acc += one_small::<K>(w.as_ptr().add(b * bytes), a, base + 256 * b);
+                    }
+                    *y = acc as f32;
+                }
+                return;
+            }
+            // from two rows on, multiplying the codes by the scales pays
+            let mut acc = vec![0f64; n];
+            for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(blocks * bytes)) {
+                acc.fill(0.0);
+                for b in 0..blocks {
+                    let s = small::<K>(w.as_ptr().add(b * bytes));
+                    for (acc, r) in acc.iter_mut().zip(from.clone()) {
+                        *acc += dot_small::<K>(&s, a, r * a.stride + 256 * b);
+                    }
+                }
+                y.iter_mut().zip(&acc).for_each(|(y, acc)| *y = *acc as f32);
+            }
+        }
     }
 
     #[target_feature(enable = "neon,dotprod")]
@@ -828,6 +1035,9 @@ mod avx2 {
 
     fn rows_of<const N: usize>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8]) {
         let kind = const { Kind::ALL[N].1 };
+        if matches!(kind, Kind::Q2K | Kind::Q3K) {
+            return small(out, a, from, w, kind);
+        }
         let n = from.len();
         let (mut acc, mut blocks) = (vec![[0f32; 16]; n], Vec::new());
         for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).expect("whole blocks"))) {
@@ -846,23 +1056,64 @@ mod avx2 {
         }
     }
 
+    /// Q2_K and Q3_K: each block's sums exact, as `rows_scalar` makes them.
+    fn small(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        let n = from.len();
+        let (mut acc, mut blocks) = (vec![0f64; n], Vec::new());
+        for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).expect("whole blocks"))) {
+            acc.fill(0.0);
+            unpack_row(kind, w, &mut blocks);
+            for (b, (u, raw)) in blocks.iter().zip(w.chunks_exact(kind.span())).enumerate() {
+                let (d, dmin, scales, mins) = small_k(kind, raw);
+                for (acc, r) in acc.iter_mut().zip(from.clone()) {
+                    let at = r * a.stride + 256 * b;
+                    let (x, g) = (a.wide[at..][..256].try_into().expect("256 of them"), at / 16);
+                    // SAFETY: built for AVX2; every load is inside the arrays, of 16 each, and the
+                    // activations' sums, which have 16 for each 256 codes.
+                    let (s1, s2) = unsafe {
+                        let ld = |v: *const i32| _mm256_loadu_si256(v.cast());
+                        let (mut s1, mut s2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                        for h in 0..2 {
+                            s1 = _mm256_add_epi32(s1, _mm256_mullo_epi32(group_sums(u, x, h), ld(scales.as_ptr().add(8 * h))));
+                            let sums = ld(a.wide_sum.as_ptr().add(g + 8 * h));
+                            s2 = _mm256_add_epi32(s2, _mm256_mullo_epi32(ld(mins.as_ptr().add(8 * h)), sums));
+                        }
+                        let total = |v: __m256i| std::mem::transmute::<__m256i, [i32; 8]>(v).iter().sum::<i32>();
+                        (total(s1), total(s2))
+                    };
+                    *acc += block_sum(d, dmin, s1, s2, a.wide_scale[at / 256]);
+                }
+            }
+            y.iter_mut().zip(&acc).for_each(|(y, acc)| *y = *acc as f32);
+        }
+    }
+
+    /// The sums of code x activation of the block's groups `8 * h..8 * h + 8`.
+    #[inline(always)]
+    unsafe fn group_sums(w: &Block, x: &[i8; 256], h: usize) -> __m256i {
+        // SAFETY: built for AVX2; the loads are inside the two arrays, of 256 each, as h < 2.
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            // the sums of four products, 32 values a vector: two groups of four sums
+            let p: [__m256i; 4] = std::array::from_fn(|i| {
+                let at = 128 * h + 32 * i;
+                let (w, x) = (_mm256_loadu_si256(w.codes.as_ptr().add(at).cast()), _mm256_loadu_si256(x.as_ptr().add(at).cast()));
+                // unsigned by signed is all there is: the weight's sign goes to the activation
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w)), ones)
+            });
+            let sums = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+            _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+        }
+    }
+
     /// acc += the block's 16 groups
     #[inline(always)]
     fn add(acc: &mut [f32; 16], w: &Block, x: &[i8; 256], scale: &[f32; 16], offset: Option<[f32; 16]>) {
         // SAFETY: built for AVX2 and FMA; every load and store is inside the arrays, whose lengths
         // are their types'.
         unsafe {
-            let ones = _mm256_set1_epi16(1);
             for h in 0..2 {
-                // the sums of four products, 32 values a vector: two groups of four sums
-                let p: [__m256i; 4] = std::array::from_fn(|i| {
-                    let at = 128 * h + 32 * i;
-                    let (w, x) = (_mm256_loadu_si256(w.codes.as_ptr().add(at).cast()), _mm256_loadu_si256(x.as_ptr().add(at).cast()));
-                    // unsigned by signed is all there is: the weight's sign goes to the activation
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w)), ones)
-                });
-                let sums = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
-                let sums = _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                let sums = group_sums(w, x, h);
                 let f = |v: &[f32; 16]| _mm256_loadu_ps(v.as_ptr().add(8 * h));
                 let v = _mm256_mul_ps(_mm256_cvtepi32_ps(sums), f(scale));
                 let mut t = _mm256_fmadd_ps(v, f(&w.scales), f(acc));

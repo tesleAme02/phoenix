@@ -88,9 +88,10 @@ fn matmul_close_to_float() {
         let rb = kind.row_bytes(256).unwrap();
         for s in [1, 5, 70] {
             let x = noise(s * 256, 99);
-            // the activations as the kernel rounds them: only the kernel is measured
+            // the activations as the kernel rounds them, for Q2_K and Q3_K in blocks of 256: only
+            // the kernel is measured
             let rounded: Vec<f64> = x
-                .chunks(32)
+                .chunks(if matches!(kind, Kind::Q2K | Kind::Q3K) { 256 } else { 32 })
                 .flat_map(|b| {
                     let max = b.iter().fold(0f32, |m, x| m.max(x.abs()));
                     b.iter().map(move |x| (x * (127.0 / max)).round_ties_even() as f64 * (max / 127.0) as f64)

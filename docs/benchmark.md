@@ -78,6 +78,24 @@ orders (before, after, after, before), four of the long prompt and three of the 
 The texts are the same, and so are the attention's output bits. Attention grows with the square of
 the prompt and the rest only with its length, so longer prompts should gain more; not measured.
 
+Then Q2_K and Q3_K, 61 and 37 % of this model's products, stopped making a float of each group's
+sum. Their scales are small integers, so a code times its scale fits a byte (Q3_K's with the sign
+turned), and with the activations rounded again in blocks of 256, as llama.cpp rounds them for its
+K kinds, the sum of a block of 256 is an exact integer: sixteen `sdot` and one rounding, in f64. The
+other kinds keep colibri's blocks of 32. On the kernel, at 32 rows: Q2_K 210 to 264 GMAC/s, Q3_K 189
+to 327; at one row, 90 to 98 and 80 to 83. 2026-12-22, the Mac at rest, pairs in both orders:
+
+| Prompt | Before, s | After, s | Gain |
+|---|---|---|---|
+| 2291 tokens | 48.5 53.8 50.7 50.6 | 42.0 41.7 40.4 40.8 | 19 % |
+| an edit, 416 tokens | 7.77 7.90 7.90 | 6.15 6.24 6.03 | 22 % |
+
+The texts are no longer all the same. Of ten prompts, the edit, `math` and `sql` write what they
+wrote; the other seven take another word at a near tie, after 26 to 364 characters ("Old Thomas"
+for "Captain Sarah", "-" for "1."), and go on as well. Neither reads better to the model: the mean of
+minus the log likelihood it gives the long prompt's own text, token by token, went from 3.1380 to
+3.1424, and the edit's from 1.8249 to 1.8105.
+
 Tried and left out: reordering the activations so that one dot product sums four groups (fewer
 instructions, no faster), and Apple's matrix unit through Accelerate (no faster at the 64 rows an
 expert gets, other numbers, and only on a Mac).
@@ -99,10 +117,13 @@ to answer in 1.4 s, the first in 60 to 63 s.
 
 ## Same answers?
 
-The chat and long-prompt texts are identical to C's. Fed the same tokens, the two engines chose
-the same next token 190 times of 192; the other two were near ties. The last float bits differ, and
-at a rounding tie the int8 activations turn that into a score difference of 0.1 to 0.3 rms, like
-the one between the C engine and its own float reference (`GQ_EXACT=1`).
+Until Q2_K and Q3_K summed in integers (above), the chat and long-prompt texts were identical to
+C's. Fed the same tokens, the two engines chose the same next token 190 times of 192; the other two
+were near ties. The last float bits differ, and at a rounding tie the int8 activations turn that
+into a score difference of 0.1 to 0.3 rms, like the one between the C engine and its own float
+reference (`GQ_EXACT=1`). Those two kinds now meet activations rounded per 256 rather than per 32:
+the test model's scores move by up to 0.36 from C's, its tokens stay the same, and longer texts
+part at near ties with the same likelihood.
 
 ## Reading ahead
 
