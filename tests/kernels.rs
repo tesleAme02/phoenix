@@ -59,6 +59,10 @@ fn simd_equals_scalar() {
             rows_scalar(&mut y, &a, 0..s, &w, kind);
             let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&x), bits(&y), "{kind:?} with {s} rows");
+            // an odd number of weight rows
+            let mut odd = vec![0.0; 3 * s];
+            rows(&mut odd, &a, 0..s, &w, kind, 0);
+            assert_eq!(bits(&odd), bits(&x[..3 * s]), "{kind:?}, three weight rows");
             // and a row alone gives what it gives among others
             let mut one = vec![0.0; 4];
             rows(&mut one, &a, s - 1..s, &w, kind, 0);

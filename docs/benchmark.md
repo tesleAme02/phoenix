@@ -50,6 +50,24 @@ disk was awaited 9 to 28 ms a token, but computing took over twice as long as on
 the same run varied from 3.0 to 6.4 tok/s with 3 to 8 threads. The virtual machine is the likely
 cause; that was not shown.
 
+## Reading a long prompt
+
+Reading is computing: the disk was awaited 0.2 s of 57, and 87 % of the time went to multiplying
+quantized rows. The ARM kernel now unpacks two weight rows at a time, so each load of an
+activation row serves both. 2026-12-21, the Mac at rest, `--ram 2.8`, alternated runs:
+
+| Prompt | Before, s | After, s | Gain |
+|---|---|---|---|
+| 2291 tokens | 57.1 59.1 57.7 | 53.6 53.3 52.3 | 8 % |
+| an edit, 416 tokens | 8.7 9.1 | 7.8 8.0 | 12 % |
+
+The texts are the same. On the kernel alone (`cargo bench --bench kernels`, 32 rows): Q3_K 175 to
+185 GMAC/s, Q4_K 185-194 to 210, Q6_K 178 to 187-191.
+
+Tried and left out: reordering the activations so that one dot product sums four groups (fewer
+instructions, no faster), and Apple's matrix unit through Accelerate (no faster at the 64 rows an
+expert gets, other numbers, and only on a Mac).
+
 ## Behind colibri's server
 
 `coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated

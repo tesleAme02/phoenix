@@ -531,22 +531,44 @@ mod neon {
         a: &Activations,
         at: usize,
     ) -> float32x4_t {
+        unsafe { add_loaded::<K>(acc, w, scale, min, load(a, at)) }
+    }
+
+    /// 64 activation codes and their four groups' sums, scales and offsets.
+    type Loaded = ([int8x16_t; 4], int32x4_t, float32x4_t, float32x4_t);
+
+    #[inline(always)]
+    unsafe fn load(a: &Activations, at: usize) -> Loaded {
         unsafe {
-            let x = a.codes.as_ptr().add(at);
-            let g = at / 16;
+            let (x, g) = (a.codes.as_ptr().add(at), at / 16);
+            (
+                std::array::from_fn(|j| vld1q_s8(x.add(16 * j))),
+                vld1q_s32(a.sum.as_ptr().add(g)),
+                vld1q_f32(a.scale.as_ptr().add(g)),
+                vld1q_f32(a.offset.as_ptr().add(g)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add_loaded<const K: u8>(
+        acc: float32x4_t,
+        w: [int8x16_t; 4],
+        scale: float32x4_t,
+        min: float32x4_t,
+        (x, sum, sc, off): Loaded,
+    ) -> float32x4_t {
+        unsafe {
             let zero = vdupq_n_s32(0);
-            let p0 = vdotq_s32(zero, w[0], vld1q_s8(x));
-            let p1 = vdotq_s32(zero, w[1], vld1q_s8(x.add(16)));
-            let p2 = vdotq_s32(zero, w[2], vld1q_s8(x.add(32)));
-            let p3 = vdotq_s32(zero, w[3], vld1q_s8(x.add(48)));
-            let mut p = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+            let d: [int32x4_t; 4] = std::array::from_fn(|j| vdotq_s32(zero, w[j], x[j]));
+            let mut p = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
             if K == Q3 || K == Q6 {
                 let bias = if K == Q3 { 4 } else { 32 };
-                p = vmlsq_s32(p, vld1q_s32(a.sum.as_ptr().add(g)), vdupq_n_s32(bias));
+                p = vmlsq_s32(p, sum, vdupq_n_s32(bias));
             }
-            let v = vmulq_f32(vcvtq_f32_s32(p), vld1q_f32(a.scale.as_ptr().add(g)));
+            let v = vmulq_f32(vcvtq_f32_s32(p), sc);
             let acc = vfmaq_f32(acc, v, scale);
-            if matches!(K, Q3 | Q6 | ANY) { acc } else { vfmsq_f32(acc, min, vld1q_f32(a.offset.as_ptr().add(g))) }
+            if matches!(K, Q3 | Q6 | ANY) { acc } else { vfmsq_f32(acc, min, off) }
         }
     }
 
@@ -578,6 +600,25 @@ mod neon {
                 }
                 return;
             }
+            // two weight rows at a time share each load of the activations
+            let mut acc = vec![zero; 2 * n];
+            let pairs = out.len() / n / 2;
+            for (y, w) in out.chunks_exact_mut(2 * n).zip(w.chunks_exact(2 * rb)) {
+                acc.fill(zero);
+                let (a0, a1) = acc.split_at_mut(n);
+                for b in 0..cols / 256 {
+                    let p = [w.as_ptr().add(b * bytes), w.as_ptr().add(rb + b * bytes)];
+                    let sm = p.map(|p| scale_vectors::<K>(p));
+                    pair::<K, 0>(a0, a1, p, &sm, a, &from, 256 * b);
+                    pair::<K, 1>(a0, a1, p, &sm, a, &from, 256 * b);
+                    pair::<K, 2>(a0, a1, p, &sm, a, &from, 256 * b);
+                    pair::<K, 3>(a0, a1, p, &sm, a, &from, 256 * b);
+                }
+                for (y, acc) in y.iter_mut().zip(acc.iter()) {
+                    *y = total(acc);
+                }
+            }
+            let (out, w) = (&mut out[pairs * 2 * n..], &w[pairs * 2 * rb..]);
             let mut acc = vec![zero; n];
             for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(rb)) {
                 acc.fill(zero);
@@ -594,6 +635,27 @@ mod neon {
                 for (y, acc) in y.iter_mut().zip(&acc) {
                     *y = total(acc);
                 }
+            }
+        }
+    }
+
+    /// Quarter `Q` of a block of two weight rows, against every activation row.
+    #[inline(always)]
+    unsafe fn pair<const K: u8, const Q: usize>(
+        a0: &mut [[float32x4_t; 4]],
+        a1: &mut [[float32x4_t; 4]],
+        p: [*const u8; 2],
+        sm: &[([float32x4_t; 4], [float32x4_t; 4]); 2],
+        a: &Activations,
+        from: &std::ops::Range<usize>,
+        at: usize,
+    ) {
+        unsafe {
+            let (q0, q1) = (quad::<K, Q>(p[0]), quad::<K, Q>(p[1]));
+            for ((a0, a1), r) in a0.iter_mut().zip(a1.iter_mut()).zip(from.clone()) {
+                let x = load(a, r * a.stride + at + 64 * Q);
+                a0[Q] = add_loaded::<K>(a0[Q], q0, sm[0].0[Q], sm[0].1[Q], x);
+                a1[Q] = add_loaded::<K>(a1[Q], q1, sm[1].0[Q], sm[1].1[Q], x);
             }
         }
     }
