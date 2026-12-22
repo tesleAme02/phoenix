@@ -354,30 +354,32 @@ pub(crate) fn exp(x: f32) -> f32 {
 }
 
 pub fn softmax(x: &mut [f32]) {
-    // eight lanes that stay in vectors; the largest is the same in any order
+    // eight lanes that stay in vectors; the largest is the same in any order. The last few fill
+    // eight lanes too: a shorter loop can become masked loads, which QEMU faults on past the end of
+    // memory.
+    let (whole, rest) = x.as_chunks_mut::<8>();
+    let mut tail = [f32::MIN; 8];
+    tail[..rest.len()].copy_from_slice(rest);
     let mut m = [f32::MIN; 8];
-    let mut chunks = x.chunks_exact(8);
-    for c in &mut chunks {
+    whole.iter().chain([&tail]).for_each(|c| {
         for i in 0..8 {
             m[i] = if c[i] > m[i] { c[i] } else { m[i] };
         }
-    }
-    for (m, &v) in m.iter_mut().zip(chunks.remainder()) {
-        *m = if v > *m { v } else { *m };
-    }
+    });
     let max = m.iter().fold(f32::MIN, |m, &v| if v > m { v } else { m });
     let mut acc = [0f32; 8];
-    let mut chunks = x.chunks_exact_mut(8);
-    for c in &mut chunks {
+    for c in whole.iter_mut() {
         for i in 0..8 {
             c[i] = exp(c[i] - max);
             acc[i] += c[i];
         }
     }
-    for (x, a) in chunks.into_remainder().iter_mut().zip(&mut acc) {
-        *x = exp(*x - max);
-        *a += *x;
+    for i in 0..8 {
+        tail[i] = exp(tail[i] - max);
+        // the lanes past the end add nothing
+        acc[i] += if i < rest.len() { tail[i] } else { 0.0 };
     }
+    rest.copy_from_slice(&tail[..rest.len()]);
     let inv = 1.0 / acc.iter().sum::<f32>();
     x.iter_mut().for_each(|x| *x *= inv);
 }

@@ -151,6 +151,36 @@ fn softmax_large_values() {
     assert!((x[0] - 0.731_058_6).abs() < 1e-6 && (x[1] - 0.268_941_4).abs() < 1e-6 && x[2] < 1e-30, "{x:?}");
 }
 
+/// `n` new floats that end where the process's memory ends: a read past them faults.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn at_the_end_of_memory(n: usize) -> &'static mut [f32] {
+    // SAFETY: two new pages, of which the second goes back at once; the first is never given back,
+    // and the slice is its last n floats.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let p = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0);
+        assert_ne!(p, libc::MAP_FAILED);
+        assert_eq!(libc::munmap(p.byte_add(page), page), 0);
+        std::slice::from_raw_parts_mut(p.byte_add(page).cast::<f32>().sub(n), n)
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn softmax_reads_only_its_floats() {
+    // A short loop can become a masked load, which QEMU 10.2 faults on when its unused lanes are
+    // past the memory, though the processor does not: a long conversation's attention crashed so.
+    for n in 1..=20 {
+        let x = at_the_end_of_memory(n);
+        x.copy_from_slice(&noise(n, 7));
+        let mut want = x.to_vec();
+        softmax(&mut want);
+        softmax(x);
+        assert_eq!(x, want, "{n}");
+    }
+}
+
 #[test]
 fn silu_is_close() {
     for v in [-100.0f32, -3.0, -0.1, 0.0, 0.5, 8.0, 100.0] {
