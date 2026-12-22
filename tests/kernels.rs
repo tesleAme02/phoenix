@@ -162,20 +162,28 @@ fn silu_is_close() {
 
 #[test]
 fn attention_matches_the_definition() {
-    let d = 32;
-    for len in [1, 4, 5, 11] {
-        let (q, k, v) = (noise(4 * d, 1), noise(len * d, 2), noise(len * d, 3));
-        let mut out = vec![9.0; 4 * d];
-        attend(&mut out, &q, &k, &v, d, 0.5);
-        let mut two = vec![9.0; 2 * d];
-        attend(&mut two, &q[..2 * d], &k, &v, d, 0.5);
-        assert_eq!(two, out[..2 * d]);
-        for h in 0..4 {
-            let mut p: Vec<f32> = k.chunks(d).map(|k| dot(&q[h * d..][..d], k) * 0.5).collect();
-            softmax(&mut p);
-            for j in 0..d {
-                let want: f32 = p.iter().zip(v.chunks(d)).map(|(p, v)| p * v[j]).sum();
-                assert!((out[h * d + j] - want).abs() < 1e-5);
+    for d in [32, 20] {
+        // past 256 keys, the values are summed in parts
+        for len in [1, 4, 5, 11, 300, 600] {
+            let (q, k, v) = (noise(8 * d, 1), noise(len * d, 2), noise(len * d, 3));
+            let mut out = vec![9.0; 8 * d];
+            attend(&mut out, &q, &k, &v, d, 0.5);
+            // each query gets the same among any number of others
+            for n in [1, 2, 4, 6] {
+                let mut some = vec![9.0; n * d];
+                attend(&mut some, &q[..n * d], &k, &v, d, 0.5);
+                assert_eq!(some, out[..n * d], "{n} queries, d {d}, {len} keys");
+            }
+            let mut last = vec![9.0; 4 * d];
+            attend(&mut last, &q[4 * d..], &k, &v, d, 0.5);
+            assert_eq!(last, out[4 * d..]);
+            for h in 0..8 {
+                let mut p: Vec<f32> = k.chunks(d).map(|k| dot(&q[h * d..][..d], k) * 0.5).collect();
+                softmax(&mut p);
+                for j in 0..d {
+                    let want: f32 = p.iter().zip(v.chunks(d)).map(|(p, v)| p * v[j]).sum();
+                    assert!((out[h * d + j] - want).abs() < 1e-5 * want.abs().max(1.0), "d {d}, {len} keys");
+                }
             }
         }
     }

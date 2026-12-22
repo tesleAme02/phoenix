@@ -64,6 +64,20 @@ activation row serves both. 2026-12-21, the Mac at rest, `--ram 2.8`, alternated
 The texts are the same. On the kernel alone (`cargo bench --bench kernels`, 32 rows): Q3_K 175 to
 185 GMAC/s, Q4_K 185-194 to 210, Q6_K 178 to 187-191.
 
+Attention took most of the rest: 16 % of the computing, and its softmax 5 % more. Now the eight
+query heads that share keys go together, so each key and value is loaded once for all of them, and
+the softmax finds its largest value and its sums in vectors. A token at a time the heads still go
+by fours, which leaves the threads more to share. 2026-12-22, the Mac at rest, pairs run in both
+orders (before, after, after, before), four of the long prompt and three of the edit:
+
+| Prompt | Before, s | After, s | Gain |
+|---|---|---|---|
+| 2291 tokens | 50.8 52.6 52.3 52.0 | 51.2 50.7 49.6 49.5 | 3 % |
+| an edit, 416 tokens | 7.75 7.63 7.73 | 7.49 7.49 7.94 | under 1 % |
+
+The texts are the same, and so are the attention's output bits. Attention grows with the square of
+the prompt and the rest only with its length, so longer prompts should gain more; not measured.
+
 Tried and left out: reordering the activations so that one dot product sums four groups (fewer
 instructions, no faster), and Apple's matrix unit through Accelerate (no faster at the 64 rows an
 expert gets, other numbers, and only on a Mac).

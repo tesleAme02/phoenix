@@ -509,7 +509,10 @@ impl Model {
             let (s, h) = (i / c.kv_heads, i % c.kv_heads);
             let seen = (pos + s + 1) * hd;
             let (ks, vs) = (&keys[h * len * hd..][..seen], &values[h * len * hd..][..seen]);
-            out.par_chunks_mut(4 * hd).zip(q.par_chunks(4 * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, scale));
+            // reading a prompt, the heads that share keys go together so that each key is loaded once
+            // for all of them; a token at a time, fours leave the threads more to share
+            let per = if rows > 1 { share } else { 4 };
+            out.par_chunks_mut(per * hd).zip(q.par_chunks(per * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, scale));
         });
         if let Some(gates) = gates {
             out.iter_mut().zip(gates).for_each(|(o, g)| *o *= sigmoid(g));
