@@ -96,9 +96,20 @@ for "Captain Sarah", "-" for "1."), and go on as well. Neither reads better to t
 minus the log likelihood it gives the long prompt's own text, token by token, went from 3.1380 to
 3.1424, and the edit's from 1.8249 to 1.8105.
 
+Then the steps after each block's sixteen `sdot`, which every row took alone: reducing its sums to
+one, making floats of them in f64 and, for Q2_K, sixteen products more for the mins, a fifth of its
+time. Four activation rows now take them together: their sums reduce into one vector and become
+floats two to a vector by the same steps, and Q2_K's mins meet the four rows' sums in eight `sdot`
+by lane, each sum split beforehand into two bytes. The output bits are the same. On the kernel, at
+32 rows: Q2_K 263 to 310 GMAC/s, Q3_K 328 to 366. On the 2291 tokens, 2026-12-22: 40.9 to 39.0 s,
+and run in turns 38.96 to 37.93 s: 3 to 5 %. All ten prompts write the same text. A longer series
+failed: with about 3.5 GB of other programs open, the system compressed most of phoenix's 2.8 GB
+and every run, before or after, took three to four times as long.
+
 Tried and left out: reordering the activations so that one dot product sums four groups (fewer
-instructions, no faster), and Apple's matrix unit through Accelerate (no faster at the 64 rows an
-expert gets, other numbers, and only on a Mac).
+instructions, no faster), Apple's matrix unit through Accelerate (no faster at the 64 rows an
+expert gets, other numbers, and only on a Mac), and the softmax's e^x in a loop of its own, which
+the compiler then vectorises without shuffling lanes (the softmax 6 % faster, attention 1 %).
 
 ## Behind colibri's server
 

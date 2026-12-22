@@ -67,6 +67,15 @@ fn simd_equals_scalar() {
             let mut one = vec![0.0; 4];
             rows(&mut one, &a, s - 1..s, &w, kind, 0);
             assert!((0..4).all(|r| one[r].to_bits() == x[r * s + s - 1].to_bits()));
+            // as do rows that start past the first
+            if s > 1 {
+                let mut late = vec![0.0; 4 * (s - 1)];
+                rows(&mut late, &a, 1..s, &w, kind, 0);
+                assert!(
+                    (0..4).all(|r| bits(&late[r * (s - 1)..][..s - 1]) == bits(&x[r * s + 1..][..s - 1])),
+                    "{kind:?} from row 1 of {s}"
+                );
+            }
         }
         // rows that end in the middle of 256 values
         let cols = 256 + kind.block().0.max(32) % 256;

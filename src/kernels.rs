@@ -70,6 +70,10 @@ pub struct Activations {
     wide: Vec<i8>,
     wide_scale: Vec<f32>,
     wide_sum: Vec<i32>,
+    /// For the ARM Q2_K kernel, which multiplies four rows' sums by a block's mins at once: per
+    /// four rows and block of 256, each sum split as 128 * high + low and the halves in bytes,
+    /// four of a row's sums in each lane of 4 bytes; 64 high bytes, then 64 low.
+    fours: Vec<i8>,
 }
 
 impl Activations {
@@ -121,6 +125,30 @@ impl Activations {
                 }
             },
         );
+        self.split_sums();
+    }
+
+    /// `fours` from `wide_sum`.
+    fn split_sums(&mut self) {
+        let (blocks, g, rows) = (self.stride / 256, self.stride / 16, self.rows());
+        self.fours.clear();
+        if !cfg!(target_arch = "aarch64") || rows == 0 {
+            return;
+        }
+        self.fours.resize(rows.div_ceil(4) * blocks * 128, 0);
+        let sums = &self.wide_sum;
+        self.fours.par_chunks_exact_mut(blocks * 128).enumerate().for_each(|(q, out)| {
+            for r in 4 * q..rows.min(4 * q + 4) {
+                for (b, out) in out.chunks_exact_mut(128).enumerate() {
+                    for (k, &v) in sums[r * g + 16 * b..][..16].iter().enumerate() {
+                        // within -2032..=2032, as 16 codes are: both halves fit a byte
+                        let low = ((v + 64) & 127) - 64;
+                        let at = 16 * (k / 4) + 4 * (r % 4) + k % 4;
+                        (out[at], out[64 + at]) = (((v - low) >> 7) as i8, low as i8);
+                    }
+                }
+            }
+        });
     }
     /// The chosen rows of `src`, in order.
     pub fn gather(&mut self, src: &Activations, rows: &[u32]) {
@@ -145,6 +173,7 @@ impl Activations {
             self.wide_scale.extend_from_slice(&src.wide_scale[r * c / 256..][..c / 256]);
             self.wide_sum.extend_from_slice(&src.wide_sum[r * g..][..g]);
         }
+        self.split_sums();
     }
     pub fn rows(&self) -> usize {
         self.codes.len().checked_div(self.stride).unwrap_or(0)
@@ -661,11 +690,12 @@ mod neon {
 
     /// A block of Q2_K or Q3_K ready for the integer dot with several activation rows: each code
     /// times its group's scale in a byte (Q3_K's scale negated: -s * (c - 4) is within -128..=124,
-    /// s * (c - 4) could be 128), and d, dmin and the mins.
+    /// s * (c - 4) could be 128), and d, dmin and the mins, as bytes and as integers.
     struct Small {
         w: [int8x16_t; 16],
         d: f32,
         dmin: f32,
+        m: int8x16_t,
         mins: [int32x4_t; 4],
     }
 
@@ -687,14 +717,10 @@ mod neon {
 
     /// d and dmin, and Q2_K's 16 mins.
     #[inline(always)]
-    unsafe fn small_rest<const K: u8>(p: *const u8) -> (f32, f32, [int32x4_t; 4]) {
+    unsafe fn small_rest<const K: u8>(p: *const u8) -> (f32, f32, int8x16_t) {
         unsafe {
             let f16 = |at: usize| half::f16::from_bits(u16::from_le_bytes([*p.add(at), *p.add(at + 1)])).to_f32_const();
-            if K == Q2 {
-                (f16(80), f16(82), wide(vreinterpretq_s8_u8(vshrq_n_u8::<4>(vld1q_u8(p)))))
-            } else {
-                (f16(108), 0.0, [vdupq_n_s32(0); 4])
-            }
+            if K == Q2 { (f16(80), f16(82), vreinterpretq_s8_u8(vshrq_n_u8::<4>(vld1q_u8(p)))) } else { (f16(108), 0.0, vdupq_n_s8(0)) }
         }
     }
 
@@ -707,8 +733,8 @@ mod neon {
             // group g's scale in every lane
             let all = |g: usize| vreinterpretq_s8_u8(vqtbl1q_u8(vreinterpretq_u8_s8(s), vdupq_n_u8(g as u8)));
             let w = std::array::from_fn(|g| vmulq_s8(vsubq_s8(q[g / 4][g % 4], less), all(g)));
-            let (d, dmin, mins) = small_rest::<K>(p);
-            Small { w, d, dmin, mins }
+            let (d, dmin, m) = small_rest::<K>(p);
+            Small { w, d, dmin, m, mins: wide(m) }
         }
     }
 
@@ -741,6 +767,57 @@ mod neon {
         }
     }
 
+    /// `dot_small` of four activation rows from `r`, a multiple of 4, added to their `acc`: the
+    /// rows' integers are reduced together and made floats two to a vector, by the same steps as
+    /// `block_sum`'s.
+    #[inline(always)]
+    unsafe fn add_small4<const K: u8>(acc: &mut [f64], s: &Small, a: &Activations, r: usize, b: usize) {
+        unsafe {
+            let at: [usize; 4] = std::array::from_fn(|i| (r + i) * a.stride + 256 * b);
+            let x = at.map(|at| a.wide.as_ptr().add(at));
+            // two sums a row: eight chains at once
+            let mut p = [[vdupq_n_s32(0); 2]; 4];
+            for j in (0..16).step_by(2) {
+                for i in 0..4 {
+                    p[i][0] = vdotq_s32(p[i][0], s.w[j], vld1q_s8(x[i].add(16 * j)));
+                    p[i][1] = vdotq_s32(p[i][1], s.w[j + 1], vld1q_s8(x[i].add(16 * j + 16)));
+                }
+            }
+            let p = p.map(|p| vaddq_s32(p[0], p[1]));
+            let s1 = vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3]));
+            let s1 = if K == Q3 { vnegq_s32(s1) } else { s1 };
+            let s2 = if K == Q2 {
+                // each lane a row: its sums' halves, four at a time, by four of the mins
+                let v = a.fours.as_ptr().add((r / 4 * (a.stride / 256) + b) * 128);
+                let ld = |i: usize| vld1q_s8(v.add(16 * i));
+                let zero = vdupq_n_s32(0);
+                let high = vdotq_laneq_s32::<3>(
+                    vdotq_laneq_s32::<2>(vdotq_laneq_s32::<1>(vdotq_laneq_s32::<0>(zero, ld(0), s.m), ld(1), s.m), ld(2), s.m),
+                    ld(3),
+                    s.m,
+                );
+                let low = vdotq_laneq_s32::<3>(
+                    vdotq_laneq_s32::<2>(vdotq_laneq_s32::<1>(vdotq_laneq_s32::<0>(zero, ld(4), s.m), ld(5), s.m), ld(6), s.m),
+                    ld(7),
+                    s.m,
+                );
+                vaddq_s32(vshlq_n_s32::<7>(high), low)
+            } else {
+                vdupq_n_s32(0)
+            };
+            let scale = vld1q_f32(at.map(|at| *a.wide_scale.get_unchecked(at / 256)).as_ptr());
+            let floats = |v: int32x4_t| [vcvtq_f64_s64(vmovl_s32(vget_low_s32(v))), vcvtq_f64_s64(vmovl_high_s32(v))];
+            let (s1, s2, scale) = (floats(s1), floats(s2), [vcvt_f64_f32(vget_low_f32(scale)), vcvt_high_f64_f32(scale)]);
+            let (d, dmin) = (vdupq_n_f64(s.d as f64), vdupq_n_f64(s.dmin as f64));
+            for h in 0..2 {
+                // (d * s1 - dmin * s2) * scale, unfused as block_sum's
+                let t = vmulq_f64(vsubq_f64(vmulq_f64(d, s1[h]), vmulq_f64(dmin, s2[h])), scale[h]);
+                let acc = acc.as_mut_ptr().add(2 * h);
+                vst1q_f64(acc, vaddq_f64(vld1q_f64(acc), t));
+            }
+        }
+    }
+
     /// Quarter Q's four groups of code x activation, Q3_K's codes less 4.
     #[inline(always)]
     unsafe fn quarter<const K: u8, const Q: usize>(p: *const u8, x: *const i8, sum: int32x4_t) -> int32x4_t {
@@ -767,8 +844,8 @@ mod neon {
             ];
             let sc = wide(small_scales::<K>(p));
             let s1 = vmlaq_s32(vmlaq_s32(vmlaq_s32(vmulq_s32(groups[0], sc[0]), groups[1], sc[1]), groups[2], sc[2]), groups[3], sc[3]);
-            let (d, dmin, mins) = small_rest::<K>(p);
-            let s2 = if K == Q2 { small_s2(&mins, &sum) } else { 0 };
+            let (d, dmin, m) = small_rest::<K>(p);
+            let s2 = if K == Q2 { small_s2(&wide(m), &sum) } else { 0 };
             block_sum(d, dmin, vaddvq_s32(s1), s2, *a.wide_scale.get_unchecked(at / 256))
         }
     }
@@ -792,10 +869,16 @@ mod neon {
             let mut acc = vec![0f64; n];
             for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(blocks * bytes)) {
                 acc.fill(0.0);
+                // fours of rows as the activations group them, and the rows around them one by one
+                let first = from.start.next_multiple_of(4).min(from.end);
+                let last = first + (from.end - first) / 4 * 4;
                 for b in 0..blocks {
                     let s = small::<K>(w.as_ptr().add(b * bytes));
-                    for (acc, r) in acc.iter_mut().zip(from.clone()) {
-                        *acc += dot_small::<K>(&s, a, r * a.stride + 256 * b);
+                    for r in (first..last).step_by(4) {
+                        add_small4::<K>(&mut acc[r - from.start..][..4], &s, a, r, b);
+                    }
+                    for r in (from.start..first).chain(last..from.end) {
+                        acc[r - from.start] += dot_small::<K>(&s, a, r * a.stride + 256 * b);
                     }
                 }
                 y.iter_mut().zip(&acc).for_each(|(y, acc)| *y = *acc as f32);
