@@ -176,7 +176,7 @@ impl Model {
     /// The memory below which the model does not run.
     pub fn least(gguf: &Gguf, context: usize) -> u64 {
         let c = gguf.config();
-        dense_bytes(gguf) + SCRATCH + conversation_bytes(c, context.clamp(1, c.context)) + (c.top_k * c.layers * gguf.slot_bytes()) as u64
+        dense_bytes(gguf) + SCRATCH + conversation_bytes(c, context.clamp(1, c.context)) + c.top_k as u64 * expert_a_layer(gguf)
     }
 
     /// The experts a layer that fit with the whole context, so that a long conversation cannot run
@@ -399,7 +399,7 @@ impl Model {
         let held = self.layers.iter().find_map(kv).unwrap_or(steps);
         let slots = match c.experts {
             0 => 0,
-            n => (self.budget.saturating_sub(conversation_bytes(c, len)) as usize / (self.gguf.slot_bytes() * c.layers)).clamp(1, n),
+            n => ((self.budget.saturating_sub(conversation_bytes(c, len)) / expert_a_layer(&self.gguf).max(1)) as usize).clamp(1, n),
         };
         let mut cache = self.cache.as_mut().filter(|cache| slots != cache.slots());
         if let Some(cache) = cache.as_mut().filter(|_| steps > held) {
@@ -657,7 +657,12 @@ fn add(x: &mut [f32], y: &[f32]) {
 fn room(g: &Gguf, ram: u64, len: usize) -> usize {
     let c = g.config();
     let left = ram.saturating_sub(dense_bytes(g) + SCRATCH + conversation_bytes(c, len));
-    (left / (g.slot_bytes() * c.layers).max(1) as u64) as usize
+    (left / expert_a_layer(g).max(1)) as usize
+}
+
+/// What one more expert a layer takes: a slot in each, as big as that layer's experts.
+fn expert_a_layer(g: &Gguf) -> u64 {
+    (0..g.config().layers).map(|l| g.layer_slot_bytes(l) as u64).sum()
 }
 
 /// Keys and values of `len` positions, in whole steps, and the other layers' memories and their copy.

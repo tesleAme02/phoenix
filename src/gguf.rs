@@ -438,6 +438,10 @@ impl Gguf {
     pub fn slot_bytes(&self) -> usize {
         self.packed.iter().map(|p| p.stride as usize).max().unwrap_or(0)
     }
+    /// The bytes a buffer needs for an expert of `layer`: layers of other kinds differ.
+    pub fn layer_slot_bytes(&self, layer: usize) -> usize {
+        self.packed.get(layer).map_or(0, |p| p.stride as usize)
+    }
 }
 
 /// Whether a tensor belongs to what is run here: some files bring the parts that see pictures or

@@ -44,7 +44,6 @@ pub struct Cache {
     tx: Sender<Done>,
     rx: Receiver<Done>,
     layers: Vec<Layer>,
-    slot_bytes: usize,
     /// Experts asked for so far: the clock of the scores.
     clock: u64,
     reading: usize,
@@ -58,8 +57,7 @@ impl Cache {
         let layer = || Layer { slots: (0..slots).map(|_| State::Empty(None)).collect(), uses: vec![Use::default(); c.experts] };
         let layers = (0..c.layers).map(|_| layer()).collect();
         let (tx, rx) = channel();
-        let slot_bytes = gguf.slot_bytes();
-        Cache { gguf, reader, tx, rx, layers, slot_bytes, clock: 0, reading: 0, stats: Stats::default() }
+        Cache { gguf, reader, tx, rx, layers, clock: 0, reading: 0, stats: Stats::default() }
     }
 
     pub fn stats(&self) -> Stats {
@@ -196,7 +194,7 @@ impl Cache {
         let Some((i, _)) = victim else { return Ok(false) };
         let buf = match std::mem::replace(&mut self.layers[layer].slots[i], State::Empty(None)) {
             State::Ready(_, b) | State::Empty(Some(b)) => b,
-            _ => AlignedBuf::new(self.slot_bytes).map_err(|e| Error::OutOfMemory(format!("an expert's buffer: {e}")))?,
+            _ => AlignedBuf::new(self.gguf.layer_slot_bytes(layer)).map_err(|e| Error::OutOfMemory(format!("an expert's buffer: {e}")))?,
         };
         let e = self.gguf.expert(layer, id);
         self.layers[layer].slots[i] = State::Reading(id);
