@@ -404,16 +404,10 @@ pub(crate) fn unpack(kind: Kind, b: &[u8], u: &mut Block) {
         }
         Kind::Iq3Xxs => {
             let d = f16_at(b, 0);
-            let grid = |k: usize| IQ3XXS[b[2 + k] as usize] as u64;
             for i in 0..8 {
-                let rest = u32_at(b, 66 + 4 * i);
-                u.scales[2 * i..][..2].fill(half_step(d, rest >> 28, 0.5));
-                for l in 0..4 {
-                    let k = 8 * i + 2 * l;
-                    let signs = GRIDS[SIGNS + (rest >> (7 * l) & 127) as usize];
-                    c[4 * k..][..8].copy_from_slice(&signed(grid(k) | grid(k + 1) << 32, signs));
-                }
+                u.scales[2 * i..][..2].fill(half_step(d, u32_at(b, 66 + 4 * i) >> 28, 0.5));
             }
+            iq3xxs_codes(c, b);
         }
         Kind::Iq3S => {
             let d = f16_at(b, 0);
@@ -473,6 +467,53 @@ pub(crate) fn unpack(kind: Kind, b: &[u8], u: &mut Block) {
             u.scales = [f16_at(b, 52); 16];
         }
         _ => unreachable!("{kind:?} has other blocks"),
+    }
+}
+
+/// The codes of an IQ3_XXS block: for each byte of indexes, four values of the grid, negated
+/// where their signs have a bit. 32 values a time, with the four sign bytes of each 32 made from
+/// their seven bits in vectors.
+#[inline(always)]
+fn iq3xxs_codes(c: &mut [u8; 256], b: &[u8]) {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        use std::arch::aarch64::*;
+        let b = &b[..98];
+        // the sign byte of each eight values, in the lowest byte of each lane, eight times over
+        const SPREAD: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 12, 12, 12];
+        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        const SHIFT: [i32; 4] = [0, -7, -14, -21];
+        // SAFETY: NEON is part of aarch64; the block holds the 98 bytes read, and `c` the 256 written.
+        unsafe {
+            let (spread, bit, shift) =
+                ([vld1q_u8(SPREAD.as_ptr()), vld1q_u8(SPREAD.as_ptr().add(16))], vld1q_u8(BIT.as_ptr()), vld1q_s32(SHIFT.as_ptr()));
+            for i in 0..8 {
+                let q = &b[2 + 8 * i..][..8];
+                let two = |k: usize| vcreate_u32(IQ3XXS[q[k] as usize] as u64 | (IQ3XXS[q[k + 1] as usize] as u64) << 32);
+                let values = [vcombine_u32(two(0), two(2)), vcombine_u32(two(4), two(6))].map(|v| vreinterpretq_u8_u32(v));
+                // the four indexes of seven signs, and the eighth that makes each even
+                let seven = vreinterpretq_u8_u32(vandq_u32(vshlq_u32(vdupq_n_u32(u32_at(b, 66 + 4 * i)), shift), vdupq_n_u32(127)));
+                let signs = vorrq_u8(seven, vshlq_n_u8::<7>(vcntq_u8(seven)));
+                for h in 0..2 {
+                    let m = vtstq_u8(vqtbl1q_u8(signs, spread[h]), bit);
+                    // -v = (v ^ -1) - -1
+                    vst1q_u8(c.as_mut_ptr().add(32 * i + 16 * h), vsubq_u8(veorq_u8(values[h], m), m));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let grid = |k: usize| IQ3XXS[b[2 + k] as usize] as u64;
+        for i in 0..8 {
+            let rest = u32_at(b, 66 + 4 * i);
+            for l in 0..4 {
+                let k = 8 * i + 2 * l;
+                let signs = GRIDS[SIGNS + (rest >> (7 * l) & 127) as usize];
+                c[4 * k..][..8].copy_from_slice(&signed(grid(k) | grid(k + 1) << 32, signs));
+            }
+        }
     }
 }
 
