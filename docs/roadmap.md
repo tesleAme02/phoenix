@@ -56,12 +56,12 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    los del motor C; los otros tres se separan donde dos tokens casi empatan (0,003, 0,04 y 0,06 de
    diferencia). Herramientas, razonamiento y la API de Anthropic funcionan con los dos.
    **Qwen3.6-35B-A3B real (2026-12-22 y 23):** UD-Q3_K_M, con los expertos en IQ3_XXS e IQ4_XS.
-   Funciona con `phoenix serve`, y el motor pide al menos 2,96 GB. En el M1, con `--ram 3.5`, lee un
-   prompt de 2338 tokens en unos 40 s y escribe de 7,5 a 7,8 tokens por segundo, esperando al disco.
-   Detalles en [benchmark.md](benchmark.md).
-   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; que su pico no pase de `--ram`
-   (con 3.5 llegó a 3,51–3,53 GB); imágenes; borradores (la memoria recurrente no se puede
-   rebobinar) y la cabeza MTP.
+   Funciona con `phoenix serve`, y el motor pide al menos 3,12 GB. En el M1, con `--ram 3.5` y 19
+   expertos por capa, leía un prompt de 2338 tokens en unos 40 s y escribía de 7,5 a 7,8 tokens por
+   segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16 expertos por capa y con
+   3.65 los 19 de antes; la velocidad no se ha vuelto a medir. Detalles en [benchmark.md](benchmark.md).
+   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
+   recurrente no se puede rebobinar) y la cabeza MTP.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
@@ -71,8 +71,7 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
 
 Hechas en Qwen3-Coder y aplicables a las demás familias MoE: cálculo a la vez que lectura, expertos
 leídos por adelantado, desalojo por frecuencia, varios tokens a la vez al copiar texto.
-Nuevas en el camino: un solo ejecutable sin Python, y un límite de memoria que se respeta (en
-Qwen3.6 falta corregir un exceso de 10 a 30 MB).
+Nuevas en el camino: un solo ejecutable sin Python, y un límite de memoria que se respeta.
 
 ## Lo que no se puede comprobar en este equipo
 

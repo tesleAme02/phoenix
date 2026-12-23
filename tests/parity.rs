@@ -1,6 +1,7 @@
 mod common;
 use common::*;
 use phoenix::Error;
+use phoenix::gguf::Gguf;
 use phoenix::model::{Model, Options};
 
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
@@ -38,8 +39,8 @@ fn max_difference(a: &[f32], b: &[f32]) -> f32 {
 
 /// The least memory the fixture runs in.
 fn least_ram() -> u64 {
-    (270 << 20)
-        + (0..).map(|i| i * 10_000).find(|&r| Model::load(&fixture(), &Options { ram: (270 << 20) + r, ..options() }).is_ok()).unwrap()
+    let o = options();
+    Model::least(&Gguf::open(&fixture()).unwrap(), o.context, o.chunk)
 }
 
 #[test]

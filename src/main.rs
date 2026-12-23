@@ -137,7 +137,7 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
     let (dir, mut o) = (args.dir()?, args.options(context)?);
     if args.get("ram").is_none() {
         // what is free now is a careful guess: the system can make room for what the model needs
-        let least = Model::least(&Gguf::open(dir)?, o.context);
+        let least = Model::least(&Gguf::open(dir)?, o.context, o.chunk);
         if least > o.ram && least + SYSTEM <= phoenix::sys::physical_memory() {
             eprintln!(
                 "Only {:.2} GB of memory are free and the model needs {:.2}: close other programs if it is slow.",

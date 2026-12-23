@@ -176,7 +176,7 @@ Before, what it compressed was the untouched embedding. With 300 MB less, `--ram
 slower. Every pair is 7 to 8 % faster, 6.97 to 7.50 tok/s between medians, and the texts are the
 same. The engine had 45 to 111 MB compressed while it wrote, the old one 470 to 800. The prompt
 took as long, 38.9 to 53.7 s against 38.2 to 53.2, and read 31.4 GB instead of 31.9. The peak
-passed the 3.5 GB it was given by 10 to 30 MB; why is not yet known.
+passed the 3.5 GB it was given by 10 to 30 MB: see [Keeping to `--ram`](#keeping-to---ram).
 
 A simulator of the cache with these timings, the disk's two reads at once, the cancellations
 and each batch's computing, came within 2 % of the real runs at 10, 12, 14 and 19 experts a layer.
@@ -199,6 +199,32 @@ reads the halves where they are kept, with the same bits. Runs after a minute's 
 
 Three clean pairs, 2 to 6 ms faster each; a fourth ran while the screen was locked, which slows
 everything 2.5 times. The longer the conversation, the more it saves.
+
+## Keeping to `--ram`
+
+Beside the weights, the conversation and the experts, the engine set aside a fixed 270 MiB for the
+tokenizer and the buffers of a chunk of the prompt. Measured on 2026-12-23, the long prompt read in
+chunks of 1024, as the system counts the process's memory and, apart, as the bytes in use:
+
+| Model | Tokenizer | A chunk's buffers |
+|---|---|---|
+| Qwen3-Coder-30B-A3B | 145 MB, 31 in use | 177 to 211 MB, 114 in use |
+| Qwen3.6-35B-A3B | 170 MB, 59 in use | 207 MB, 172 in use |
+
+The allocator keeps most of what loading the tokenizer parsed, and a chunk's buffers once they are
+freed. Qwen3-Coder had kept within 2.8 GB only because its experts left 74 MB unused at that length.
+What is set aside now grows with the vocabulary and with the chunk's tokens times the hidden state,
+fitted to these two models, and serving two turns of the long prompt, which keeps a copy of the
+DeltaNet memories, took 85 MB more than `run`:
+
+| Model | `--ram` | Experts a layer, before | Now | Peak, GB |
+|---|---|---|---|---|
+| Qwen3.6, `run` | 3.5 | 19 | 16 | 3.34 |
+| Qwen3.6, serving two turns | 3.5 | 19 | 16 | 3.43 |
+| Qwen3-Coder, `run` | 2.8 | 22 | 20 | 2.63 |
+
+Fewer experts read more while writing: `--ram 3.65` gives Qwen3.6 the 19 it had at 3.5. The speeds
+were not measured again.
 
 ## Behind colibri's server
 

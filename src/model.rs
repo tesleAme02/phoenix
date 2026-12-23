@@ -15,11 +15,9 @@ use std::sync::Arc;
 
 /// Positions the conversation's memory grows by.
 const KV_STEP: usize = 256;
-/// Prompt tokens computed at once. A longer chunk reads each expert fewer times and needs
-/// about 70 KB more a token.
+/// Prompt tokens computed at once. A longer chunk reads each expert fewer times, and needs about
+/// 100 bytes more a token for each value of the hidden state: see `scratch`.
 const CHUNK: usize = 1024;
-/// Code, tokenizer and the buffers of a chunk.
-const SCRATCH: u64 = 270 << 20;
 /// Two fill the M1's disk. With more, what was guessed wrong slows what is needed.
 pub(crate) const READ_THREADS: usize = 2;
 
@@ -212,9 +210,9 @@ fn gb(b: u64) -> f64 {
 
 impl Model {
     /// The memory below which the model does not run.
-    pub fn least(gguf: &Gguf, context: usize) -> u64 {
+    pub fn least(gguf: &Gguf, context: usize, chunk: usize) -> u64 {
         let c = gguf.config();
-        dense_bytes(gguf) + SCRATCH + conversation_bytes(c, context.clamp(1, c.context)) + c.top_k as u64 * expert_a_layer(gguf)
+        dense_bytes(gguf) + scratch(c, chunk) + conversation_bytes(c, context.clamp(1, c.context)) + c.top_k as u64 * expert_a_layer(gguf)
     }
 
     /// The experts a layer that fit with the whole context, so that a long conversation cannot run
@@ -222,7 +220,7 @@ impl Model {
     pub fn plan(gguf: &Gguf, o: &Options) -> Result<usize> {
         let c = gguf.config();
         let context = o.context.clamp(1, c.context);
-        let (slots, need) = (room(gguf, o.ram, context), Model::least(gguf, context));
+        let (slots, need) = (room(gguf, o.ram, context, o.chunk), Model::least(gguf, context, o.chunk));
         if need > o.ram {
             return Err(Error::OutOfMemory(format!(
                 "this model needs {:.2} GB with a context of {context} tokens, and may use {:.2}. --ram gives it more",
@@ -303,11 +301,11 @@ impl Model {
             Err(_) => (l.weight("token_embd.weight", c.vocab, d)?, Embedding::Output),
         };
         let norm = l.floats("output_norm.weight", 1, d)?;
-        let budget = o.ram - dense - SCRATCH;
+        let budget = o.ram - dense - scratch(&c, o.chunk);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build().map_err(|e| Error::OutOfMemory(e.to_string()))?;
         let cache = match c.experts {
             0 => None,
-            n => Some(Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0).min(n))),
+            n => Some(Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0, o.chunk).min(n))),
         };
         let memory = Memory::default();
         Ok(Model { c, embed, norm, output, layers, memory, cache, budget, context, chunk: o.chunk.max(1), pool: Arc::new(pool), gguf })
@@ -682,10 +680,10 @@ fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 }
 
-/// The experts a layer that fit in `ram` beside a conversation of `len` tokens.
-fn room(g: &Gguf, ram: u64, len: usize) -> usize {
+/// The experts a layer that fit in `ram` beside a conversation of `len` tokens, read in chunks.
+fn room(g: &Gguf, ram: u64, len: usize, chunk: usize) -> usize {
     let c = g.config();
-    let left = ram.saturating_sub(dense_bytes(g) + SCRATCH + conversation_bytes(c, len));
+    let left = ram.saturating_sub(dense_bytes(g) + scratch(c, chunk) + conversation_bytes(c, len));
     (left / expert_a_layer(g).max(1)) as usize
 }
 
@@ -698,6 +696,19 @@ fn expert_a_layer(g: &Gguf) -> u64 {
 fn conversation_bytes(c: &Config, len: usize) -> u64 {
     let kv = (len.next_multiple_of(KV_STEP) * c.attending() * c.kv_heads * c.head_dim * 4) as u64;
     kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
+}
+
+/// What the program holds besides the weights, the conversation and the experts while it reads a
+/// prompt `rows` tokens at a time: the tokenizer, with what loading it leaves to the allocator, the
+/// server, and a chunk's buffers, with what the allocator keeps of them. Measured on macOS:
+/// tokenizers of 145 and 170 MB for Qwen3's 151,936 tokens and Qwen3.6's 248,320, chunks of 1024
+/// taking up to 211 MB in both models, whose hidden state is 2048 wide, and some 25 MB more serving.
+// shortcut: fitted to two models of 8 experts a token; measure again a family of another shape
+fn scratch(c: &Config, rows: usize) -> u64 {
+    let text = 115_000_000 + 260 * c.vocab as u64;
+    // code, threads, the server, and what a chunk needs whatever its length
+    let rest = 64_000_000;
+    text + rest + 96 * (rows.max(1) * c.hidden) as u64
 }
 
 fn dense_bytes(g: &Gguf) -> u64 {
@@ -722,5 +733,52 @@ mod tests {
         Embedding::Output.rows(&held, &ids, &mut want).unwrap();
         l.in_file("token_embd.weight", vocab, d).unwrap().rows(&held, &ids, &mut got).unwrap();
         assert_eq!(got, want);
+    }
+
+    /// What reading a 2338-token prompt in chunks of 1024 held besides the weights, the
+    /// conversation and the experts, at its peak on macOS (2026-12-23): the tokenizer, and the
+    /// chunk's buffers with what the allocator kept of them.
+    #[test]
+    fn scratch_holds_what_the_real_models_needed() {
+        use crate::gguf::{Arch, Delta};
+        let coder = Config {
+            arch: Arch::Qwen3Moe,
+            layers: 48,
+            hidden: 2048,
+            heads: 32,
+            kv_heads: 4,
+            head_dim: 128,
+            rotary: 128,
+            experts: 128,
+            top_k: 8,
+            inter: 768,
+            shared: 0,
+            vocab: 151_936,
+            context: 262_144,
+            theta: 1e7,
+            eps: 1e-6,
+            delta: None,
+            attention_every: 1,
+        };
+        let delta = Delta { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128, conv: 4, eps: 1e-6 };
+        let qwen36 = Config {
+            arch: Arch::Qwen35Moe,
+            layers: 40,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            rotary: 64,
+            experts: 256,
+            inter: 512,
+            shared: 512,
+            vocab: 248_320,
+            delta: Some(delta),
+            attention_every: 4,
+            ..coder.clone()
+        };
+        // Qwen3-Coder-30B-A3B: 145.1 MB and 211.2; Qwen3.6-35B-A3B: 170.5 and 207.4
+        for (c, needed) in [(coder, 356_300_000), (qwen36, 377_900_000)] {
+            assert!(scratch(&c, 1024) >= needed, "{:?}: {} < {needed}", c.arch, scratch(&c, 1024));
+        }
     }
 }
