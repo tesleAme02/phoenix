@@ -107,9 +107,41 @@ failed: with about 3.5 GB of other programs open, the system compressed most of 
 and every run, before or after, took three to four times as long.
 
 Tried and left out: reordering the activations so that one dot product sums four groups (fewer
-instructions, no faster), Apple's matrix unit through Accelerate (no faster at the 64 rows an
-expert gets, other numbers, and only on a Mac), and the softmax's e^x in a loop of its own, which
-the compiler then vectorises without shuffling lanes (the softmax 6 % faster, attention 1 %).
+instructions, no faster for Q2_K and Q3_K, whose sixteen groups end in one integer; it paid later
+where each group's sum becomes a float, below), Apple's matrix unit through Accelerate (no faster
+at the 64 rows an expert gets, other numbers, and only on a Mac), and the softmax's e^x in a loop of
+its own, which the compiler then vectorises without shuffling lanes (the softmax 6 % faster,
+attention 1 %).
+
+## Reading a long prompt with Qwen3.6
+
+Qwen3.6-35B-A3B UD-Q3_K_M, `--ram 3.8`, a prompt of 2338 tokens. Its experts' gate and up are
+IQ3_XXS and their down IQ4_XS; its attention, linear attention and shared expert are Q8_0. A token
+of the prompt is 1.41 G products in Q8_0, 0.67 G in IQ3_XXS and 0.34 G in IQ4_XS, all in the
+generic kernel, which none of the work above had touched: it unpacked a weight row into blocks and
+read each block back for every activation row.
+
+Three steps, each with the same output bits. Two weight rows go together from two activation rows
+on, as Q4_K's to Q6_K's did. IQ3_XXS makes the signs of each 32 values in one vector, from their
+seven bits and a count of them. And each quarter of a block, weights and activations alike, is
+reordered so that its k-th vector holds bytes 4k to 4k + 3 of each of its four groups: four `sdot`
+then sum each group in its own lane, with no pairwise additions. Q4_K and Q6_K take that last step
+too.
+
+On the kernel, at 32 rows: Q8_0 165 to 258 GMAC/s, IQ3_XXS 135 to 238, IQ4_XS 156 to 270, Q4_K 211
+to 257, Q6_K 190 to 246; at one row IQ3_XXS 26 to 35, Q5_0 26 to 36 (its fifth bits in NEON), and the
+rest the same. 2026-12-22, with the other programs closed, which still left up to 2.6 GB of phoenix
+compressed at moments; pairs run in both orders, after a minute's rest:
+
+| Engine | Prompt, s | tok/s |
+|---|---|---|
+| before, `a2c0637` | 58.1 57.3 55.6 56.3 | 40.9 |
+| two rows, IQ3_XXS's signs | 44.4 44.6 45.0 44.6 | 52.4 |
+| reordered | 39.1 40.6 42.1 41.9 | 57.1 |
+
+The texts are the same. Writing after the prompt stays at 7.6 tok/s: a token is one activation
+row, which only the IQ3_XXS step reaches, and of its 132 ms it waits 30 for the disk. Peak memory
+went from 3.63 to 3.65 GB, the reordered copy of the activations.
 
 ## Behind colibri's server
 

@@ -74,6 +74,9 @@ pub struct Activations {
     /// four rows and block of 256, each sum split as 128 * high + low and the halves in bytes,
     /// four of a row's sums in each lane of 4 bytes; 64 high bytes, then 64 low.
     fours: Vec<i8>,
+    /// `codes` for the ARM kernels of two rows or more, each 64 as four vectors: the k-th has
+    /// bytes 4k..4k + 4 of each of the four groups, so that sdot sums each group in its own lane.
+    mixed: Vec<i8>,
 }
 
 impl Activations {
@@ -126,6 +129,18 @@ impl Activations {
             },
         );
         self.split_sums();
+        self.mix();
+    }
+
+    /// `mixed` from `codes`.
+    fn mix(&mut self) {
+        self.mixed.clear();
+        #[cfg(target_arch = "aarch64")]
+        if self.rows() > 1 {
+            self.mixed.resize(self.codes.len(), 0);
+            let rows = self.mixed.par_chunks_exact_mut(self.stride).zip(self.codes.par_chunks_exact(self.stride));
+            rows.for_each(|(m, c)| neon::mix_codes(c, m));
+        }
     }
 
     /// `fours` from `wide_sum`.
@@ -174,6 +189,7 @@ impl Activations {
             self.wide_sum.extend_from_slice(&src.wide_sum[r * g..][..g]);
         }
         self.split_sums();
+        self.mix();
     }
     pub fn rows(&self) -> usize {
         self.codes.len().checked_div(self.stride).unwrap_or(0)
@@ -584,6 +600,33 @@ mod neon {
         }
     }
 
+    /// Four groups of 16 codes as four vectors of their bytes 4k..4k + 4, group by group.
+    #[inline(always)]
+    unsafe fn mix(v: [int8x16_t; 4]) -> [int8x16_t; 4] {
+        unsafe {
+            let v = v.map(|v| vreinterpretq_u32_s8(v));
+            // [g0.0 g1.0 g0.2 g1.2], [g0.1 g1.1 g0.3 g1.3], and so for groups 2 and 3
+            let t = [vtrn1q_u32(v[0], v[1]), vtrn2q_u32(v[0], v[1]), vtrn1q_u32(v[2], v[3]), vtrn2q_u32(v[2], v[3])];
+            let t = t.map(|t| vreinterpretq_u64_u32(t));
+            [vtrn1q_u64(t[0], t[2]), vtrn1q_u64(t[1], t[3]), vtrn2q_u64(t[0], t[2]), vtrn2q_u64(t[1], t[3])]
+                .map(|v| vreinterpretq_s8_u64(v))
+        }
+    }
+
+    /// `Activations::mixed` of a row of codes.
+    pub fn mix_codes(c: &[i8], m: &mut [i8]) {
+        assert!(c.len() == m.len() && c.len() % 64 == 0);
+        for (c, m) in c.chunks_exact(64).zip(m.chunks_exact_mut(64)) {
+            // SAFETY: NEON is part of aarch64; each chunk holds the 64 bytes read or written.
+            unsafe {
+                let v = mix(std::array::from_fn(|j| vld1q_s8(c.as_ptr().add(16 * j))));
+                for (j, v) in v.iter().enumerate() {
+                    vst1q_s8(m.as_mut_ptr().add(16 * j), *v);
+                }
+            }
+        }
+    }
+
     /// Bytes as four vectors of i32.
     #[inline(always)]
     unsafe fn wide(v: int8x16_t) -> [int32x4_t; 4] {
@@ -620,6 +663,8 @@ mod neon {
 
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        // the kernels of two rows or more read `mixed` as they read `codes`
+        assert!(from.len() < 2 || a.mixed.len() == a.codes.len());
         unsafe {
             match kind {
                 Kind::Q2K => rows_small::<Q2>(out, a, from, w, kind),
@@ -651,8 +696,14 @@ mod neon {
 
     #[inline(always)]
     unsafe fn load(a: &Activations, at: usize) -> Loaded {
+        unsafe { load_from(&a.codes, a, at) }
+    }
+
+    /// `load` of `codes`, `a.codes` or `a.mixed`.
+    #[inline(always)]
+    unsafe fn load_from(codes: &[i8], a: &Activations, at: usize) -> Loaded {
         unsafe {
-            let (x, g) = (a.codes.as_ptr().add(at), at / 16);
+            let (x, g) = (codes.as_ptr().add(at), at / 16);
             (
                 std::array::from_fn(|j| vld1q_s8(x.add(16 * j))),
                 vld1q_s32(a.sum.as_ptr().add(g)),
@@ -673,7 +724,33 @@ mod neon {
         unsafe {
             let zero = vdupq_n_s32(0);
             let d: [int32x4_t; 4] = std::array::from_fn(|j| vdotq_s32(zero, w[j], x[j]));
-            let mut p = vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3]));
+            add_sums::<K>(acc, vpaddq_s32(vpaddq_s32(d[0], d[1]), vpaddq_s32(d[2], d[3])), scale, min, (x, sum, sc, off))
+        }
+    }
+
+    /// `add_loaded` of `mix`ed codes, the weights' and the activations': each group sums in its
+    /// own lane, with no pairwise additions.
+    #[inline(always)]
+    unsafe fn add_mixed<const K: u8>(acc: float32x4_t, w: [int8x16_t; 4], scale: float32x4_t, min: float32x4_t, x: Loaded) -> float32x4_t {
+        unsafe {
+            let mut p = vdupq_n_s32(0);
+            for j in 0..4 {
+                p = vdotq_s32(p, w[j], x.0[j]);
+            }
+            add_sums::<K>(acc, p, scale, min, x)
+        }
+    }
+
+    /// acc += the four groups whose sums of code x activation are `p`.
+    #[inline(always)]
+    unsafe fn add_sums<const K: u8>(
+        acc: float32x4_t,
+        mut p: int32x4_t,
+        scale: float32x4_t,
+        min: float32x4_t,
+        (_, sum, sc, off): Loaded,
+    ) -> float32x4_t {
+        unsafe {
             if K == Q6 {
                 p = vmlsq_s32(p, sum, vdupq_n_s32(32));
             }
@@ -960,11 +1037,11 @@ mod neon {
         at: usize,
     ) {
         unsafe {
-            let (q0, q1) = (quad::<K, Q>(p[0]), quad::<K, Q>(p[1]));
+            let (q0, q1) = (mix(quad::<K, Q>(p[0])), mix(quad::<K, Q>(p[1])));
             for ((a0, a1), r) in a0.iter_mut().zip(a1.iter_mut()).zip(from.clone()) {
-                let x = load(a, r * a.stride + at + 64 * Q);
-                a0[Q] = add_loaded::<K>(a0[Q], q0, sm[0].0[Q], sm[0].1[Q], x);
-                a1[Q] = add_loaded::<K>(a1[Q], q1, sm[1].0[Q], sm[1].1[Q], x);
+                let x = load_from(&a.mixed, a, r * a.stride + at + 64 * Q);
+                a0[Q] = add_mixed::<K>(a0[Q], q0, sm[0].0[Q], sm[0].1[Q], x);
+                a1[Q] = add_mixed::<K>(a1[Q], q1, sm[1].0[Q], sm[1].1[Q], x);
             }
         }
     }
@@ -980,13 +1057,13 @@ mod neon {
         at: usize,
     ) {
         unsafe {
-            let q = u.map(|u| std::array::from_fn(|j| vld1q_s8(u.codes.as_ptr().add(64 * Q + 16 * j).cast())));
+            let q = u.map(|u| mix(std::array::from_fn(|j| vld1q_s8(u.codes.as_ptr().add(64 * Q + 16 * j).cast()))));
             let s = u.map(|u| vld1q_f32(u.scales.as_ptr().add(4 * Q)));
             let m = u.map(|u| vld1q_f32(u.mins.as_ptr().add(4 * Q)));
             for ((a0, a1), r) in a0.iter_mut().zip(a1.iter_mut()).zip(from.clone()) {
-                let x = load(a, r * a.stride + at + 64 * Q);
-                a0[Q] = add_loaded::<K>(a0[Q], q[0], s[0], m[0], x);
-                a1[Q] = add_loaded::<K>(a1[Q], q[1], s[1], m[1], x);
+                let x = load_from(&a.mixed, a, r * a.stride + at + 64 * Q);
+                a0[Q] = add_mixed::<K>(a0[Q], q[0], s[0], m[0], x);
+                a1[Q] = add_mixed::<K>(a1[Q], q[1], s[1], m[1], x);
             }
         }
     }
