@@ -13,9 +13,10 @@ It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in 
 | Qwen3-Coder, Qwen3 with experts | `qwen3moe` | used and measured |
 | Qwen3 | `qwen3` | used: Qwen3-0.6B |
 | Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
-| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | checked on a tiny model, not yet on a real one; text only |
+| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | used and measured: Qwen3.6-35B-A3B; text only |
 
-Those without experts stay in memory whole: only experts come from the disk.
+Only the experts come from the disk, and the embedding when a model has an output of its own: a
+token reads its row. All the rest stays in memory, in models without experts too.
 
 ## Use
 
@@ -37,7 +38,8 @@ ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats
 | | |
 |---|---|
 | macOS, ARM | what it is developed and measured on |
-| Linux, ARM and x86 with AVX2 | the tests pass; not measured with a real model |
+| Linux, ARM | the tests pass; the 30B model ran in a 3.8 GB virtual machine |
+| Linux, x86 with AVX2 | the tests pass; nobody has run a real model yet |
 | Windows, x86 with AVX2 | the tests pass; nobody has run a real model yet |
 
 x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older ones, build with

@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Aprobada el 2026-12-20. Fase 1 terminada el mismo día.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-23.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 5.287.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 7.526.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -55,8 +55,13 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    Con Qwen3-0.6B y Qwen3.5-0.8B reales (Q4_K_M), tres de seis textos de 80 tokens son idénticos a
    los del motor C; los otros tres se separan donde dos tokens casi empatan (0,003, 0,04 y 0,06 de
    diferencia). Herramientas, razonamiento y la API de Anthropic funcionan con los dos.
-   **Falta en estas familias:** un Qwen3.6 real con expertos, imágenes, borradores (la memoria recurrente
-   no se puede rebobinar) y la cabeza MTP.
+   **Qwen3.6-35B-A3B real (2026-12-22 y 23):** UD-Q3_K_M, con los expertos en IQ3_XXS e IQ4_XS.
+   Funciona con `phoenix serve`, y el motor pide al menos 2,96 GB. En el M1, con `--ram 3.5`, lee un
+   prompt de 2338 tokens en unos 40 s y escribe de 7,5 a 7,8 tokens por segundo, esperando al disco.
+   Detalles en [benchmark.md](benchmark.md).
+   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; que su pico no pase de `--ram`
+   (con 3.5 llegó a 3,51–3,53 GB); imágenes; borradores (la memoria recurrente no se puede
+   rebobinar) y la cabeza MTP.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
@@ -66,7 +71,8 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
 
 Hechas en Qwen3-Coder y aplicables a las demás familias MoE: cálculo a la vez que lectura, expertos
 leídos por adelantado, desalojo por frecuencia, varios tokens a la vez al copiar texto.
-Nuevas en el camino: un solo ejecutable sin Python, y un límite de memoria que se respeta siempre.
+Nuevas en el camino: un solo ejecutable sin Python, y un límite de memoria que se respeta (en
+Qwen3.6 falta corregir un exceso de 10 a 30 MB).
 
 ## Lo que no se puede comprobar en este equipo
 

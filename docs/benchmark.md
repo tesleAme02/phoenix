@@ -175,7 +175,8 @@ Before, what it compressed was the untouched embedding. With 300 MB less, `--ram
 2026-12-23, pairs in both orders after a minute's rest; the last pair ran while the machine was
 slower. Every pair is 7 to 8 % faster, 6.97 to 7.50 tok/s between medians, and the texts are the
 same. The engine had 45 to 111 MB compressed while it wrote, the old one 470 to 800. The prompt
-took as long, 38.9 to 53.7 s against 38.2 to 53.2, and read 31.4 GB instead of 31.9.
+took as long, 38.9 to 53.7 s against 38.2 to 53.2, and read 31.4 GB instead of 31.9. The peak
+passed the 3.5 GB it was given by 10 to 30 MB; why is not yet known.
 
 A simulator of the cache with these timings, the disk's two reads at once, the cancellations
 and each batch's computing, came within 2 % of the real runs at 10, 12, 14 and 19 experts a layer.
