@@ -11,6 +11,7 @@
 
 use crate::formats::{Block, Kind, for_kind, small_k, unpack};
 use crate::{Error, Result};
+use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 
@@ -453,11 +454,13 @@ pub fn rope(head: &mut [f32], angles: &[(f32, f32)]) {
     }
 }
 
-/// Attention of queries over the same keys: `out` = softmax(q . k * scale) . v. All are rows of
-/// `d`, a multiple of 4. Each key and value is loaded once for every four queries or more.
-pub fn attend(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], d: usize, scale: f32) {
-    let len = k.len() / d;
-    assert!(d > 0 && d % 4 == 0 && q.len() % d == 0 && out.len() == q.len() && v.len() == k.len() && k.len() == len * d);
+/// Attention of queries over the same keys: `out` = softmax(q . k * scale) . v. Queries and outputs
+/// are rows of `d`, a multiple of 4; the keys and values are a row of `d` halves each, wherever the
+/// conversation keeps them, and become floats as they are loaded. Each key and value is loaded once
+/// for every four queries or more.
+pub fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], d: usize, scale: f32) {
+    let len = k.len();
+    assert!(d > 0 && d % 4 == 0 && q.len() % d == 0 && out.len() == q.len() && v.len() == len);
     if q.len() % (4 * d) != 0 {
         let mut q4 = q.to_vec();
         q4.resize(q.len().next_multiple_of(4 * d), 0.0);
@@ -474,20 +477,27 @@ pub fn attend(out: &mut [f32], q: &[f32], k: &[f32], v: &[f32], d: usize, scale:
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn score4(scores: &mut [f32], q: &[f32], k: &[f32], d: usize, scale: f32) {
-    for (s, q) in scores.chunks_exact_mut(k.len() / d).zip(q.chunks_exact(d)) {
-        for (s, k) in s.iter_mut().zip(k.chunks_exact(d)) {
-            *s = dot(q, k) * scale;
+fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
+    let (len, mut key) = (k.len(), vec![0.0; d]);
+    // a key converted once for all the queries
+    for (t, k) in k.iter().enumerate() {
+        k.convert_to_f32_slice(&mut key);
+        for (h, q) in q.chunks_exact(d).enumerate() {
+            scores[h * len + t] = dot(q, &key) * scale;
         }
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn mix4(out: &mut [f32], scores: &[f32], v: &[f32], d: usize) {
+fn mix4(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize) {
+    let (len, mut value) = (v.len(), vec![0.0; d]);
     out.fill(0.0);
-    for (o, s) in out.chunks_exact_mut(d).zip(scores.chunks_exact(v.len() / d)) {
-        for (s, v) in s.iter().zip(v.chunks_exact(d)) {
-            for (o, v) in o.iter_mut().zip(v) {
+    // each output's sum over the keys in their order, a value converted once for all of them
+    for (t, v) in v.iter().enumerate() {
+        v.convert_to_f32_slice(&mut value);
+        for (h, o) in out.chunks_exact_mut(d).enumerate() {
+            let s = scores[h * len + t];
+            for (o, v) in o.iter_mut().zip(&value) {
                 *o += s * v;
             }
         }
@@ -1152,11 +1162,11 @@ mod neon {
         }
     }
 
-    pub fn score4(scores: &mut [f32], q: &[f32], k: &[f32], d: usize, scale: f32) {
-        let (len, groups) = (k.len() / d, q.len() / (4 * d));
-        assert!(scores.len() == 4 * groups * len && q.len() == 4 * groups * d && d % 4 == 0);
+    pub fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
+        let (len, groups) = (k.len(), q.len() / (4 * d));
+        assert!(scores.len() == 4 * groups * len && q.len() == 4 * groups * d && d % 4 == 0 && k.iter().all(|k| k.len() == d));
         // SAFETY: t + i < len, 4 * g + h < 4 * groups and j + 4 <= d, so every access is inside the
-        // slices checked above.
+        // slices checked above, each key's included.
         unsafe {
             let mut t = 0;
             while t < len {
@@ -1182,15 +1192,21 @@ mod neon {
         }
     }
 
+    /// Four halves from `p` as floats, which they are exactly.
+    #[inline(always)]
+    unsafe fn halves(p: *const f16) -> float32x4_t {
+        unsafe { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p.cast()))) }
+    }
+
     /// The four queries against keys `t..t + N`, a vector of sums each.
     #[inline(always)]
-    unsafe fn keys<const N: usize>(q: &[f32], k: &[f32], t: usize, d: usize) -> [[float32x4_t; 4]; 4] {
+    unsafe fn keys<const N: usize>(q: &[f32], k: &[&[f16]], t: usize, d: usize) -> [[float32x4_t; 4]; 4] {
         unsafe {
             let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
             for j in (0..d).step_by(4) {
                 let qv: [float32x4_t; 4] = std::array::from_fn(|h| vld1q_f32(q.as_ptr().add(h * d + j)));
                 for (i, acc) in acc.iter_mut().enumerate().take(N) {
-                    let kv = vld1q_f32(k.as_ptr().add((t + i) * d + j));
+                    let kv = halves(k.get_unchecked(t + i).as_ptr().add(j));
                     for h in 0..4 {
                         acc[h] = vfmaq_f32(acc[h], qv[h], kv);
                     }
@@ -1200,14 +1216,14 @@ mod neon {
         }
     }
 
-    pub fn mix4(out: &mut [f32], scores: &[f32], v: &[f32], d: usize) {
-        let (len, groups) = (v.len() / d, out.len() / (4 * d));
-        assert!(scores.len() == 4 * groups * len && out.len() == 4 * groups * d && d % 4 == 0);
+    pub fn mix4(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize) {
+        let (len, groups) = (v.len(), out.len() / (4 * d));
+        assert!(scores.len() == 4 * groups * len && out.len() == 4 * groups * d && d % 4 == 0 && v.iter().all(|v| v.len() == d));
         if len == 0 {
             return out.fill(0.0);
         }
         // SAFETY: t < len, 4 * g + h < 4 * groups and j + 4 * W <= d, so every access is inside the
-        // slices checked above.
+        // slices checked above, each value's included.
         unsafe {
             let mut j = 0;
             while j < d {
@@ -1233,15 +1249,15 @@ mod neon {
 
     /// Values `j..j + 4 * W` of four outputs, summed over `keys`, after the keys before them.
     #[inline(always)]
-    unsafe fn values<const W: usize>(out: &mut [f32], scores: &[f32], v: &[f32], d: usize, j: usize, keys: std::ops::Range<usize>) {
+    unsafe fn values<const W: usize>(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize, j: usize, keys: std::ops::Range<usize>) {
         unsafe {
-            let len = v.len() / d;
+            let len = v.len();
             let at = |h: usize, c: usize| h * d + j + 4 * c;
             let mut acc: [[float32x4_t; W]; 4] = std::array::from_fn(|h| {
                 std::array::from_fn(|c| if keys.start == 0 { vdupq_n_f32(0.0) } else { vld1q_f32(out.as_ptr().add(at(h, c))) })
             });
             for t in keys {
-                let vv: [float32x4_t; W] = std::array::from_fn(|c| vld1q_f32(v.as_ptr().add(t * d + j + 4 * c)));
+                let vv: [float32x4_t; W] = std::array::from_fn(|c| halves(v.get_unchecked(t).as_ptr().add(j + 4 * c)));
                 for (h, acc) in acc.iter_mut().enumerate() {
                     let s = *scores.get_unchecked(h * len + t);
                     for c in 0..W {

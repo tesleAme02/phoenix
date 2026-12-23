@@ -1,3 +1,4 @@
+use half::f16;
 use phoenix::gguf::Kind;
 use phoenix::kernels::*;
 
@@ -205,7 +206,10 @@ fn attention_matches_the_definition() {
     for d in [32, 20] {
         // past 256 keys, the values are summed in parts
         for len in [1, 4, 5, 11, 300, 600] {
-            let (q, k, v) = (noise(8 * d, 1), noise(len * d, 2), noise(len * d, 3));
+            // keys and values of two heads, a position after another, as the conversation keeps them
+            let halves = |x: Vec<f32>| x.into_iter().map(f16::from_f32).collect::<Vec<_>>();
+            let (q, k, v) = (noise(8 * d, 1), halves(noise(2 * len * d, 2)), halves(noise(2 * len * d, 3)));
+            let (k, v): (Vec<&[f16]>, Vec<&[f16]>) = (k.chunks(d).skip(1).step_by(2).collect(), v.chunks(d).skip(1).step_by(2).collect());
             let mut out = vec![9.0; 8 * d];
             attend(&mut out, &q, &k, &v, d, 0.5);
             // each query gets the same among any number of others
@@ -218,10 +222,11 @@ fn attention_matches_the_definition() {
             attend(&mut last, &q[4 * d..], &k, &v, d, 0.5);
             assert_eq!(last, out[4 * d..]);
             for h in 0..8 {
-                let mut p: Vec<f32> = k.chunks(d).map(|k| dot(&q[h * d..][..d], k) * 0.5).collect();
+                let floats = |r: &[f16]| r.iter().map(|x| x.to_f32()).collect::<Vec<f32>>();
+                let mut p: Vec<f32> = k.iter().map(|k| dot(&q[h * d..][..d], &floats(k)) * 0.5).collect();
                 softmax(&mut p);
                 for j in 0..d {
-                    let want: f32 = p.iter().zip(v.chunks(d)).map(|(p, v)| p * v[j]).sum();
+                    let want: f32 = p.iter().zip(&v).map(|(p, v)| p * v[j].to_f32()).sum();
                     assert!((out[h * d + j] - want).abs() < 1e-5 * want.abs().max(1.0), "d {d}, {len} keys");
                 }
             }

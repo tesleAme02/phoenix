@@ -525,24 +525,14 @@ impl Model {
             layer.keys[b].halves_mut()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
             layer.values[b].halves_mut()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
         }
-        // the conversation so far as floats, a head's positions together
         let len = pos + rows;
-        let history = |blocks: &[AlignedBuf]| {
-            let mut f = vec![0.0; len * kv];
-            f.par_chunks_exact_mut(len * hd).enumerate().for_each(|(h, f)| {
-                for (t, f) in f.chunks_exact_mut(hd).enumerate() {
-                    blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd].convert_to_f32_slice(f);
-                }
-            });
-            f
-        };
-        let (keys, values) = rayon::join(|| history(&layer.keys), || history(&layer.values));
+        let keys: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.keys, h, len, kv, hd)).collect();
+        let values: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.values, h, len, kv, hd)).collect();
         let mut out = vec![0.0; q.len()];
         let (share, scale) = (c.heads / c.kv_heads, 1.0 / (hd as f32).sqrt());
         out.par_chunks_exact_mut(share * hd).zip(q.par_chunks_exact(share * hd)).enumerate().for_each(|(i, (out, q))| {
             let (s, h) = (i / c.kv_heads, i % c.kv_heads);
-            let seen = (pos + s + 1) * hd;
-            let (ks, vs) = (&keys[h * len * hd..][..seen], &values[h * len * hd..][..seen]);
+            let (ks, vs) = (&keys[h][..pos + s + 1], &values[h][..pos + s + 1]);
             // reading a prompt, the heads that share keys go together so that each key is loaded once
             // for all of them; a token at a time, fours leave the threads more to share
             let per = if rows > 1 { share } else { 4 };
@@ -621,6 +611,11 @@ impl Model {
             }
         })
     }
+}
+
+/// A head's keys or values so far: a row of halves a position, where the conversation keeps them.
+fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[half::f16]> {
+    (0..len).map(|t| &blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd]).collect()
 }
 
 fn sigmoid(x: f32) -> f32 {

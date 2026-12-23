@@ -177,6 +177,28 @@ slower. Every pair is 7 to 8 % faster, 6.97 to 7.50 tok/s between medians, and t
 same. The engine had 45 to 111 MB compressed while it wrote, the old one 470 to 800. The prompt
 took as long, 38.9 to 53.7 s against 38.2 to 53.2, and read 31.4 GB instead of 31.9.
 
+A simulator of the cache with these timings, the disk's two reads at once, the cancellations
+and each batch's computing, came within 2 % of the real runs at 10, 12, 14 and 19 experts a layer.
+In it, what the engine does, guessing the next layer's 8 and a use counting half after 8 tokens,
+beat every variant tried: guessing 4, 5, 6, 7, 10 or 12, or only above a probability; half-lives of
+2 to 64 tokens, the least recently used, the most used; uses weighted by the router; more slots for
+the layers that wait most. Guessing fewer reads less, but an expert not guessed is waited for whole.
+Reading an expert's two halves on two threads brings it in 0.78 ms instead of 1.06, but the disk
+gives 1.74 GB/s instead of 2.58. What remains is computing, and where: the mixer's time passes 86 %
+into the token's, the experts' 21 %.
+
+Attention turned the whole conversation into floats every token, 5 ms after 2338 tokens. It now
+reads the halves where they are kept, with the same bits. Runs after a minute's rest each,
+`--ram 3.5`:
+
+| Engine | ms a token |
+|---|---|
+| `11ac985` | 134 133 136 139 |
+| halves read in place | 132 129 133 |
+
+Three clean pairs, 2 to 6 ms faster each; a fourth ran while the screen was locked, which slows
+everything 2.5 times. The longer the conversation, the more it saves.
+
 ## Behind colibri's server
 
 `coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated
