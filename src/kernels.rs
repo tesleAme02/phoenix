@@ -969,15 +969,87 @@ mod neon {
         }
     }
 
+    /// Quarter `Q` of two weight rows' unpacked blocks, against every activation row.
+    #[inline(always)]
+    unsafe fn pair_any<const K: u8, const Q: usize>(
+        a0: &mut [[float32x4_t; 4]],
+        a1: &mut [[float32x4_t; 4]],
+        u: [&Block; 2],
+        a: &Activations,
+        from: &std::ops::Range<usize>,
+        at: usize,
+    ) {
+        unsafe {
+            let q = u.map(|u| std::array::from_fn(|j| vld1q_s8(u.codes.as_ptr().add(64 * Q + 16 * j).cast())));
+            let s = u.map(|u| vld1q_f32(u.scales.as_ptr().add(4 * Q)));
+            let m = u.map(|u| vld1q_f32(u.mins.as_ptr().add(4 * Q)));
+            for ((a0, a1), r) in a0.iter_mut().zip(a1.iter_mut()).zip(from.clone()) {
+                let x = load(a, r * a.stride + at + 64 * Q);
+                a0[Q] = add_loaded::<K>(a0[Q], q[0], s[0], m[0], x);
+                a1[Q] = add_loaded::<K>(a1[Q], q[1], s[1], m[1], x);
+            }
+        }
+    }
+
+    /// `unpack_row` of the kind `Kind::ALL[N]`. Apart, so that its loops are compiled the same
+    /// whatever kernel calls it: the compiler vectorises some of them only when little is around.
+    #[inline(never)]
+    fn unpack_row_of<const N: usize>(row: &[u8], blocks: &mut Vec<Block>) {
+        unpack_row(const { Kind::ALL[N].1 }, row, blocks)
+    }
+
+    /// The pairs of weight rows of `rows_any`, two at a time sharing each load of the activations;
+    /// how many rows that was. Apart, so that the loops of one row stay as the compiler wrote them.
+    #[inline(never)]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn pairs_any<const N: usize>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8]) -> usize {
+        let kind = const { Kind::ALL[N].1 };
+        let (n, rb) = (from.len(), kind.row_bytes(a.cols).expect("whole blocks"));
+        let zero = [vdupq_n_f32(0.0); 4];
+        let pairs = out.len() / n / 2;
+        let (mut acc, mut two) = (vec![zero; 2 * n], [Vec::new(), Vec::new()]);
+        for (y, w) in out.chunks_exact_mut(2 * n).zip(w.chunks_exact(2 * rb)) {
+            acc.fill(zero);
+            let (a0, a1) = acc.split_at_mut(n);
+            unpack_row_of::<N>(&w[..rb], &mut two[0]);
+            unpack_row_of::<N>(&w[rb..], &mut two[1]);
+            for (b, (u0, u1)) in two[0].iter().zip(&two[1]).enumerate() {
+                // SAFETY: as in `rows_any`, for each of the two rows.
+                unsafe {
+                    if kind.has_min() {
+                        pair_any::<ANY_MIN, 0>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY_MIN, 1>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY_MIN, 2>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY_MIN, 3>(a0, a1, [u0, u1], a, &from, 256 * b);
+                    } else {
+                        pair_any::<ANY, 0>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY, 1>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY, 2>(a0, a1, [u0, u1], a, &from, 256 * b);
+                        pair_any::<ANY, 3>(a0, a1, [u0, u1], a, &from, 256 * b);
+                    }
+                }
+            }
+            for (y, acc) in y.iter_mut().zip(acc.iter()) {
+                // SAFETY: only arithmetic.
+                *y = unsafe { total(acc) };
+            }
+        }
+        2 * pairs
+    }
+
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn rows_any<const N: usize>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8]) {
         let kind = const { Kind::ALL[N].1 };
-        let n = from.len();
+        let (n, rb) = (from.len(), kind.row_bytes(a.cols).expect("whole blocks"));
         let zero = [vdupq_n_f32(0.0); 4];
+        // from two activation rows on, two weight rows at a time share each load of them
+        // SAFETY: the same slices as below.
+        let done = if n > 1 { unsafe { pairs_any::<N>(out, a, from.clone(), w) } } else { 0 };
+        let (out, w) = (&mut out[done * n..], &w[done * rb..]);
         let (mut acc, mut blocks) = (vec![zero; n], Vec::new());
-        for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).expect("whole blocks"))) {
+        for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(rb)) {
             acc.fill(zero);
-            unpack_row(kind, w, &mut blocks);
+            unpack_row_of::<N>(w, &mut blocks);
             for (b, Block { codes, scales, mins }) in blocks.iter().enumerate() {
                 for (acc, r) in acc.iter_mut().zip(from.clone()) {
                     for (i, acc) in acc.iter_mut().enumerate() {

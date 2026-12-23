@@ -494,8 +494,7 @@ fn small(kind: Kind, b: &[u8], c: &mut [u8], scales: &mut [f32], mins: &mut [f32
         Kind::Q4_1 => halves(c, &b[4..], |_, q| q),
         Kind::Q5_0 | Kind::Q5_1 => {
             let (at, less) = if kind == Kind::Q5_0 { (2, 16) } else { (4, 0) };
-            let high = u32_at(b, at);
-            halves(c, &b[at + 4..], |j, q| (q | ((high >> j & 1) as u8) << 4).wrapping_sub(less));
+            five_bits(c, &b[at..], less);
         }
         Kind::Q8_0 => c[..32].copy_from_slice(&b[2..34]),
         Kind::Iq4Nl => looked_up(c, &b[2..], &IQ4),
@@ -532,6 +531,36 @@ fn small(kind: Kind, b: &[u8], c: &mut [u8], scales: &mut [f32], mins: &mut [f32
     });
     if kind.has_min() {
         mins.fill(-f16_at(b, 2));
+    }
+}
+
+/// `halves` of five bits, less `less`: the fifth bits are the four bytes before the sixteen.
+#[inline(always)]
+fn five_bits(out: &mut [u8], b: &[u8], less: u8) {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        use std::arch::aarch64::*;
+        // each byte of the fifths eight times over, and the bit of each value in its byte
+        const SPREAD: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
+        const BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (b, out) = (&b[..20], &mut out[..32]);
+        // SAFETY: NEON is part of aarch64, and the slices above hold what is read and written.
+        unsafe {
+            let (q, high) = (vld1q_u8(b.as_ptr().add(4)), vreinterpretq_u8_u32(vdupq_n_u32(u32_at(b, 0))));
+            let fifth = |h: usize| {
+                let spread = vqtbl1q_u8(high, vld1q_u8(SPREAD.as_ptr().add(16 * h)));
+                vandq_u8(vtstq_u8(spread, vld1q_u8(BIT.as_ptr())), vdupq_n_u8(16))
+            };
+            let less = vdupq_n_u8(less);
+            vst1q_u8(out.as_mut_ptr(), vsubq_u8(vorrq_u8(vandq_u8(q, vdupq_n_u8(15)), fifth(0)), less));
+            vst1q_u8(out.as_mut_ptr().add(16), vsubq_u8(vorrq_u8(vshrq_n_u8::<4>(q), fifth(1)), less));
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let high = u32_at(b, 0);
+        halves(out, &b[4..], |j, q| (q | ((high >> j & 1) as u8) << 4).wrapping_sub(less));
     }
 }
 

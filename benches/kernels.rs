@@ -14,6 +14,7 @@ fn main() {
             Kind::Q6K,
             Kind::Q8_0,
             Kind::Q4_0,
+            Kind::Iq3Xxs,
             Kind::Iq4Xs,
             Kind::Iq3S,
             Kind::Iq2Xxs,
