@@ -2,7 +2,7 @@
 
 use crate::cache::{self, Cache};
 use crate::delta::{self, Gates, State};
-use crate::gguf::{Config, ExpertSlot, Gguf, Kind};
+use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
 use crate::kernels::{self as k, Activations};
 use crate::reader::{self, Reader};
 use crate::sys::{self, AlignedBuf};
@@ -35,6 +35,15 @@ struct Weight {
 }
 
 impl Weight {
+    /// `bytes` of the file at `offset`, read in whole blocks as direct reads want them.
+    fn read(file: &File, kind: Kind, rows: usize, offset: u64, bytes: usize) -> Result<Weight> {
+        let start = offset / ALIGN * ALIGN;
+        let at = (offset - start) as usize;
+        let size = (at + bytes).next_multiple_of(ALIGN as usize);
+        let mut buf = AlignedBuf::new(size).map_err(|e| Error::OutOfMemory(e.to_string()))?;
+        reader::read(file, start, &mut buf, at + bytes)?;
+        Ok(Weight { kind, rows, buf, at, bytes })
+    }
     fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
     }
@@ -98,13 +107,41 @@ struct Memory {
     kept: Option<(usize, Vec<State>)>,
 }
 
+/// Where the embedding's rows are.
+enum Embedding {
+    /// In the output's weights, which the model ties to them.
+    Output,
+    /// In the file: a token needs one row, and those of a large vocabulary take hundreds of MB.
+    File { file: File, kind: Kind, offset: u64, row: usize },
+}
+
+impl Embedding {
+    /// The rows of `ids` as floats, a row of `x` each. `output` holds them if the model ties them.
+    fn rows(&self, output: &Weight, ids: &[u32], x: &mut [f32]) -> Result<()> {
+        let d = x.len() / ids.len().max(1);
+        match self {
+            Embedding::Output => {
+                let row = output.bytes / output.rows;
+                for (x, &id) in x.chunks_exact_mut(d).zip(ids) {
+                    k::dequantize(output.kind, &output.data()[id as usize * row..][..row], x)?;
+                }
+                Ok(())
+            }
+            Embedding::File { file, kind, offset, row } => x.par_chunks_exact_mut(d).zip(ids).try_for_each(|(x, &id)| {
+                let w = Weight::read(file, *kind, 1, offset + id as u64 * *row as u64, *row)?;
+                k::dequantize(*kind, w.data(), x)
+            }),
+        }
+    }
+}
+
 pub struct Model {
     gguf: Arc<Gguf>,
     c: Config,
-    embed: Weight,
+    embed: Embedding,
     norm: Vec<f32>,
-    /// None: the embedding's weights
-    output: Option<Weight>,
+    /// The embedding's weights where the model ties them.
+    output: Weight,
     layers: Vec<Layer>,
     memory: Memory,
     /// None without experts.
@@ -138,20 +175,21 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
+    fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<&Tensor> {
         let t = self.gguf.tensor(name)?;
         if (t.rows, t.cols) != (rows, cols) {
             return Err(Error::Format(format!("{name} is {} x {}, not {rows} x {cols}", t.rows, t.cols)));
         }
-        self.load(t.kind, rows, t.offset, t.bytes)
+        Ok(t)
     }
-    fn load(&self, kind: Kind, rows: usize, offset: u64, bytes: usize) -> Result<Weight> {
-        let start = offset / crate::gguf::ALIGN * crate::gguf::ALIGN;
-        let at = (offset - start) as usize;
-        let size = (at + bytes).next_multiple_of(crate::gguf::ALIGN as usize);
-        let mut buf = AlignedBuf::new(size).map_err(|e| Error::OutOfMemory(e.to_string()))?;
-        reader::read(&self.file, start, &mut buf, at + bytes)?;
-        Ok(Weight { kind, rows, buf, at, bytes })
+    fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
+        let t = self.tensor(name, rows, cols)?;
+        Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)
+    }
+    /// A matrix left in the file, whose rows are read when they are needed.
+    fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {
+        let t = self.tensor(name, rows, cols)?;
+        Ok(Embedding::File { file: self.file.try_clone()?, kind: t.kind, offset: t.offset, row: t.bytes / rows })
     }
     fn floats(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
         let t = self.gguf.tensor(name)?;
@@ -160,7 +198,7 @@ impl Loader<'_> {
             return Err(Error::Format(format!("{name} is {} x {}, not {rows} x {cols}", t.rows, t.cols)));
         }
         let mut v = vec![0.0; rows * cols];
-        let (w, bytes) = (self.load(t.kind, rows, t.offset, t.bytes)?, t.bytes / t.rows);
+        let (w, bytes) = (Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?, t.bytes / t.rows);
         for (v, w) in v.chunks_exact_mut(t.cols).zip(w.data().chunks_exact(bytes)) {
             k::dequantize(t.kind, w, v)?;
         }
@@ -260,12 +298,11 @@ impl Model {
         let dense = dense_bytes(&gguf);
         let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path())? };
         let layers = (0..c.layers).map(|i| Model::layer(&l, &c, i)).collect::<Result<Vec<_>>>()?;
-        let embed = l.weight("token_embd.weight", c.vocab, d)?;
-        let norm = l.floats("output_norm.weight", 1, d)?;
-        let output = match gguf.tensor("output.weight") {
-            Ok(_) => Some(l.weight("output.weight", c.vocab, d)?),
-            Err(_) => None,
+        let (output, embed) = match gguf.tensor("output.weight") {
+            Ok(_) => (l.weight("output.weight", c.vocab, d)?, l.in_file("token_embd.weight", c.vocab, d)?),
+            Err(_) => (l.weight("token_embd.weight", c.vocab, d)?, Embedding::Output),
         };
+        let norm = l.floats("output_norm.weight", 1, d)?;
         let budget = o.ram - dense - SCRATCH;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build().map_err(|e| Error::OutOfMemory(e.to_string()))?;
         let cache = match c.experts {
@@ -426,17 +463,14 @@ impl Model {
         let x = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps);
         let mut a = Activations::default();
         a.set(&x, self.c.hidden);
-        self.output.as_ref().unwrap_or(&self.embed).mul(&a)
+        self.output.mul(&a)
     }
 
     /// Every layer over a chunk: the last one's output.
     fn layers(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
         let d = self.c.hidden;
         let mut x = vec![0.0; ids.len() * d];
-        let row = self.embed.bytes / self.embed.rows;
-        for (x, &id) in x.chunks_exact_mut(d).zip(ids) {
-            k::dequantize(self.embed.kind, &self.embed.data()[id as usize * row..][..row], x)?;
-        }
+        self.embed.rows(&self.output, ids, &mut x)?;
         let mut angles = vec![Vec::new(); ids.len()];
         for (s, a) in angles.iter_mut().enumerate() {
             k::rope_angles(pos + s, self.c.rotary, self.c.theta, a);
@@ -672,6 +706,26 @@ fn conversation_bytes(c: &Config, len: usize) -> u64 {
 }
 
 fn dense_bytes(g: &Gguf) -> u64 {
-    let page = crate::gguf::ALIGN as usize;
-    g.tensors().map(|t| (t.bytes + page).next_multiple_of(page) as u64).sum()
+    let size = |t: &Tensor| (t.bytes + ALIGN as usize).next_multiple_of(ALIGN as usize) as u64;
+    // with an output of its own, the embedding stays in the file
+    let in_file = g.tensor("output.weight").and(g.tensor("token_embd.weight")).map_or(0, size);
+    g.tensors().map(size).sum::<u64>() - in_file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_read_from_the_file_are_those_in_memory() {
+        let gguf = Gguf::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")).unwrap();
+        let (vocab, d) = (gguf.config().vocab, gguf.config().hidden);
+        let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path()).unwrap() };
+        let held = l.weight("token_embd.weight", vocab, d).unwrap();
+        let ids: Vec<u32> = (0..vocab as u32).rev().collect();
+        let (mut want, mut got) = (vec![0.0; vocab * d], vec![0.0; vocab * d]);
+        Embedding::Output.rows(&held, &ids, &mut want).unwrap();
+        l.in_file("token_embd.weight", vocab, d).unwrap().rows(&held, &ids, &mut got).unwrap();
+        assert_eq!(got, want);
+    }
 }

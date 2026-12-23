@@ -143,6 +143,40 @@ The texts are the same. Writing after the prompt stays at 7.6 tok/s: a token is 
 row, which only the IQ3_XXS step reaches, and of its 132 ms it waits 30 for the disk. Peak memory
 went from 3.63 to 3.65 GB, the reordered copy of the activations.
 
+## Writing with Qwen3.6
+
+The same prompt, then 300 tokens. A trace of `0e949b7` writing, with 14 experts a layer: of a
+token's 130 ms, 40 go in the experts, 29 waiting for the disk, 29 in linear attention, 15 in
+attention (5 of them turning the whole history into floats again) and 7.5 in the output. The disk
+read 88 % of the time, two reads at once 81 %, at 2.47 GB/s; read directly, 1.36 MB at a time, it
+gives 2.5 GB/s with two threads and no more with three or four. With 10, 12 and 14 experts a layer
+(`--ram` 3.55, 3.65 and 3.8, the same text) a token took 0.57 ms longer for each expert more it
+read, which is one read's time. So writing waits for the disk, and a faster kernel turns into
+waiting: IQ3_XXS at 35 GMAC/s instead of 26 saved 5 ms a token and added 3 of waiting.
+
+Two changes give the experts more of the memory. Each layer's slots are as big as its experts:
+layers 34, 38 and 39 have a Q6_K down projection and 1.66 MB experts, the other 37 have 1.36 MB
+ones, and every slot took 1.66. And with an output of its own, the embedding stays in the file: a
+token reads its row, 1.7 KB, where the 417 MB of the vocabulary's rows were held. 24 experts a
+layer fit in 3.8 GB instead of 14, and the least memory goes from 3.47 to 2.96 GB. A simulation of
+the cache with the traced choices, within 6 % of the reads at 10, 12 and 14, gave 23 % fewer reads
+at 24.
+
+At `--ram 3.8` the experts now take all of it, and this Mac, 8 GB with the Claude app open, has
+about 3.7 GB free. The system compressed up to 1.5 GB of the engine while it wrote, and two pairs
+of four were slower: 123 and 134 ms a token against 142, but 150 and 178 against 144 and 148.
+Before, what it compressed was the untouched embedding. With 300 MB less, `--ram 3.5`:
+
+| Engine | `--ram` | Experts a layer | ms a token | MB read a token | Peak, GB |
+|---|---|---|---|---|---|
+| `0e949b7` | 3.8 | 14 | 144 143 144 155 | 312 312 313 320 | 3.65 to 3.68 |
+| now | 3.5 | 19 | 134 133 133 143 | 275 275 275 281 | 3.52 to 3.53 |
+
+2026-12-23, pairs in both orders after a minute's rest; the last pair ran while the machine was
+slower. Every pair is 7 to 8 % faster, 6.97 to 7.50 tok/s between medians, and the texts are the
+same. The engine had 45 to 111 MB compressed while it wrote, the old one 470 to 800. The prompt
+took as long, 38.9 to 53.7 s against 38.2 to 53.2, and read 31.4 GB instead of 31.9.
+
 ## Behind colibri's server
 
 `coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated
