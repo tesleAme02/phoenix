@@ -454,6 +454,48 @@ token reads the 2.99 GB of weights at about 49 GB/s, of the M1's 60 or so. On th
 one activation row: Q4_K 96 GMAC/s, reordered 103; Q6_K 70 and 72. Splitting attention among the
 four threads would save less than 1 ms a token at 2700 positions, as it is 1.5 to 2 ms of them.
 
+### Reading, again
+
+With the screen locked, `bb1b030` took 25.7 s over the long prompt in `sample`: 68 % in the kernel
+of Q4_K and Q6_K, 14 % in the F32 and BF16 products of the embeddings for every layer (2.6 % of it
+only in transposing what each product gave), 7.5 % in attention, and 3 % in filling scratch memory
+with zeros and copying it. llama.cpp hands its products of floats with 32 rows or more to
+Accelerate, whose `cblas_sgemm` runs on the M1's matrix unit. phoenix stays on the cores, and on the
+same bits (`5c8c1d3`):
+
+1. The products of floats take two rows of the prompt against two weight rows at once, a product
+   and then a sum in each lane as `dot` makes them, with eight weight rows in the first-level cache
+   while the prompt's rows go past them.
+2. Every product of several rows writes each output in its place, instead of a copy that was then
+   transposed.
+3. The tiles of the reordered Q4_K, Q5_K and Q6_K weights make each block of eight rows ready in
+   place, and keep their sums and activation rows on each thread from one call to the next.
+
+On the kernels alone (`cargo bench --bench kernels`, 4 threads), GMAC/s:
+
+| | Before | Now |
+|---|---|---|
+| BF16, 10752 rows of 2560, by 256 rows | 47.8 | 82.0 |
+| F32, 256 rows of 2560, by 256 rows | 47.2 | 83.1 |
+| F32, 2560 rows of 256, by 256 rows | 50.3 | 65.8 |
+| Q4_K reordered, by 32 rows | 326 | 367 |
+| Q4_K reordered, by 128 rows | 374 | 392 |
+| Q6_K reordered, by 32 rows | 304 | 351 |
+| Q6_K reordered, by 128 rows | 354 | 390 |
+
+The long prompt and 300 tokens, the three engines in turn after a minute's rest, 2026-12-24 at
+17:21, the screen locked, so that only the comparison holds:
+
+| Engine | Prompt, s | Reading, tok/s | Writing, tok/s |
+|---|---|---|---|
+| phoenix before, `bb1b030` | 21.36 20.82 20.87 20.88 | 115.9 | 15.1 |
+| phoenix now, `5c8c1d3` | 19.45 18.72 18.84 19.22 | 127.6 | 14.6 to 15.1 |
+| llama.cpp | 19.86 19.78 19.85 19.79 | 122.6 | 13.0 to 13.7 |
+
+phoenix reads the prompt in 9 % less time than before and 4 % less than llama.cpp, and writes the
+same text. The peak footprint was 3.45 to 3.55 GB with either binary, from run to run. Attention
+stays as it was: it adds in f32 close to what the cores can do, where llama.cpp adds in f16.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
