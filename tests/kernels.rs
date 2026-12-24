@@ -142,6 +142,24 @@ fn matmul_close_to_float() {
 }
 
 #[test]
+fn matmul_puts_each_output_in_its_place() {
+    // 37 weight rows and 9 activation rows: neither a multiple of four, nor of a thread's share;
+    // each output is what its rows give alone
+    for (kind, w, _) in golden() {
+        let rb = kind.row_bytes(256).unwrap();
+        let w = &w.repeat(3)[..37 * rb];
+        let x = noise(9 * 256, 5);
+        let mut all = vec![0.0; 9 * 37];
+        matmul(&mut all, &activations(&x, 256), w, kind);
+        for (s, x) in x.chunks_exact(256).enumerate() {
+            let mut one = vec![0.0; 37];
+            matmul(&mut one, &activations(x, 256), w, kind);
+            assert!((0..37).all(|r| all[s * 37 + r].to_bits() == one[r].to_bits()), "{kind:?}, activation row {s}");
+        }
+    }
+}
+
+#[test]
 fn gathered_rows_are_the_same_rows() {
     let (kind, w, _) = golden().remove(8);
     let a = activations(&noise(5 * 1024, 3), 1024);
@@ -337,8 +355,8 @@ fn eights_give_the_same_bits() {
 #[test]
 fn matmul_floats_gives_the_dots() {
     // each output is `dot` of the weight row as floats and the activation row, to the bit, with
-    // one activation row as with several, rows of any width
-    for (cols, n, wr) in [(40, 1, 3), (40, 3, 70), (2560, 1, 70), (2560, 2, 33)] {
+    // one activation row as with several, rows of any width, odd numbers of both kinds of rows
+    for (cols, n, wr) in [(40, 1, 3), (40, 3, 70), (2560, 1, 70), (2560, 2, 33), (2560, 7, 70), (24, 5, 37), (8, 3, 5), (256, 64, 41)] {
         let (w, x) = (noise(wr * cols, 17), noise(n * cols, 19));
         for kind in [Kind::F32, Kind::F16, Kind::Bf16] {
             let (bytes, w): (Vec<u8>, Vec<f32>) = match kind {
