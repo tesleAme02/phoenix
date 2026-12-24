@@ -2,6 +2,7 @@
 
 use crate::cache::{self, Cache};
 use crate::delta::{self, Gates, State};
+use crate::gemma::{self, Gemma};
 use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
 use crate::kernels::{self as k, Activations};
 use crate::reader::{self, Reader};
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Positions the conversation's memory grows by.
-const KV_STEP: usize = 256;
+pub(crate) const KV_STEP: usize = 256;
 /// Prompt tokens computed at once. A longer chunk reads each expert fewer times, and needs about
 /// 100 bytes more a token for each value of the hidden state: see `scratch`.
 const CHUNK: usize = 1024;
@@ -24,9 +25,9 @@ pub(crate) const READ_THREADS: usize = 2;
 /// The memory that the system keeps for itself, unless told otherwise.
 pub const SYSTEM: u64 = 1_200_000_000;
 
-struct Weight {
-    kind: Kind,
-    rows: usize,
+pub(crate) struct Weight {
+    pub(crate) kind: Kind,
+    pub(crate) rows: usize,
     buf: AlignedBuf,
     at: usize,
     bytes: usize,
@@ -42,7 +43,7 @@ impl Weight {
         reader::read(file, start, &mut buf, at + bytes)?;
         Ok(Weight { kind, rows, buf, at, bytes })
     }
-    fn data(&self) -> &[u8] {
+    pub(crate) fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
     }
     /// y = x . self, for every row of x
@@ -106,7 +107,7 @@ struct Memory {
 }
 
 /// Where the embedding's rows are.
-enum Embedding {
+pub(crate) enum Embedding {
     /// In the output's weights, which the model ties to them.
     Output,
     /// In the file: a token needs one row, and those of a large vocabulary take hundreds of MB.
@@ -115,7 +116,7 @@ enum Embedding {
 
 impl Embedding {
     /// The rows of `ids` as floats, a row of `x` each. `output` holds them if the model ties them.
-    fn rows(&self, output: &Weight, ids: &[u32], x: &mut [f32]) -> Result<()> {
+    pub(crate) fn rows(&self, output: &Weight, ids: &[u32], x: &mut [f32]) -> Result<()> {
         let d = x.len() / ids.len().max(1);
         match self {
             Embedding::Output => {
@@ -144,6 +145,8 @@ pub struct Model {
     memory: Memory,
     /// None without experts.
     cache: Option<Cache>,
+    /// Gemma's layers, instead of `layers`.
+    gemma: Option<Gemma>,
     /// Memory for the conversation and the experts.
     budget: u64,
     context: usize,
@@ -167,29 +170,29 @@ impl Default for Options {
     }
 }
 
-struct Loader<'a> {
-    gguf: &'a Gguf,
+pub(crate) struct Loader<'a> {
+    pub(crate) gguf: &'a Gguf,
     file: File,
 }
 
 impl Loader<'_> {
-    fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<&Tensor> {
+    pub(crate) fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<&Tensor> {
         let t = self.gguf.tensor(name)?;
         if (t.rows, t.cols) != (rows, cols) {
             return Err(Error::Format(format!("{name} is {} x {}, not {rows} x {cols}", t.rows, t.cols)));
         }
         Ok(t)
     }
-    fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
+    pub(crate) fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
         let t = self.tensor(name, rows, cols)?;
         Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)
     }
     /// A matrix left in the file, whose rows are read when they are needed.
-    fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {
+    pub(crate) fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {
         let t = self.tensor(name, rows, cols)?;
         Ok(Embedding::File { file: self.file.try_clone()?, kind: t.kind, offset: t.offset, row: t.bytes / rows })
     }
-    fn floats(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
+    pub(crate) fn floats(&self, name: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
         let t = self.gguf.tensor(name)?;
         // of one row, or of rows of one: some converters write the dimensions the other way
         if (t.rows, t.cols) != (rows, cols) && (rows.min(cols) > 1 || t.rows * t.cols != rows * cols) {
@@ -212,7 +215,8 @@ impl Model {
     /// The memory below which the model does not run.
     pub fn least(gguf: &Gguf, context: usize, chunk: usize) -> u64 {
         let c = gguf.config();
-        dense_bytes(gguf) + scratch(c, chunk) + conversation_bytes(c, context.clamp(1, c.context)) + c.top_k as u64 * expert_a_layer(gguf)
+        let conversation = conversation_bytes(c, context.clamp(1, c.context), chunk);
+        dense_bytes(gguf) + scratch(c, chunk) + conversation + c.top_k as u64 * expert_a_layer(gguf)
     }
 
     /// The experts a layer that fit with the whole context, so that a long conversation cannot run
@@ -295,7 +299,10 @@ impl Model {
         Model::plan(&gguf, o)?;
         let dense = dense_bytes(&gguf);
         let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path())? };
-        let layers = (0..c.layers).map(|i| Model::layer(&l, &c, i)).collect::<Result<Vec<_>>>()?;
+        let (layers, gemma) = match c.gemma {
+            Some(_) => (Vec::new(), Some(Gemma::load(&l, &c, o.chunk)?)),
+            None => ((0..c.layers).map(|i| Model::layer(&l, &c, i)).collect::<Result<Vec<_>>>()?, None),
+        };
         let (output, embed) = match gguf.tensor("output.weight") {
             Ok(_) => (l.weight("output.weight", c.vocab, d)?, l.in_file("token_embd.weight", c.vocab, d)?),
             Err(_) => (l.weight("token_embd.weight", c.vocab, d)?, Embedding::Output),
@@ -308,7 +315,8 @@ impl Model {
             n => Some(Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0, o.chunk).min(n))),
         };
         let memory = Memory::default();
-        Ok(Model { c, embed, norm, output, layers, memory, cache, budget, context, chunk: o.chunk.max(1), pool: Arc::new(pool), gguf })
+        let chunk = o.chunk.max(1);
+        Ok(Model { c, embed, norm, output, layers, memory, cache, gemma, budget, context, chunk, pool: Arc::new(pool), gguf })
     }
 
     pub fn config(&self) -> &Config {
@@ -359,6 +367,9 @@ impl Model {
 
     /// Goes back to the first `len` tokens, or to as many of them as it can. How many those are.
     pub fn rewind(&mut self, len: usize) -> usize {
+        if let Some(g) = &mut self.gemma {
+            return g.rewind(&self.c, len);
+        }
         if !self.one_way() || self.memory.at == Some(len) {
             return len;
         }
@@ -415,8 +426,15 @@ impl Model {
         self.memory.at = None;
         let scores = self.pool.clone().install(|| {
             let mut last = None;
+            let parts = ids.len().div_ceil(chunk);
             for (i, part) in ids.chunks(chunk).enumerate() {
-                let Some(x) = self.layers(part, pos + i * chunk, stop)? else { return Ok(None) };
+                let at = pos + i * chunk;
+                let x = match self.gemma.is_some() {
+                    // the layers that keep no keys compute the rows of the scores only
+                    true => self.gemma_part(part, at, if i + 1 == parts { rows } else { 0 }, stop)?,
+                    false => self.layers(part, at, stop)?,
+                };
+                let Some(x) = x else { return Ok(None) };
                 last = Some(x);
             }
             Ok(last.map(|x| self.logits(x, rows)))
@@ -429,12 +447,16 @@ impl Model {
 
     /// Room for `len` positions and no more: the experts have the rest of the memory.
     fn reserve(&mut self, len: usize) -> Result<()> {
+        if let Some(g) = &mut self.gemma {
+            return g.reserve(&self.c, len);
+        }
         let (c, steps) = (&self.c, len.div_ceil(KV_STEP));
         let kv = |l: &Layer| if let Mixer::Attention(a) = &l.mixer { Some(a.keys.len()) } else { None };
         let held = self.layers.iter().find_map(kv).unwrap_or(steps);
         let slots = match c.experts {
             0 => 0,
-            n => ((self.budget.saturating_sub(conversation_bytes(c, len)) / expert_a_layer(&self.gguf).max(1)) as usize).clamp(1, n),
+            n => ((self.budget.saturating_sub(conversation_bytes(c, len, self.chunk)) / expert_a_layer(&self.gguf).max(1)) as usize)
+                .clamp(1, n),
         };
         let mut cache = self.cache.as_mut().filter(|cache| slots != cache.slots());
         if let Some(cache) = cache.as_mut().filter(|_| steps > held) {
@@ -458,10 +480,32 @@ impl Model {
 
     /// The scores of the last `rows` of x.
     fn logits(&self, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
-        let x = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps);
-        let mut a = Activations::default();
-        a.set(&x, self.c.hidden);
-        self.output.mul(&a)
+        let (d, softcap) = (self.c.hidden, self.c.gemma.as_ref().map_or(0.0, |g| g.softcap));
+        let x = normed(&x.split_off(x.len() - rows * d), &self.norm, self.c.eps);
+        let mut scores = match self.gemma.is_some() && self.output.kind.is_float() {
+            true => {
+                let mut y = vec![0.0; rows * self.output.rows];
+                k::matmul_floats(&mut y, &x, d, self.output.data(), self.output.kind);
+                y
+            }
+            false => {
+                let mut a = Activations::default();
+                a.set(&x, d);
+                self.output.mul(&a)
+            }
+        };
+        if softcap > 0.0 {
+            scores.par_iter_mut().with_min_len(4096).for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
+        }
+        scores
+    }
+
+    /// Gemma's layers over a part, as `layers`: the last `outputs` rows.
+    fn gemma_part(&mut self, ids: &[u32], pos: usize, outputs: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
+        let mut x = vec![0.0; ids.len() * self.c.hidden];
+        self.embed.rows(&self.output, ids, &mut x)?;
+        let Some(g) = &mut self.gemma else { unreachable!("a Gemma") };
+        g.run(&self.c, &self.output, ids, x, pos, outputs, stop)
     }
 
     /// Every layer over a chunk: the last one's output.
@@ -670,20 +714,20 @@ fn route(h: &[f32], router: &[f32], c: &Config) -> Vec<(usize, f32)> {
     top.into_iter().map(|e| (e, p[e] / sum)).collect()
 }
 
-fn normed(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn normed(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let mut h = x.to_vec();
     h.par_chunks_exact_mut(w.len()).with_min_len(8).for_each(|h| k::rms_norm(h, w, eps));
     h
 }
 
-fn add(x: &mut [f32], y: &[f32]) {
+pub(crate) fn add(x: &mut [f32], y: &[f32]) {
     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
 }
 
 /// The experts a layer that fit in `ram` beside a conversation of `len` tokens, read in chunks.
 fn room(g: &Gguf, ram: u64, len: usize, chunk: usize) -> usize {
     let c = g.config();
-    let left = ram.saturating_sub(dense_bytes(g) + scratch(c, chunk) + conversation_bytes(c, len));
+    let left = ram.saturating_sub(dense_bytes(g) + scratch(c, chunk) + conversation_bytes(c, len, chunk));
     (left / expert_a_layer(g).max(1)) as usize
 }
 
@@ -692,8 +736,15 @@ fn expert_a_layer(g: &Gguf) -> u64 {
     (0..g.config().layers).map(|l| g.layer_slot_bytes(l) as u64).sum()
 }
 
-/// Keys and values of `len` positions, in whole steps, and the other layers' memories and their copy.
-fn conversation_bytes(c: &Config, len: usize) -> u64 {
+/// Keys and values of `len` positions, in whole steps, and the other layers' memories and their copy;
+/// for Gemma, of the global layers that keep theirs, and the local layers' rings, which a longer
+/// `chunk` makes longer.
+fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
+    if let Some(g) = &c.gemma {
+        let (len, ring) = (len.next_multiple_of(KV_STEP), gemma::ring(g, chunk));
+        let kept = |l: usize| if g.local[l] { ring } else { len } * c.kv_heads * c.head_dim_of(l) * 4;
+        return (0..g.own_kv).map(kept).sum::<usize>() as u64;
+    }
     let kv = (len.next_multiple_of(KV_STEP) * c.attending() * c.kv_heads * c.head_dim * 4) as u64;
     kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
 }
@@ -716,7 +767,12 @@ fn dense_bytes(g: &Gguf) -> u64 {
     // with an output of its own, the embedding stays in the file, as Gemma's for every layer does
     let in_file = g.tensor("output.weight").and(g.tensor("token_embd.weight")).map_or(0, size);
     let per_layer = g.tensor("per_layer_token_embd.weight").map_or(0, size);
-    g.tensors().map(size).sum::<u64>() - in_file - per_layer
+    // Gemma's layers that use others' keys load none of their own
+    let c = g.config();
+    let shared = c.gemma.as_ref().map_or(c.layers, |gemma| gemma.own_kv)..c.layers;
+    let names = shared.flat_map(|l| ["attn_k", "attn_v", "attn_k_norm"].map(|t| format!("blk.{l}.{t}.weight")));
+    let unused: u64 = names.filter_map(|n| g.tensor(&n).ok().map(size)).sum();
+    g.tensors().map(size).sum::<u64>() - in_file - per_layer - unused
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ started on the CPU alone, without flash attention and with the cache of keys and
 
 For each prefix of PROMPT, from 1 token to all 9, it asks /completion for one token at temperature 0
 with the probabilities of the whole vocabulary before sampling, and keeps their logarithms: a row of
-300 little-endian f32 a prefix. The token it samples may not be a special one or a byte: the server
+512 little-endian f32 a prefix. The token it samples may not be a special one or a byte: the server
 says nothing of a token that leaves a character unfinished. That changes what it samples, not the
 probabilities before sampling.
 
@@ -42,7 +42,8 @@ LAYERS, D, HEADS, KV_HEADS, FFN, PER_LAYER, WINDOW = 6, 64, 2, 1, 128, 8, 4
 LOCAL = [True, True, True, False, True, False]
 HD_LOCAL, HD_GLOBAL, SHARED = 16, 32, 2
 
-# The vocabulary: Gemma's special tokens, the 256 bytes, letters and a few of their unions.
+# The vocabulary: Gemma's special tokens, the 256 bytes, letters, a few of their unions, and tokens that
+# fill it up to the 512 of the other families' tiny models.
 SPECIAL = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "<|tool>", "<tool|>", "<|think|>", "<|turn>", "<turn|>"]
 ADDED = ["<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", '<|"|>', "<|channel>", "<channel|>"]
 LETTERS = ["\u2581", "\n", "\n\n", "a", "e", "h", "l", "o", "t"]
@@ -50,8 +51,10 @@ MERGES = [("\u2581", "t"), ("h", "e"), ("\u2581t", "he"), ("l", "l"), ("l", "o")
           ("\u2581a", "t"), ("\u2581", "h"), ("\u2581h", "e"), ("\u2581he", "llo"), ("e", "a"), ("t", "e"), ("\u2581t", "e"),
           ("\u2581te", "a"), ("e", "l"), ("o", "o")]
 TOKENS = SPECIAL + ADDED + [f"<0x{b:02X}>" for b in range(256)] + LETTERS + [a + b for a, b in MERGES]
-TYPES = [3] * len(SPECIAL) + [4] * len(ADDED) + [6] * 256 + [1] * (len(LETTERS) + len(MERGES))
-assert len(TOKENS) == 300 and len(set(TOKENS)) == 300
+TOKENS += [f"<unused{i}>" for i in range(512 - len(TOKENS))]
+TYPES = [3] * len(SPECIAL) + [4] * len(ADDED) + [6] * 256 + [1] * (512 - len(SPECIAL) - len(ADDED) - 256)
+VOCAB = len(TOKENS)
+assert VOCAB == 512 and len(set(TOKENS)) == VOCAB
 
 
 def gguf():
@@ -78,8 +81,8 @@ def gguf():
     def matrix(name, cols, rows, kind=f32):
         kind(name, [cols, rows], normal(cols * rows, cols ** -0.5))
 
-    f32("token_embd.weight", [D, 300], normal(D * 300, 1 / 8))
-    f32("per_layer_token_embd.weight", [PER_LAYER * LAYERS, 300], normal(PER_LAYER * LAYERS * 300, 1.0))
+    f32("token_embd.weight", [D, VOCAB], normal(D * VOCAB, 1 / 8))
+    f32("per_layer_token_embd.weight", [PER_LAYER * LAYERS, VOCAB], normal(PER_LAYER * LAYERS * VOCAB, 1.0))
     matrix("per_layer_model_proj.weight", D, PER_LAYER * LAYERS, bf16)
     f32("per_layer_proj_norm.weight", [PER_LAYER], around(PER_LAYER, 1.0))
     f32("rope_freqs.weight", [HD_GLOBAL // 2], [1.0] * 4 + [1e30] * (HD_GLOBAL // 2 - 4))
@@ -225,15 +228,15 @@ def tokens(gguf):
 def logits(server="http://127.0.0.1:8019"):
     rows = []
     for n in range(1, len(PROMPT) + 1):
-        body = {"prompt": PROMPT[:n], "n_predict": 1, "n_probs": 300, "post_sampling_probs": False, "temperature": 0,
+        body = {"prompt": PROMPT[:n], "n_predict": 1, "n_probs": VOCAB, "post_sampling_probs": False, "temperature": 0,
                 "cache_prompt": False, "logit_bias": [[i, False] for i in range(TOKENS.index("\u2581"))]}
         req = urllib.request.Request(server + "/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
         answer = json.load(urllib.request.urlopen(req))
         assert answer["tokens_evaluated"] == n, answer["tokens_evaluated"]
         top = answer["completion_probabilities"][0]["top_logprobs"]
         row = {t["id"]: t["logprob"] for t in top}
-        assert sorted(row) == list(range(300)), len(row)
-        rows.append(struct.pack("<300f", *(row[i] for i in range(300))))
+        assert sorted(row) == list(range(VOCAB)), len(row)
+        rows.append(struct.pack(f"<{VOCAB}f", *(row[i] for i in range(VOCAB))))
     (HERE / "gemma4.logits").write_bytes(b"".join(rows))
 
 

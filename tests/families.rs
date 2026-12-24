@@ -1,4 +1,4 @@
-//! A tiny model of each family, against what colibri's C engine gives for it.
+//! A tiny model of each family, against what colibri's C engine gives for it, or llama.cpp for Gemma 4.
 use phoenix::engine::{Control, Engine, Request, Sink};
 use phoenix::import::import;
 use phoenix::model::{Model, Options};
@@ -7,7 +7,7 @@ use phoenix::text::Text;
 use std::path::{Path, PathBuf};
 
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
-const FAMILIES: [&str; 3] = ["qwen3", "qwen35moe", "qwen35"];
+const FAMILIES: [&str; 4] = ["qwen3", "qwen35moe", "qwen35", "gemma4"];
 
 struct Dir(PathBuf);
 impl Drop for Dir {
@@ -51,6 +51,30 @@ fn the_same_as_the_c_engine() {
             got = go(&mut m, &[likeliest(want)], PROMPT.len() + i);
         }
         assert!(agree >= 36, "{arch}: {agree} of 40 tokens");
+    }
+}
+
+/// The log-probabilities of llama.cpp b13660 after each prefix of a prompt longer than the window
+/// (tests/families/gemma4.py), as near as it leaves them: on the CPU it rounds GELU to f16, the
+/// activations of BF16 weights to bf16, and in the attention the queries and the weights to f16,
+/// which the M1 adds up in f16 too. They differed by 0.013 after one token, which attends to itself
+/// only, and by 0.057 at most; a window one longer, rotating every pair of the global heads, the
+/// usual scale of attention or the per-layer table unscaled made it 1.2 to 24.
+#[test]
+fn gemma4_the_same_as_llama_cpp() {
+    const PROMPT: [u32; 9] = [2, 3, 11, 29, 7, 41, 19, 23, 5];
+    let want = std::fs::read(file("gemma4.logits")).unwrap();
+    let want: Vec<f32> = want.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let mut m = load(&imported("gemma4", "llama"), 1024);
+    let got = m.forward_each(&PROMPT, 0, &mut || false).unwrap().unwrap();
+    assert_eq!(got.len(), want.len());
+    for (i, (got, want)) in got.chunks(512).zip(want.chunks(512)).enumerate() {
+        let most = got.iter().fold(f32::MIN, |m, &v| m.max(v));
+        let sum: f32 = got.iter().map(|v| (v - most).exp()).sum();
+        let got: Vec<f32> = got.iter().map(|v| v - most - sum.ln()).collect();
+        let d = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(d < 0.1, "after {} tokens: {d}", i + 1);
+        assert_eq!(likeliest(&got), likeliest(want), "after {} tokens", i + 1);
     }
 }
 

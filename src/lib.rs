@@ -6,6 +6,7 @@ pub mod draft;
 pub mod engine;
 pub mod error;
 pub mod formats;
+mod gemma;
 pub mod gguf;
 pub mod http;
 pub mod import;

@@ -1,0 +1,335 @@
+//! Gemma 4's layers, as llama.cpp b13660 computes them (src/models/gemma4.cpp). Most attend to the
+//! last positions only, and keep those in a ring; a few attend to all of them. The last layers keep
+//! no keys of their own and use those of the last layer of their kind that does, so they compute
+//! only the rows whose scores are asked for. Each token has an embedding of its own for every
+//! layer, which the layer's output takes in, and the scores are capped.
+
+use crate::gguf::Config;
+use crate::kernels::{self as k, Activations};
+use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
+use crate::sys::AlignedBuf;
+use crate::{Error, Result};
+use half::f16;
+use half::slice::HalfFloatSliceExt;
+use rayon::prelude::*;
+use std::sync::OnceLock;
+
+struct Layer {
+    norm: Vec<f32>,
+    q: Weight,
+    /// The keys, and the values if they are not the keys; none in a layer that uses another's.
+    kv: Option<(Weight, Option<Weight>)>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    out: Weight,
+    post_attention: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    gate: Weight,
+    up: Weight,
+    down: Weight,
+    post_ffw: Vec<f32>,
+    /// The layer's own embedding goes in through these.
+    inp_gate: Weight,
+    proj: Weight,
+    post_norm: Vec<f32>,
+    scale: f32,
+    /// f16 [position][kv head][head_dim]: blocks of KV_STEP positions in a global layer, one ring of
+    /// positions in a local one.
+    keys: Vec<AlignedBuf>,
+    values: Vec<AlignedBuf>,
+}
+
+pub(crate) struct Gemma {
+    layers: Vec<Layer>,
+    /// Each token's embeddings for every layer, a row a token, left in the file.
+    per_layer: Embedding,
+    model_proj: Weight,
+    /// per_layer_proj_norm / sqrt(2)
+    proj_norm: Vec<f32>,
+    /// How much slower each pair of a global head turns.
+    rope_freqs: Vec<f32>,
+    /// The positions a local layer keeps.
+    ring: usize,
+    /// The oldest position that the rings still hold.
+    low: usize,
+}
+
+/// The positions a local layer keeps: its window and a part of the prompt, and some more to go back.
+pub(crate) fn ring(g: &crate::gguf::Gemma, chunk: usize) -> usize {
+    g.window + chunk.max(1) + KV_STEP
+}
+
+/// Where position `t` is in a layer's keys and values, a position `kv` halves: its buffer, and where
+/// in it. A local layer has one ring of `ring` positions.
+fn place(ring: usize, local: bool, t: usize, kv: usize) -> (usize, usize) {
+    match local {
+        true => (0, t % ring * kv),
+        false => (t / KV_STEP, t % KV_STEP * kv),
+    }
+}
+
+/// The halves `part` of every position in `positions`, wherever a layer keeps them.
+fn head(
+    bufs: &[AlignedBuf],
+    ring: usize,
+    local: bool,
+    kv: usize,
+    part: std::ops::Range<usize>,
+    positions: std::ops::Range<usize>,
+) -> Vec<&[f16]> {
+    positions
+        .map(|t| {
+            let (b, at) = place(ring, local, t, kv);
+            &bufs[b].halves()[at..][part.clone()]
+        })
+        .collect()
+}
+
+/// Rows of `cols` floats, and the same rows as int8 once a weight that is not of floats wants them.
+struct Input<'a> {
+    x: &'a [f32],
+    cols: usize,
+    a: OnceLock<Activations>,
+}
+
+impl<'a> Input<'a> {
+    fn new(x: &'a [f32], cols: usize) -> Input<'a> {
+        Input { x, cols, a: OnceLock::new() }
+    }
+    /// y = x . w, for every row of x
+    fn mul(&self, w: &Weight) -> Vec<f32> {
+        let mut y = vec![0.0; self.x.len() / self.cols * w.rows];
+        if w.kind.is_float() {
+            k::matmul_floats(&mut y, self.x, self.cols, w.data(), w.kind);
+        } else {
+            let a = self.a.get_or_init(|| {
+                let mut a = Activations::default();
+                a.set(self.x, self.cols);
+                a
+            });
+            k::matmul(&mut y, a, w.data(), w.kind);
+        }
+        y
+    }
+}
+
+impl Gemma {
+    pub(crate) fn load(l: &Loader, c: &Config, chunk: usize) -> Result<Gemma> {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let (d, p) = (c.hidden, g.per_layer);
+        let some = |name: &str| l.gguf.tensor(name).is_ok();
+        let layer = |i: usize| -> Result<Layer> {
+            let n = |s: &str| format!("blk.{i}.{s}.weight");
+            let (hd, own) = (c.head_dim_of(i), i < g.own_kv);
+            let (heads, kv) = (c.heads * hd, c.kv_heads * hd);
+            let keys = match own {
+                false => None,
+                true => Some((l.weight(&n("attn_k"), kv, d)?, some(&n("attn_v")).then(|| l.weight(&n("attn_v"), kv, d)).transpose()?)),
+            };
+            // as wide as the file says, which may differ between layers
+            let ffn = l.gguf.tensor(&n("ffn_gate"))?.rows;
+            Ok(Layer {
+                norm: l.floats(&n("attn_norm"), 1, d)?,
+                q: l.weight(&n("attn_q"), heads, d)?,
+                kv: keys,
+                q_norm: l.floats(&n("attn_q_norm"), 1, hd)?,
+                k_norm: if own { l.floats(&n("attn_k_norm"), 1, hd)? } else { Vec::new() },
+                out: l.weight(&n("attn_output"), d, heads)?,
+                post_attention: l.floats(&n("post_attention_norm"), 1, d)?,
+                ffn_norm: l.floats(&n("ffn_norm"), 1, d)?,
+                gate: l.weight(&n("ffn_gate"), ffn, d)?,
+                up: l.weight(&n("ffn_up"), ffn, d)?,
+                down: l.weight(&n("ffn_down"), d, ffn)?,
+                post_ffw: l.floats(&n("post_ffw_norm"), 1, d)?,
+                inp_gate: l.weight(&n("inp_gate"), p, d)?,
+                proj: l.weight(&n("proj"), d, p)?,
+                post_norm: l.floats(&n("post_norm"), 1, d)?,
+                scale: if some(&n("layer_output_scale")) { l.floats(&n("layer_output_scale"), 1, 1)?[0] } else { 1.0 },
+                keys: Vec::new(),
+                values: Vec::new(),
+            })
+        };
+        let layers = (0..c.layers).map(layer).collect::<Result<Vec<_>>>()?;
+        let mut proj_norm = l.floats("per_layer_proj_norm.weight", 1, p)?;
+        proj_norm.iter_mut().for_each(|w| *w *= 1.0 / 2f32.sqrt());
+        let rope_freqs = if some("rope_freqs.weight") { l.floats("rope_freqs.weight", 1, c.rotary / 2)? } else { Vec::new() };
+        Ok(Gemma {
+            layers,
+            per_layer: l.in_file("per_layer_token_embd.weight", c.vocab, c.layers * p)?,
+            model_proj: l.weight("per_layer_model_proj.weight", c.layers * p, d)?,
+            proj_norm,
+            rope_freqs,
+            ring: ring(g, chunk),
+            low: 0,
+        })
+    }
+
+    /// Room for `len` positions in the global layers; the local ones have their rings.
+    pub(crate) fn reserve(&mut self, c: &Config, len: usize) -> Result<()> {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let steps = len.div_ceil(KV_STEP);
+        for (i, layer) in self.layers.iter_mut().enumerate().take(g.own_kv) {
+            let position = c.kv_heads * c.head_dim_of(i) * 2;
+            let (blocks, bytes) = if g.local[i] { (1, self.ring * position) } else { (steps, KV_STEP * position) };
+            for b in [&mut layer.keys, &mut layer.values] {
+                b.truncate(blocks);
+                while b.len() < blocks {
+                    b.push(AlignedBuf::new(bytes).map_err(|e| Error::OutOfMemory(format!("the conversation: {e}")))?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes back to the first `len` positions if the rings still hold the window before them; to
+    /// the start if not. Where it went.
+    pub(crate) fn rewind(&mut self, c: &Config, len: usize) -> usize {
+        let window = c.gemma.as_ref().expect("a Gemma").window;
+        if len.saturating_sub(window - 1) >= self.low {
+            return len;
+        }
+        self.low = 0;
+        0
+    }
+
+    /// The layers over a part of a conversation: `ids` after `pos` tokens, with `x` their rows of
+    /// the embedding; `output` holds it, for `Embedding::rows`. What the last layer gives for the
+    /// last `outputs` rows, or None if `stop` said so.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &mut self,
+        c: &Config,
+        output: &Weight,
+        ids: &[u32],
+        mut x: Vec<f32>,
+        pos: usize,
+        outputs: usize,
+        stop: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<Option<Vec<f32>>> {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let (d, p, rows, all) = (c.hidden, g.per_layer, ids.len(), c.layers * g.per_layer);
+        if pos.saturating_sub(g.window - 1) < self.low {
+            return Err(Error::Format(format!("the local layers no longer hold the positions before {pos}")));
+        }
+        // the part's keys must not overwrite those that its first row attends to
+        if rows > self.ring - g.window + 1 {
+            return Err(Error::Format(format!("{rows} tokens at once do not fit beside the local layers' window")));
+        }
+        self.low = self.low.max((pos + rows).saturating_sub(self.ring));
+        let scale = (d as f32).sqrt();
+        x.par_iter_mut().for_each(|v| *v *= scale);
+
+        // each layer's own embedding of each row: the table's, and x's projected
+        let mut ple = vec![0.0; rows * all];
+        self.per_layer.rows(output, ids, &mut ple)?;
+        let table = (p as f32).sqrt() / 2f32.sqrt();
+        let s = 1.0 / (d as f32).sqrt();
+        let mut projected = Input::new(&x, d).mul(&self.model_proj);
+        projected.par_chunks_exact_mut(p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
+        ple.par_iter_mut().zip(&projected).for_each(|(e, q)| *e = q + *e * table);
+        drop(projected);
+
+        // the angles of each row's position, in the local layers and in the global ones
+        let angles = |local: bool| -> Vec<Vec<(f32, f32)>> {
+            (pos..pos + rows)
+                .map(|t| {
+                    let mut a = Vec::new();
+                    match local {
+                        true => k::rope_angles_with(t, g.head_dim_local, g.theta_local, &[], &mut a),
+                        false => k::rope_angles_with(t, c.rotary, c.theta, &self.rope_freqs, &mut a),
+                    }
+                    a
+                })
+                .collect()
+        };
+        let (local_angles, global_angles) = (angles(true), angles(false));
+
+        // x's rows are the last of the part from here on, all but in the layers that keep no keys
+        let (mut first, ring) = (0, self.ring);
+        for l in 0..c.layers {
+            if stop() {
+                return Ok(None);
+            }
+            if l == g.own_kv {
+                if outputs == 0 {
+                    return Ok(Some(Vec::new()));
+                }
+                first = rows - outputs.min(rows);
+                x.drain(..first * d);
+            }
+            let (hd, local, n) = (c.head_dim_of(l), g.local[l], rows - first);
+            let angles = if local { &local_angles[first..] } else { &global_angles[first..] };
+            let layer = &mut self.layers[l];
+            let h = normed(&x, &layer.norm, c.eps);
+            let input = Input::new(&h, d);
+            let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
+                m.par_chunks_exact_mut(per_row * hd).with_min_len(16).zip(angles).for_each(|(m, angles)| {
+                    for h in m.chunks_exact_mut(hd) {
+                        k::rms_norm(h, norm, c.eps);
+                        k::rope(h, angles);
+                    }
+                })
+            };
+            let mut q = input.mul(&layer.q);
+            heads(&mut q, c.heads, &layer.q_norm);
+            if let Some((wk, wv)) = &layer.kv {
+                let mut key = input.mul(wk);
+                // the keys' projection, before their norm and turn, if there are no values
+                let mut value = wv.as_ref().map_or_else(|| key.clone(), |w| input.mul(w));
+                heads(&mut key, c.kv_heads, &layer.k_norm);
+                let ones = vec![1.0; hd];
+                value.par_chunks_exact_mut(hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
+                let kv = c.kv_heads * hd;
+                for s in 0..n {
+                    let (b, at) = place(ring, local, pos + first + s, kv);
+                    layer.keys[b].halves_mut()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
+                    layer.values[b].halves_mut()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
+                }
+            }
+            let attended = self.attend(c, l, &q, pos + first, n);
+            let layer = &self.layers[l];
+            let o = Input::new(&attended, c.heads * hd).mul(&layer.out);
+            add(&mut x, &normed(&o, &layer.post_attention, c.eps));
+
+            let f = normed(&x, &layer.ffn_norm, c.eps);
+            let input = Input::new(&f, d);
+            let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
+            inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
+            let y = Input::new(&inner, layer.gate.rows).mul(&layer.down);
+            add(&mut x, &normed(&y, &layer.post_ffw, c.eps));
+
+            let mut e = Input::new(&x, d).mul(&layer.inp_gate);
+            e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
+                k::gelu(e);
+                e.iter_mut().zip(&ple[(first + s) * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
+            });
+            let y = Input::new(&e, p).mul(&layer.proj);
+            add(&mut x, &normed(&y, &layer.post_norm, c.eps));
+            x.par_iter_mut().for_each(|v| *v *= layer.scale);
+        }
+        Ok(Some(x))
+    }
+
+    /// Layer `l`'s queries `q`, of the `n` positions from `first`, over the keys and values that it
+    /// uses: its own, or another's. The scale is 1: the norms of queries and keys do its work.
+    fn attend(&self, c: &Config, l: usize, q: &[f32], first: usize, n: usize) -> Vec<f32> {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let (hd, local, src) = (c.head_dim_of(l), g.local[l], &self.layers[c.kv_source(l)]);
+        let (kv_heads, share, kv) = (c.kv_heads, c.heads / c.kv_heads, c.kv_heads * hd);
+        // a local layer sees its window: the 511 positions before, and its own
+        let lo = if local { (first + 1).saturating_sub(g.window) } else { 0 };
+        let view = |bufs, h| head(bufs, self.ring, local, kv, h * hd..h * hd + hd, lo..first + n);
+        let keys: Vec<_> = (0..kv_heads).map(|h| view(&src.keys, h)).collect();
+        let values: Vec<_> = (0..kv_heads).map(|h| view(&src.values, h)).collect();
+        let mut out = vec![0.0; q.len()];
+        out.par_chunks_exact_mut(share * hd).zip(q.par_chunks_exact(share * hd)).enumerate().for_each(|(i, (out, q))| {
+            let (s, h) = (i / kv_heads, i % kv_heads);
+            let t = first + s;
+            let from = if local { (t + 1).saturating_sub(g.window).max(lo) } else { 0 };
+            let (ks, vs) = (&keys[h][from - lo..t + 1 - lo], &values[h][from - lo..t + 1 - lo]);
+            let per = if n > 1 { share } else { 4 };
+            out.par_chunks_mut(per * hd).zip(q.par_chunks(per * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, 1.0));
+        });
+        out
+    }
+}
