@@ -78,10 +78,51 @@ impl Stops {
 }
 
 const THINK: [&str; 2] = ["<think>", "</think>"];
+const GEMMA_CALL: [&str; 2] = ["<|tool_call>", "<tool_call|>"];
 
-/// Takes apart what the model thinks aloud, between `<think>` and `</think>`, and its answer.
+/// How a family writes its thoughts and its calls to tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    /// Between `<think>` and `</think>`, and `<tool_call>`: Qwen's.
+    #[default]
+    Qwen,
+    /// In `<|channel>thought` up to `<channel|>`, and `<|tool_call>call:NAME{...}<tool_call|>`:
+    /// Gemma 4's.
+    Gemma,
+}
+
+impl Dialect {
+    /// Gemma's if the chat template writes calls as Gemma 4 does, which is how llama.cpp tells.
+    pub fn of(template: &str) -> Dialect {
+        if template.contains("<|tool_call>call:") { Dialect::Gemma } else { Dialect::Qwen }
+    }
+    fn open(self) -> &'static str {
+        match self {
+            Dialect::Qwen => THINK[0],
+            Dialect::Gemma => "<|channel>thought",
+        }
+    }
+    /// What ends the thoughts. Gemma may call a tool without closing them: the call stays.
+    fn closes(self) -> &'static [&'static str] {
+        match self {
+            Dialect::Qwen => &THINK[1..],
+            Dialect::Gemma => &["<channel|>", GEMMA_CALL[0]],
+        }
+    }
+    /// Where a call may start.
+    fn marks(self) -> &'static [&'static str] {
+        match self {
+            Dialect::Qwen => &MARKS,
+            Dialect::Gemma => &GEMMA_CALL[..1],
+        }
+    }
+}
+
+/// Takes apart what the model thinks aloud, between `<think>` and `</think>` or as its dialect
+/// marks it, and its answer.
 #[derive(Default)]
 pub struct Thinking {
+    dialect: Dialect,
     inside: bool,
     /// Something other than space was said: a `<think>` after it is only text.
     begun: bool,
@@ -92,8 +133,10 @@ pub struct Thinking {
 
 impl Thinking {
     /// For the answer to `prompt`, which may open the thoughts itself.
-    pub fn after(prompt: &str) -> Thinking {
-        Thinking { inside: prompt.trim_end().ends_with(THINK[0]), ..Default::default() }
+    pub fn after(prompt: &str, dialect: Dialect) -> Thinking {
+        let inside = prompt.trim_end().ends_with(dialect.open());
+        // Gemma's thoughts start on the line after the channel's name
+        Thinking { dialect, inside, leaving: inside && dialect == Dialect::Gemma, ..Default::default() }
     }
     /// The new thoughts, and the new text.
     pub fn feed(&mut self, text: &str) -> (String, String) {
@@ -105,17 +148,19 @@ impl Thinking {
                 self.pending.drain(..self.pending.len() - rest);
                 self.leaving = self.pending.is_empty();
             }
-            let mark = THINK[self.inside as usize];
-            let (upto, found) = match self.pending.find(mark) {
+            let open = [self.dialect.open()];
+            let marks = if self.inside { self.dialect.closes() } else { &open[..] };
+            let first = marks.iter().filter_map(|&m| Some((self.pending.find(m)?, m))).min_by_key(|f| f.0);
+            let (upto, found) = match first {
                 // the thoughts only open at the start
-                Some(at) if self.inside || !self.begun && self.pending[..at].trim().is_empty() => (at, true),
+                Some((at, m)) if self.inside || !self.begun && self.pending[..at].trim().is_empty() => (at, Some(m)),
                 _ if self.inside || !self.begun => {
-                    let upto = self.pending.len() - may_start(&self.pending, &[mark]);
+                    let upto = self.pending.len() - may_start(&self.pending, marks);
                     // blank so far: thoughts may follow
                     let blank = !self.inside && self.pending[..upto].trim().is_empty();
-                    (if blank { 0 } else { upto }, false)
+                    (if blank { 0 } else { upto }, None)
                 }
-                _ => (self.pending.len(), false),
+                _ => (self.pending.len(), None),
             };
             let part: String = self.pending.drain(..upto).collect();
             if self.inside {
@@ -123,16 +168,16 @@ impl Thinking {
             } else {
                 self.begun |= !part.trim().is_empty();
                 // the space before the thoughts is dropped with them
-                if !found {
+                if found.is_none() {
                     answer += &part;
                 }
             }
-            if !found {
-                return (thoughts, answer);
+            let Some(mark) = found else { return (thoughts, answer) };
+            if mark != GEMMA_CALL[0] {
+                self.pending.drain(..mark.len());
             }
-            self.pending.drain(..mark.len());
             self.begun |= self.inside;
-            self.leaving = self.inside;
+            self.leaving = self.inside || self.dialect == Dialect::Gemma;
             self.inside = !self.inside;
         }
     }
@@ -153,27 +198,34 @@ const MARKS: [&str; 2] = ["<tool_call>", "<function="];
 /// Shows the text up to where a call may start, and holds the rest until it can be read whole.
 #[derive(Default)]
 pub struct ToolText {
+    dialect: Dialect,
     all: String,
     shown: usize,
     held: bool,
 }
 
 impl ToolText {
+    pub fn new(dialect: Dialect) -> ToolText {
+        ToolText { dialect, ..Default::default() }
+    }
     pub fn feed(&mut self, text: &str) -> String {
         self.all.push_str(text);
         if self.held {
             return String::new();
         }
-        let rest = &self.all[self.shown..];
-        let mark = MARKS.iter().filter_map(|m| rest.find(m)).min();
+        let (rest, marks) = (&self.all[self.shown..], self.dialect.marks());
+        let mark = marks.iter().filter_map(|m| rest.find(m)).min();
         self.held = mark.is_some();
-        let show = rest[..mark.unwrap_or(rest.len() - may_start(rest, &MARKS))].to_string();
+        let show = rest[..mark.unwrap_or(rest.len() - may_start(rest, marks))].to_string();
         self.shown += show.len();
         show
     }
     /// The text not shown yet, without the calls, and the calls.
     pub fn finish(self, tools: &[Json]) -> (String, Vec<Call>) {
-        let (text, calls) = calls(&self.all, tools);
+        let (text, calls) = match self.dialect {
+            Dialect::Qwen => calls(&self.all, tools),
+            Dialect::Gemma => gemma_calls(&self.all, tools),
+        };
         (text[self.shown.min(text.len())..].to_string(), calls)
     }
 }
@@ -302,6 +354,13 @@ fn call(name: &str, body: &str, tools: &[Json]) -> Result<Call, String> {
             return Err(format!("{key} is there twice"));
         }
     }
+    required(&tool, &mut arguments)?;
+    Ok(Call { name: name.into(), arguments })
+}
+
+/// Whether `arguments` has what `tool` requires.
+fn required(tool: &Json, arguments: &mut Map<String, Json>) -> Result<(), String> {
+    let schema = &tool["parameters"];
     for key in schema["required"].as_array().into_iter().flatten().filter_map(Json::as_str) {
         if !arguments.contains_key(key) {
             // strict schemas require every parameter, and those that are optional may be null
@@ -312,7 +371,181 @@ fn call(name: &str, body: &str, tools: &[Json]) -> Result<Call, String> {
             arguments.insert(key.into(), Json::Null);
         }
     }
-    Ok(Call { name: name.into(), arguments })
+    Ok(())
+}
+
+/// `<|tool_call>call:NAME{key:value,...}<tool_call|>`, as Gemma 4 writes them: the text without
+/// them, and the calls. What is not a call to one of `tools` stays in the text; no tools, and any
+/// name will do.
+pub fn gemma_calls(reply: &str, tools: &[Json]) -> (String, Vec<Call>) {
+    let (mut text, mut calls, mut end, mut from) = (String::new(), Vec::new(), 0, 0);
+    while let Some(start) = reply[from..].find(GEMMA_CALL[0]).map(|i| from + i) {
+        let body = start + GEMMA_CALL[0].len();
+        match gemma_call(&reply[body..], tools) {
+            Ok((call, len)) => {
+                calls.push(call);
+                text.push_str(&reply[end..start]);
+                (end, from) = (body + len, body + len);
+            }
+            Err(why) => {
+                eprintln!("phoenix: a call is left in the text: {why}");
+                from = body;
+            }
+        }
+    }
+    text.push_str(&reply[end..]);
+    (text, calls)
+}
+
+/// The call that `text` starts with, after its mark, and how long it is with its end.
+fn gemma_call(text: &str, tools: &[Json]) -> Result<(Call, usize), String> {
+    let rest = text.strip_prefix("call:").ok_or("it is not a call")?;
+    let name = &rest[..rest.find('{').ok_or("it has no arguments")?];
+    if name.is_empty() {
+        return Err("it has no name".into());
+    }
+    let tool = declared(name, tools)?;
+    let mut dsl = Dsl { text: &rest[name.len()..], at: 0, depth: 0 };
+    let Json::Object(mut arguments) = dsl.value()? else { return Err("its arguments are not an object".into()) };
+    let len = "call:".len() + name.len() + dsl.at;
+    if !text[len..].starts_with(GEMMA_CALL[1]) {
+        return Err("it does not end".into());
+    }
+    required(&tool, &mut arguments)?;
+    Ok((Call { name: name.into(), arguments }, len + GEMMA_CALL[1].len()))
+}
+
+/// Gemma 4's notation for the arguments of calls, as llama.cpp reads it (common/parsers/gemma4.cpp):
+/// JSON, with strings between `<|"|>` and the keys of objects bare, or quoted in any of three ways.
+struct Dsl<'a> {
+    text: &'a str,
+    at: usize,
+    depth: usize,
+}
+
+const QUOTE: &str = "<|\"|>";
+
+impl Dsl<'_> {
+    fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        let found = self.rest().starts_with(s);
+        self.at += if found { s.len() } else { 0 };
+        found
+    }
+    fn space(&mut self) {
+        self.at = self.text.len() - self.rest().trim_start().len();
+    }
+    /// What there is up to `end`, which is passed.
+    fn until(&mut self, end: &str) -> Result<String, String> {
+        let at = self.rest().find(end).ok_or("a string does not end")?;
+        let s = self.rest()[..at].to_string();
+        self.at += at + end.len();
+        Ok(s)
+    }
+    fn value(&mut self) -> Result<Json, String> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err("it is nested too deep".into());
+        }
+        let v = if self.eat(QUOTE) {
+            Json::String(self.until(QUOTE)?)
+        } else if self.eat("{") {
+            self.object()?
+        } else if self.eat("[") {
+            self.array()?
+        } else if let Some(v) =
+            [("true", Json::Bool(true)), ("false", Json::Bool(false)), ("null", Json::Null)].into_iter().find(|w| self.eat(w.0))
+        {
+            v.1
+        } else {
+            self.number()?
+        };
+        self.depth -= 1;
+        Ok(v)
+    }
+    /// After its `{`.
+    fn object(&mut self) -> Result<Json, String> {
+        let mut members = Map::new();
+        self.space();
+        if self.eat("}") {
+            return Ok(Json::Object(members));
+        }
+        loop {
+            let key = self.key()?;
+            self.space();
+            members.insert(key, self.value()?);
+            if !self.eat(",") {
+                break;
+            }
+            self.space();
+        }
+        self.space();
+        if !self.eat("}") {
+            return Err("an object does not end".into());
+        }
+        Ok(Json::Object(members))
+    }
+    /// A key and its `:`.
+    fn key(&mut self) -> Result<String, String> {
+        let key = if self.eat(QUOTE) {
+            self.until(QUOTE)?
+        } else if let Some(q) = ["\"", "'"].into_iter().find(|q| self.eat(q)) {
+            Some(self.until(q)?).filter(|k| !k.is_empty()).ok_or("an empty key")?
+        } else {
+            let len = self.rest().find([':', '}']).unwrap_or(self.rest().len());
+            let key = self.rest()[..len].to_string();
+            self.at += len;
+            Some(key).filter(|k| !k.is_empty()).ok_or("an empty key")?
+        };
+        if !self.eat(":") {
+            return Err(format!("{key} has no value"));
+        }
+        Ok(key)
+    }
+    /// After its `[`.
+    fn array(&mut self) -> Result<Json, String> {
+        let mut items = Vec::new();
+        self.space();
+        if self.eat("]") {
+            return Ok(Json::Array(items));
+        }
+        loop {
+            items.push(self.value()?);
+            if !self.eat(",") {
+                break;
+            }
+            self.space();
+        }
+        self.space();
+        if !self.eat("]") {
+            return Err("a list does not end".into());
+        }
+        Ok(Json::Array(items))
+    }
+    /// As JSON writes them.
+    fn number(&mut self) -> Result<Json, String> {
+        let b = self.rest().as_bytes();
+        let digits = |mut i: usize| {
+            let from = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            (i > from).then_some(i)
+        };
+        let mut i = usize::from(b.first() == Some(&b'-'));
+        i = if b.get(i) == Some(&b'0') { i + 1 } else { digits(i).ok_or("a value is none")? };
+        if b.get(i) == Some(&b'.') {
+            i = digits(i + 1).ok_or("a number does not end")?;
+        }
+        if matches!(b.get(i), Some(b'e' | b'E')) {
+            i = digits(i + 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')))).ok_or("a number does not end")?;
+        }
+        let n = serde_json::from_str(&self.rest()[..i]).map_err(|e| e.to_string())?;
+        self.at += i;
+        Ok(n)
+    }
 }
 
 /// The parameter that `text` starts with: its name, its value and what follows.

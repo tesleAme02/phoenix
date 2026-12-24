@@ -1,6 +1,7 @@
 //! Conversations as the text that the model was trained on: its own chat template, rendered as
 //! Hugging Face's `apply_chat_template` does.
 
+use crate::reply::Dialect;
 use crate::{Error, Result};
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, ErrorKind};
@@ -9,6 +10,7 @@ use std::path::Path;
 
 pub struct Template {
     env: Environment<'static>,
+    dialect: Dialect,
     /// What the template writes first, where it asks for it: the tokenizer does not add it.
     bos: Option<String>,
 }
@@ -54,8 +56,14 @@ impl Template {
         env.add_function("raise_exception", |m: String| -> std::result::Result<Value, minijinja::Error> {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, m))
         });
+        let source_text = source.clone();
         env.add_template_owned("chat", source).map_err(|e| Error::Format(format!("the model's chat template: {e:#}")))?;
-        Ok(Template { env, bos: None })
+        Ok(Template { env, dialect: Dialect::of(&source_text), bos: None })
+    }
+
+    /// How the model writes its thoughts and calls.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
     }
 
     /// `messages` as the template wants them (`api::messages` makes them so). With `open`, the last
@@ -75,6 +83,11 @@ impl Template {
             Error::Format(format!("the model's chat template: {}", e.detail().unwrap_or("it cannot write this conversation")))
         };
         let mut text = self.env.get_template("chat").and_then(|t| t.render(Value::from_serialize(&with))).map_err(bad)?;
+        // Gemma's leaves no turn for the model after it answered and called a tool, as llama.cpp
+        // finds; it opens one (common/parsers/gemma4.cpp)
+        if !open && self.dialect == Dialect::Gemma && text.ends_with("<turn|>\n") {
+            text.push_str("<|turn>model\n");
+        }
         if open {
             let last = messages.last().and_then(|m| m["content"].as_str()).unwrap_or_default();
             let end = [last, last.trim()].iter().find_map(|l| Some(text.rfind(l)? + l.len()));

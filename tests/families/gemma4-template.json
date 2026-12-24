@@ -174,6 +174,70 @@
   },
   "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>El tiempo de una ciudad<|\"|>,parameters:{properties:{city:{description:<|\"|>La ciudad<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\n¿Qué tiempo hace en Lima?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>,days:2}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21, \"sky\": \"nublado\"}<|\"|>}<tool_response|>"
  },
+ "text_and_call": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "El tiempo de una ciudad",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "La ciudad"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "¿Qué tiempo hace en Lima?"
+    },
+    {
+     "role": "assistant",
+     "content": "Lo miro.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Lima\", \"days\": 2}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temp\": 21}"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>El tiempo de una ciudad<|\"|>,parameters:{properties:{city:{description:<|\"|>La ciudad<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\n¿Qué tiempo hace en Lima?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>,days:2}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21}<|\"|>}<tool_response|>Lo miro.<turn|>\n<|turn>model\n"
+ },
  "thinking": {
   "request": {
    "chat_template_kwargs": {

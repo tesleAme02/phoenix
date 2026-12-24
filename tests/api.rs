@@ -369,3 +369,26 @@ fn thoughts_go_apart() {
     let (s, e) = post(to, "/v1/chat/completions", ask(json!({"reasoning_effort": "lots"})));
     assert_eq!((s, &e["error"]["param"]), (400, &json!("reasoning_effort")));
 }
+
+/// The same with Gemma 4's thoughts, in a channel: its template says it is Gemma's.
+#[test]
+fn gemma_thoughts_go_apart() {
+    let dir = family("gemma4", "api-think");
+    let template =
+        "{{ bos_token }}{{ messages[0].content }}{% if enable_thinking %}<|channel>thought\n{% endif %}{# '<|tool_call>call:' #}";
+    std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template, "bos_token": "<bos>"}).to_string()).unwrap();
+    std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
+    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2 }).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = listener.local_addr().unwrap();
+    std::thread::spawn(move || Arc::new(Server::new(engine, template, settings())).run(listener));
+    let ask = |think: bool| json!({"messages": hello(), "max_tokens": 6, "temperature": 0, "enable_thinking": think});
+    let plain = post(to, "/v1/chat/completions", ask(false)).1["choices"][0]["message"].clone();
+    assert!(!plain["content"].as_str().unwrap().is_empty() && plain.get("reasoning_content").is_none(), "{plain}");
+    let m = post(to, "/v1/chat/completions", ask(true)).1["choices"][0]["message"].clone();
+    assert_eq!(m["content"], "", "{m}");
+    let thoughts = m["reasoning_content"].as_str().unwrap().to_string();
+    assert!(!thoughts.is_empty());
+    let events = stream(to, "/v1/chat/completions", ask(true));
+    assert_eq!(events.iter().filter_map(|e| e.1["choices"][0]["delta"]["reasoning_content"].as_str()).collect::<String>(), thoughts);
+}

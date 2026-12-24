@@ -4,7 +4,7 @@ use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
 use crate::http::{ApiError, Http, Refused};
 use crate::model::Model;
 use crate::prompt::{Template, python_json};
-use crate::reply::{Call, Stops, Thinking, ToolText, Utf8};
+use crate::reply::{Call, Dialect, Stops, Thinking, ToolText, Utf8};
 use crate::text::Text;
 use crate::{Error, Result};
 use serde_json::{Map, Value as Json, json};
@@ -430,7 +430,8 @@ impl Server {
             Shape::Text => "cmpl-",
             Shape::Anthropic => "msg_",
         });
-        let tools = (!ask.tools.is_empty()).then(ToolText::default);
+        let dialect = self.template.as_ref().map_or(Dialect::Qwen, Template::dialect);
+        let tools = (!ask.tools.is_empty()).then(|| ToolText::new(dialect));
         let stops = Stops::new(ask.stops.clone());
         let mut live = Live {
             http,
@@ -443,7 +444,7 @@ impl Server {
             tools,
             text: String::new(),
             // plain text is given as it is
-            thinking: (ask.shape != Shape::Text).then(|| Thinking::after(&ask.prompt)),
+            thinking: (ask.shape != Shape::Text).then(|| Thinking::after(&ask.prompt, dialect)),
             thoughts: String::new(),
             block: None,
             blocks: 0,

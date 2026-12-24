@@ -197,6 +197,9 @@ CONVERSATIONS = {
     "call": {"tools": [WEATHER], "messages": [{"role": "user", "content": "¿Qué tiempo hace en Lima?"},
                                               {"role": "assistant", "content": "", "tool_calls": [CALL_1]},
                                               {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 21, "sky": "nublado"}'}]},
+    "text_and_call": {"tools": [WEATHER], "messages": [{"role": "user", "content": "¿Qué tiempo hace en Lima?"},
+                                                       {"role": "assistant", "content": "Lo miro.", "tool_calls": [CALL_1]},
+                                                       {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 21}'}]},
     "thinking": {"chat_template_kwargs": {"enable_thinking": True},
                  "messages": [{"role": "system", "content": "Piensa antes de responder."}, {"role": "user", "content": "¿Cuánto es 17 por 23?"}]},
     "calls": {"tools": [WEATHER, SEARCH], "messages": [

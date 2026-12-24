@@ -66,7 +66,7 @@ pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temp
             Ok(r) => {
                 let rate = r.made as f64 / r.time.as_secs_f64().max(1e-9);
                 println!("\n\n({} tokens, {rate:.1} a second)", r.made);
-                let mut parts = Thinking::after(&prompt);
+                let mut parts = Thinking::after(&prompt, template.dialect());
                 let (first, last) = (parts.feed(&String::from_utf8_lossy(&answer)), parts.finish());
                 messages.push(json!({"role": "assistant", "content": first.1 + &last.1, "reasoning_content": first.0 + &last.0}));
             }

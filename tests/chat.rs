@@ -1,5 +1,5 @@
 use phoenix::prompt::Template;
-use phoenix::reply::{Call, Stops, Thinking, ToolText, Utf8, calls};
+use phoenix::reply::{Call, Dialect, Stops, Thinking, ToolText, Utf8, calls, gemma_calls};
 use serde_json::{Value, json};
 
 fn golden() -> Value {
@@ -103,7 +103,7 @@ fn what_a_tool_leaves_out() {
 #[test]
 fn thoughts_and_answer() {
     let split = |prompt: &str, reply: &str, size: usize| {
-        let mut t = Thinking::after(prompt);
+        let mut t = Thinking::after(prompt, Dialect::Qwen);
         let (mut a, mut b) = (String::new(), String::new());
         for part in reply.chars().collect::<Vec<_>>().chunks(size) {
             let (x, y) = t.feed(&part.iter().collect::<String>());
@@ -141,4 +141,68 @@ fn calls_as_json() {
     ] {
         assert_eq!(calls(bad, &tools), (bad.into(), Vec::new()));
     }
+}
+
+/// Gemma 4's calls, as llama.cpp reads them (common/parsers/gemma4.cpp): strings between <|"|>, keys
+/// bare or quoted, and JSON's numbers, booleans, null, lists and objects.
+#[test]
+fn gemma_call_arguments() {
+    let f = json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}}});
+    let tools = [f, json!({"type": "function", "function": {"name": "get_weather"}})];
+    let reply = "Miro.\n<|tool_call>call:f{a:<|\"|>x, {y}: \"z\"\nü<|\"|>,b:-1.5e3,c:[1, {d:true}],e:null}<tool_call|>\
+                 <|tool_call>call:get_weather{<|\"|>city<|\"|>:<|\"|>Lima<|\"|>,\"days\": 2,'u':{}}<tool_call|>";
+    let (text, found) = gemma_calls(reply, &tools);
+    assert_eq!(text, "Miro.\n");
+    let want = json!([["f", {"a": "x, {y}: \"z\"\nü", "b": -1.5e3, "c": [1, {"d": true}], "e": null}], ["get_weather", {"city": "Lima", "days": 2, "u": {}}]]);
+    assert_eq!(plain(&found), want);
+    for bad in [
+        // not declared, without what is required, a string or a call that does not end, a value that is none, no call:
+        "<|tool_call>call:g{}<tool_call|>",
+        "<|tool_call>call:f{b:1}<tool_call|>",
+        "<|tool_call>call:f{a:<|\"|>x}<tool_call|>",
+        "<|tool_call>call:f{a:<|\"|>x<|\"|>}",
+        "<|tool_call>call:f{a:x}<tool_call|>",
+        "<|tool_call>f{a:<|\"|>x<|\"|>}<tool_call|>",
+    ] {
+        assert_eq!(gemma_calls(bad, &tools), (bad.into(), Vec::new()), "{bad}");
+    }
+    // however it is cut while it is written
+    for size in [1, 3, 1000] {
+        let mut t = ToolText::new(Dialect::Gemma);
+        let mut shown = String::new();
+        for part in reply.chars().collect::<Vec<_>>().chunks(size) {
+            shown += &t.feed(&part.iter().collect::<String>());
+        }
+        let (rest, calls) = t.finish(&tools);
+        assert_eq!((shown + &rest, plain(&calls)), (text.clone(), want.clone()), "in {size}");
+    }
+}
+
+/// Gemma 4 thinks in a channel, which a call to a tool may close too.
+#[test]
+fn gemma_thinking_splits_channel() {
+    let split = |prompt: &str, reply: &str, size: usize| {
+        let mut t = Thinking::after(prompt, Dialect::Gemma);
+        let (mut a, mut b) = (String::new(), String::new());
+        for part in reply.chars().collect::<Vec<_>>().chunks(size) {
+            let (x, y) = t.feed(&part.iter().collect::<String>());
+            (a, b) = (a + &x, b + &y);
+        }
+        let (x, y) = t.finish();
+        (a + &x, b + &y)
+    };
+    let call = "<|tool_call>call:f{}<tool_call|>";
+    for size in [1, 2, 5, 100] {
+        for (prompt, reply, want) in [
+            ("<|turn>model\n", "<|channel>thought\nA<channel|>B", ("A", "B")),
+            ("<|turn>model\n", "B, and <|channel>thought is a mark", ("", "B, and <|channel>thought is a mark")),
+            ("<|tool_response><|channel>thought\n", "A\n<channel|>\nB", ("A\n", "B")),
+            ("<|turn>model\n", &format!("<|channel>thought\nA{call}"), ("A", call)),
+            ("<|turn>model\n", "<think>x</think>y", ("", "<think>x</think>y")),
+        ] {
+            assert_eq!(split(prompt, reply, size), (want.0.into(), want.1.into()), "{reply:?} in {size}");
+        }
+    }
+    assert_eq!(Dialect::of("{{- '<|tool_call>call:' + function['name'] -}}"), Dialect::Gemma);
+    assert_eq!(Dialect::of(include_str!("golden/qwen3_coder_chat_template.jinja")), Dialect::Qwen);
 }
