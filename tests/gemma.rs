@@ -69,3 +69,46 @@ fn gemma_rewind_past_the_ring() {
     assert_eq!(go(&mut m, &ids[..30], 0), fresh);
 }
 
+/// gemma-4-E4B-it against llama.cpp b13660 on the CPU (tests/families/gemma4.py text): given the
+/// tokens that llama.cpp wrote after three requests, phoenix's likeliest is llama.cpp's but where
+/// llama.cpp's two likeliest are within 0.05 of each other, and the probabilities of the 10 likeliest
+/// differ as llama.cpp's on the M1's GPU differ from those on its CPU: by 0.003 at most at half the
+/// steps, 0.028 at nine in ten, more than 0.05 at 6 to 8 steps of 200, and 0.115 at most (2026-12-23).
+#[test]
+#[ignore = "needs gemma-4-E4B-it imported, in PHOENIX_GEMMA4"]
+fn gemma_follows_llama() {
+    use serde_json::Value;
+    let dir = std::path::PathBuf::from(std::env::var("PHOENIX_GEMMA4").unwrap());
+    let mut m = Model::load(&dir, &Options { ram: 3_800_000_000, context: 4096, chunk: 1024, threads: 4 }).unwrap();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families/gemma4-text.json");
+    let cases: serde_json::Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|i| i.as_u64().unwrap() as u32).collect::<Vec<u32>>();
+    for (name, case) in cases {
+        let prompt = ids(&case["prompt"]);
+        assert_eq!(m.rewind(0), 0);
+        let mut scores = go(&mut m, &prompt, 0);
+        let (mut worst, mut ties, mut diffs) = (0f64, 0, Vec::new());
+        for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let most = scores.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+            let sum: f64 = scores.iter().map(|&s| (s as f64 - most).exp()).sum();
+            let p = |id: usize| (scores[id] as f64 - most).exp() / sum;
+            let top: Vec<(usize, f64)> =
+                step["top"].as_array().unwrap().iter().map(|t| (t[0].as_u64().unwrap() as usize, t[1].as_f64().unwrap().exp())).collect();
+            let here = top.iter().map(|&(id, want)| (p(id) - want).abs()).fold(0.0, f64::max);
+            (worst, diffs) = (worst.max(here), [diffs, vec![here]].concat());
+            let likeliest = (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap();
+            if likeliest != top[0].0 {
+                assert!(top[0].1 - top[1].1 < 0.05, "{name}, step {i}: {likeliest} and llama.cpp's {:?}", &top[..2]);
+                ties += 1;
+            }
+            let id = step["id"].as_u64().unwrap() as u32;
+            scores = go(&mut m, &[id], prompt.len() + i);
+        }
+        diffs.sort_by(f64::total_cmp);
+        let (half, most, over) = (diffs[diffs.len() / 2], diffs[diffs.len() * 9 / 10], diffs.iter().filter(|&&d| d > 0.05).count());
+        println!(
+            "{name}: {ties} near ties picked otherwise; probabilities within {half:.4} at half the steps, {most:.4} at nine in ten, over 0.05 at {over}, {worst:.4} at most"
+        );
+        assert!(half <= 0.005 && most <= 0.035 && over <= 10 && worst <= 0.2, "{name}");
+    }
+}

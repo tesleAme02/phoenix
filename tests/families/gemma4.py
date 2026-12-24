@@ -4,6 +4,7 @@
     python3 -I tests/families/gemma4.py logits     writes tests/families/gemma4.logits
     python3 -I tests/families/gemma4.py tokens G   writes tests/families/gemma4-tokens.json
     python3 -I tests/families/gemma4.py template   writes tests/families/gemma4-template.json
+    python3 -I tests/families/gemma4.py text       writes tests/families/gemma4-text.json
 
 The second asks a llama-server of llama.cpp b13660 (commit 4aec11771dacb1bb4cdd03a37cfc5021bef799da),
 started on the CPU alone, without flash attention and with the cache of keys and values in f16:
@@ -21,6 +22,10 @@ The third gives the tokens of TEXTS in gemma-4-E4B-it's GGUF, G, as llama-tokeni
 
 The fourth asks /apply-template of a llama-server of b13660 that has gemma-4-E4B-it-Q4_K_M.gguf, on
 port 8019, how its chat template writes CONVERSATIONS.
+
+The fifth asks the same server, started on the CPU alone (-dev none -ngl 0 -fa off), to write 200 tokens
+at temperature 0 after each of TEXTS_ASKED, and keeps the prompt's tokens, those written, and the 10
+likeliest of each step with the logarithms of their probabilities before sampling.
 
 The model has the shape of gemma-4-E4B-it, small: 6 layers, of which the 4th and the 6th attend to
 every position and the others to the last 4; the last 2 layers use the keys and values of the 3rd and
@@ -209,6 +214,35 @@ CONVERSATIONS = {
 }
 
 
+# An explanation, code and a problem.
+TEXTS_ASKED = {
+    "cielo": "Explícame con un ejemplo cotidiano por qué el cielo es azul al mediodía y rojizo al atardecer, y qué cambiaría en Marte.",
+    "lru": "Write a Python class that implements an LRU cache with a maximum size in bytes, with get, put and delete methods. "
+           "Explain the design briefly and include unit tests.",
+    "tanque": "A tank is filled by two pipes in 6 and 9 hours and emptied by a drain in 12 hours. With everything open, how long does "
+              "it take to fill? Show each step and verify the result.",
+}
+
+
+def post(server, path, body):
+    req = urllib.request.Request(server + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=3600))
+
+
+def text(server="http://127.0.0.1:8019"):
+    out = {}
+    for name, content in TEXTS_ASKED.items():
+        ask = {"messages": [{"role": "user", "content": content}], "chat_template_kwargs": {"enable_thinking": False}}
+        prompt = post(server, "/apply-template", ask)["prompt"]
+        ids = post(server, "/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
+        r = post(server, "/completion", {"prompt": ids, "n_predict": 200, "temperature": 0, "n_probs": 10, "post_sampling_probs": False,
+                                         "cache_prompt": False, "return_tokens": True})
+        steps = [{"id": p["id"], "top": [[t["id"], t["logprob"]] for t in p["top_logprobs"]]} for p in r["completion_probabilities"]]
+        assert [s["id"] for s in steps] == r["tokens"], (len(steps), len(r["tokens"]))
+        out[name] = {"prompt": ids, "text": r["content"], "steps": steps}
+    (HERE / "gemma4-text.json").write_text(json.dumps(out, ensure_ascii=False) + "\n")
+
+
 def template(server="http://127.0.0.1:8019"):
     out = {}
     for name, body in CONVERSATIONS.items():
@@ -251,5 +285,7 @@ if __name__ == "__main__":
             tokens(g)
         case ["template"]:
             template()
+        case ["text"]:
+            text()
         case _:
             gguf()
