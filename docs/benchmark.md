@@ -342,15 +342,21 @@ of the window of [the next turn](#the-next-turn).
 
 The same tokens as llama.cpp b13660's `llama-tokenize` for 20 texts, and the same prompts as its
 `/apply-template` for seven conversations, with tools, calls and their answers, and thinking. Given
-the 200 tokens that llama.cpp wrote on the CPU after each of three requests, phoenix picks llama.cpp's
-token at every step but at 3 near ties, and its probabilities of the 10 likeliest differ from those of
-llama.cpp on the CPU as much as llama.cpp's own differ on the M1's GPU:
+the 200 tokens that llama.cpp wrote on the CPU after each of three requests, the probabilities of
+the 10 likeliest at each step from llama.cpp on the M1's GPU, which does not round the activations
+to int8, and on its CPU, which rounds them in blocks of 256 for the K kinds; for each, how far apart
+at nine steps in ten, how many steps more than 0.05 apart, and how far at most:
 
-| Request | Steps within, half | Nine in ten | Over 0.05 | At most | GPU: half | Nine in ten | Over 0.05 | At most |
-|---|---|---|---|---|---|---|---|---|
-| sky colours, Spanish | 0.003 | 0.031 | 4 | 0.105 | 0.002 | 0.028 | 7 | 0.093 |
-| an LRU cache in Python | 0.000 | 0.022 | 4 | 0.140 | 0.000 | 0.022 | 8 | 0.109 |
-| a tank's pipes | 0.000 | 0.013 | 4 | 0.090 | 0.000 | 0.012 | 6 | 0.115 |
+| Request | phoenix from the GPU | phoenix from the CPU | The CPU from the GPU |
+|---|---|---|---|
+| sky colours, Spanish | 0.017, 0, 0.036 | 0.029, 7, 0.082 | 0.028, 7, 0.093 |
+| an LRU cache in Python | 0.011, 0, 0.035 | 0.026, 5, 0.102 | 0.022, 8, 0.109 |
+| a tank's pipes | 0.006, 0, 0.042 | 0.016, 7, 0.109 | 0.012, 6, 0.115 |
+
+phoenix picks the GPU's likeliest at all 600 steps. llama.cpp's CPU picks another at 7, where the
+GPU's two likeliest are within 0.04 and its own rounding widens that up to 0.19: there phoenix and
+the CPU differ. Before the kernels of [reading with Q4_K and Q6_K](#reading-with-q4_k-and-q6_k),
+phoenix was as far from the GPU: 0.017, 0.009 and 0.007 at nine steps in ten.
 
 Served, it asked for the weather tool as both OpenAI's and Anthropic's APIs say, with the city and
 the days, and then answered from what the tool gave. Thinking on the tank's problem, it wrote 1715
@@ -371,6 +377,36 @@ rest:
 llama.cpp reads the prompt 1.55 times as fast and writes 8 % faster. The two texts are the same for
 63 tokens; at the 64th, llama.cpp's two likeliest, " knobs" and " runtime", are 0.240 and 0.210, and
 phoenix takes the second.
+
+### Reading with Q4_K and Q6_K
+
+Of phoenix's 30 s, `sample` put 77 % in the kernel of Q4_K and Q6_K, and of llama.cpp's 19 s, 80 %
+in its own: 23.3 s against 15.6 for the same products, as both leave out the rows before the last in
+the 18 layers that keep no keys. llama.cpp reorders the weights eight rows at a time as it loads
+them and multiplies four rows of the prompt by eight of the weights at once, with its sums in
+registers; phoenix took two weight rows against one of the prompt, its sums in memory, and made
+floats every 16 values. The F32 and BF16 products of the embeddings for every layer took 2.6 s
+against about 1.4, and attention 1.3 against about 0.5.
+
+Now eight weight rows go against four activation rows too: each block of the eight is reordered as
+llama.cpp's once for every activation row, its codes multiplied by lane (`vdotq_laneq_s32`), and the
+sum of each 32 values is an exact integer that becomes a float once. With one activation row, as in
+writing, four weight rows go at a time. On the kernel alone (`cargo bench --bench kernels`, 4
+threads, rows of 2048), the two binaries one after the other, GMAC/s:
+
+| | 1 row | 32 rows | 128 rows |
+|---|---|---|---|
+| Q4_K, before | 88.5 | 263.1 | 241.1 |
+| Q4_K, now | 96.1 | 279.1 | 329.9 |
+| Q6_K, before | 72.5 | 248.5 | 231.3 |
+| Q6_K, now | 69.9 | 272.6 | 332.0 |
+
+A part of the prompt gives the kernel 128 rows at a time, and 64 weight rows a thread. Rounding the
+activations again in blocks of 256, as llama.cpp does for these kinds, made 365 and 374 GMAC/s of
+128 rows, but put phoenix as far from llama.cpp's GPU as llama.cpp's CPU is: 0.026, 0.022 and 0.015
+at nine steps in ten, and 8, 4 and 5 steps more than 0.05 apart. Rounded by 32, as colibri does,
+phoenix is twice as close, so it stays so. Qwen3.6, whose output layer is Q6_K, wrote the same 150
+tokens as before, at the same speed.
 
 ### The exam
 

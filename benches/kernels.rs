@@ -25,7 +25,7 @@ fn main() {
             let rb = kind.row_bytes(cols).unwrap();
             let n = (64 << 20) / rb;
             let w: Vec<u8> = (0..n * rb).map(|i| (i * 31 % 61) as u8).collect();
-            for s in [1, 32] {
+            for s in [1, 32, 128] {
                 let mut a = Activations::default();
                 a.set(&(0..s * cols).map(|i| (i % 97) as f32 - 48.0).collect::<Vec<_>>(), cols);
                 let mut y = vec![0.0; s * n];

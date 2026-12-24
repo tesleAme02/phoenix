@@ -238,16 +238,32 @@ pub(crate) fn six_bits(b: &[u8]) -> ([u8; 8], [u8; 8]) {
     (join(x, high).to_le_bytes(), join(y, high >> 4).to_le_bytes())
 }
 
-/// d, dmin, and the scales and mins as the integers they are, of a Q2_K or a Q3_K block (whose
-/// mins and dmin are zeros).
+/// d, dmin, and the 16 groups' scales and mins as the integers they are, of a block of a K kind
+/// (Q3_K's and Q6_K's mins and dmin are zeros; Q4_K's and Q5_K's groups go two to a scale).
 #[inline(always)]
 pub(crate) fn small_k(kind: Kind, b: &[u8]) -> (f32, f32, [i32; 16], [i32; 16]) {
     let (mut s, mut m) = ([0; 16], [0; 16]);
-    if kind == Kind::Q2K {
-        for g in 0..16 {
-            (s[g], m[g]) = ((b[g] & 15) as i32, (b[g] >> 4) as i32);
+    match kind {
+        Kind::Q2K => {
+            for g in 0..16 {
+                (s[g], m[g]) = ((b[g] & 15) as i32, (b[g] >> 4) as i32);
+            }
+            return (f16_at(b, 80), f16_at(b, 82), s, m);
         }
-        return (f16_at(b, 80), f16_at(b, 82), s, m);
+        Kind::Q4K | Kind::Q5K => {
+            let (x, y) = six_bits(b);
+            for g in 0..16 {
+                (s[g], m[g]) = (x[g / 2] as i32, y[g / 2] as i32);
+            }
+            return (f16_at(b, 0), f16_at(b, 2), s, m);
+        }
+        Kind::Q6K => {
+            for g in 0..16 {
+                s[g] = b[192 + g] as i8 as i32;
+            }
+            return (f16_at(b, 208), 0.0, s, m);
+        }
+        _ => debug_assert_eq!(kind, Kind::Q3K),
     }
     let sc = &b[96..108];
     for g in 0..16 {

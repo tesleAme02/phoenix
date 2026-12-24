@@ -90,6 +90,28 @@ fn simd_equals_scalar() {
 }
 
 #[test]
+fn simd_equals_scalar_in_tiles() {
+    // 16 weight rows of 256 and 13: whole tiles of rows and what is left over; activation rows
+    // that fill fours or not, from the first or past it
+    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let a = activations(&noise(32 * 256, 5), 256);
+    for (kind, w, _) in golden() {
+        for wr in [16, 13] {
+            let w = &w[..wr * kind.row_bytes(256).unwrap()];
+            for s in [1, 2, 3, 4, 5, 7, 8, 9, 31, 32] {
+                for start in (0..4).filter(|&f| f < s) {
+                    let n = s - start;
+                    let (mut x, mut y) = (vec![0.0; wr * n], vec![1.0; wr * n]);
+                    rows(&mut x, &a, start..s, w, kind, 0);
+                    rows_scalar(&mut y, &a, start..s, w, kind);
+                    assert_eq!(bits(&x), bits(&y), "{kind:?}, {wr} weight rows, activation rows {start}..{s}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn matmul_close_to_float() {
     for (kind, w, f) in golden() {
         // 100 weight rows: more than a thread's share, and not a multiple of it

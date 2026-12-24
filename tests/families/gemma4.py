@@ -5,6 +5,7 @@
     python3 -I tests/families/gemma4.py tokens G   writes tests/families/gemma4-tokens.json
     python3 -I tests/families/gemma4.py template   writes tests/families/gemma4-template.json
     python3 -I tests/families/gemma4.py text       writes tests/families/gemma4-text.json
+    python3 -I tests/families/gemma4.py gpu        writes tests/families/gemma4-gpu.json
 
 The second asks a llama-server of llama.cpp b13660 (commit 4aec11771dacb1bb4cdd03a37cfc5021bef799da),
 started on the CPU alone, without flash attention and with the cache of keys and values in f16:
@@ -26,6 +27,10 @@ port 8019, how its chat template writes CONVERSATIONS.
 The fifth asks the same server, started on the CPU alone (-dev none -ngl 0 -fa off), to write 200 tokens
 at temperature 0 after each of TEXTS_ASKED, and keeps the prompt's tokens, those written, and the 10
 likeliest of each step with the logarithms of their probabilities before sampling.
+
+The sixth asks the same server started on the M1's GPU (-ngl 99), which does not round the
+activations to int8, for the 10 likeliest of each step of the fifth's tokens, with the logarithms
+of their probabilities before sampling.
 
 The model has the shape of gemma-4-E4B-it, small: 6 layers, of which the 4th and the 6th attend to
 every position and the others to the last 4; the last 2 layers use the keys and values of the 3rd and
@@ -243,6 +248,19 @@ def text(server="http://127.0.0.1:8019"):
     (HERE / "gemma4-text.json").write_text(json.dumps(out, ensure_ascii=False) + "\n")
 
 
+def gpu(server="http://127.0.0.1:8019"):
+    out = {}
+    for name, case in json.loads((HERE / "gemma4-text.json").read_text()).items():
+        ids, steps = list(case["prompt"]), []
+        for step in case["steps"]:
+            r = post(server, "/completion", {"prompt": ids, "n_predict": 1, "n_probs": 10, "post_sampling_probs": False,
+                                             "temperature": 0, "cache_prompt": True})
+            steps.append({"id": step["id"], "top": [[t["id"], t["logprob"]] for t in r["completion_probabilities"][0]["top_logprobs"]]})
+            ids.append(step["id"])
+        out[name] = {"prompt": case["prompt"], "steps": steps}
+    (HERE / "gemma4-gpu.json").write_text(json.dumps(out, ensure_ascii=False) + "\n")
+
+
 def template(server="http://127.0.0.1:8019"):
     out = {}
     for name, body in CONVERSATIONS.items():
@@ -287,5 +305,7 @@ if __name__ == "__main__":
             template()
         case ["text"]:
             text()
+        case ["gpu"]:
+            gpu()
         case _:
             gguf()
