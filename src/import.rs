@@ -2,7 +2,7 @@
 //! Hugging Face uses, and the weights with every expert in one piece, aligned to be read at once.
 //! It is the directory that `coli import --mode copy` makes.
 
-use crate::gguf::{ALIGN, Arch, Config, Gguf, Raw, Value, config, kind};
+use crate::gguf::{ALIGN, Arch, Config, Gguf, Raw, Value, config, kind, wanted};
 use crate::text::{Rules, Text};
 use crate::{Error, Result, sys};
 use serde_json::{Value as Json, json};
@@ -46,10 +46,7 @@ fn files(path: &Path) -> Result<Vec<PathBuf>> {
 /// Writes `dir`. `progress` gets the bytes written and how many there will be.
 pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     let paths = files(source)?;
-    let raws = paths
-        .iter()
-        .map(|p| Raw::read(p, |key| key.starts_with("tokenizer.") || key.ends_with("head_count_kv")))
-        .collect::<Result<Vec<_>>>()?;
+    let raws = paths.iter().map(|p| Raw::read(p, |key| key.starts_with("tokenizer.") || wanted(key))).collect::<Result<Vec<_>>>()?;
     let head = &raws[0];
     let arch = Arch::from_name(head.str("general.architecture").ok_or_else(|| bad(format!("{}: no architecture", source.display())))?)?;
     if head.kv.contains_key("colibri.layout") {
@@ -271,12 +268,17 @@ fn config_json(head: &Raw, c: &Config, plan: &Plan, source: &Path) -> Result<Jso
             about["size"] = size.into();
         }
     }
-    let kind = |l| if c.attends(l) { "full_attention" } else { "linear_attention" };
+    let kind = |l: usize| match &c.gemma {
+        Some(g) if g.local[l] => "sliding_attention",
+        _ if c.attends(l) => "full_attention",
+        _ => "linear_attention",
+    };
     let (model_type, class) = match c.arch {
         Arch::Qwen3Moe => ("qwen3_moe", "Qwen3MoeForCausalLM"),
         Arch::Qwen3 => ("qwen3", "Qwen3ForCausalLM"),
         Arch::Qwen35Moe => ("qwen3_5_moe_text", "Qwen3_5MoeForCausalLM"),
         Arch::Qwen35 => ("qwen3_5_text", "Qwen3_5ForCausalLM"),
+        Arch::Gemma4 => ("gemma4_text", "Gemma4ForCausalLM"),
     };
     let mut config = json!({
         "model_type": model_type,
@@ -291,7 +293,7 @@ fn config_json(head: &Raw, c: &Config, plan: &Plan, source: &Path) -> Result<Jso
         "max_position_embeddings": c.context,
         "layer_types": (0..c.layers).map(kind).collect::<Vec<_>>(),
         "tie_word_embeddings": find("output.weight").is_none(),
-        "hidden_act": "silu",
+        "hidden_act": if c.gemma.is_some() { "gelu_pytorch_tanh" } else { "silu" },
         "colibri_gguf": about,
     });
     let mut more = |v: Json| config.as_object_mut().zip(v.as_object()).into_iter().for_each(|(c, v)| c.extend(v.clone()));

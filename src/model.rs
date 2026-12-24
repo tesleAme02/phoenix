@@ -713,9 +713,10 @@ fn scratch(c: &Config, rows: usize) -> u64 {
 
 fn dense_bytes(g: &Gguf) -> u64 {
     let size = |t: &Tensor| (t.bytes + ALIGN as usize).next_multiple_of(ALIGN as usize) as u64;
-    // with an output of its own, the embedding stays in the file
+    // with an output of its own, the embedding stays in the file, as Gemma's for every layer does
     let in_file = g.tensor("output.weight").and(g.tensor("token_embd.weight")).map_or(0, size);
-    g.tensors().map(size).sum::<u64>() - in_file
+    let per_layer = g.tensor("per_layer_token_embd.weight").map_or(0, size);
+    g.tensors().map(size).sum::<u64>() - in_file - per_layer
 }
 
 #[cfg(test)]
@@ -759,6 +760,7 @@ mod tests {
             eps: 1e-6,
             delta: None,
             attention_every: 1,
+            gemma: None,
         };
         let delta = Delta { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128, conv: 4, eps: 1e-6 };
         let qwen36 = Config {

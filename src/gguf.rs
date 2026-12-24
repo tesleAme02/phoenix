@@ -21,16 +21,20 @@ pub enum Arch {
     Qwen35Moe,
     /// The same without experts.
     Qwen35,
+    /// Gemma 4: layers that attend to the last positions only, a few that attend to all, an
+    /// embedding of each token for every layer, and the last layers using others' keys.
+    Gemma4,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 4] = [Arch::Qwen3Moe, Arch::Qwen3, Arch::Qwen35Moe, Arch::Qwen35];
+    pub const ALL: [Arch; 5] = [Arch::Qwen3Moe, Arch::Qwen3, Arch::Qwen35Moe, Arch::Qwen35, Arch::Gemma4];
     pub fn name(self) -> &'static str {
         match self {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Qwen3 => "qwen3",
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Qwen35 => "qwen35",
+            Arch::Gemma4 => "gemma4",
         }
     }
     pub fn from_name(name: &str) -> Result<Arch> {
@@ -66,6 +70,24 @@ impl Delta {
     }
 }
 
+/// What only Gemma 4 has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gemma {
+    /// The positions a local layer sees: its own and those before it.
+    pub window: usize,
+    /// Whether each layer is local.
+    pub local: Vec<bool>,
+    /// The layers that keep keys and values: the ones after use those of the last of their kind.
+    pub own_kv: usize,
+    /// The local layers' heads, which turn with the position whole, at `theta_local`.
+    pub head_dim_local: usize,
+    pub theta_local: f32,
+    /// The width of a token's embedding for each layer.
+    pub per_layer: usize,
+    /// The scores are `softcap · tanh(score / softcap)`; 0 for none.
+    pub softcap: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub arch: Arch,
@@ -90,6 +112,7 @@ pub struct Config {
     pub delta: Option<Delta>,
     /// One layer of this many attends, the last of them.
     pub attention_every: usize,
+    pub gemma: Option<Gemma>,
 }
 
 impl Config {
@@ -99,6 +122,18 @@ impl Config {
     /// How many layers do.
     pub fn attending(&self) -> usize {
         self.layers / self.attention_every
+    }
+    /// The size of layer `l`'s heads.
+    pub fn head_dim_of(&self, l: usize) -> usize {
+        self.gemma.as_ref().filter(|g| g.local[l]).map_or(self.head_dim, |g| g.head_dim_local)
+    }
+    /// The layer whose keys and values layer `l` uses.
+    pub fn kv_source(&self, l: usize) -> usize {
+        match &self.gemma {
+            // the last layer of its kind that keeps them, as llama.cpp's gemma4.cpp
+            Some(g) if l >= g.own_kv => g.own_kv - if g.local[l] { 2 } else { 1 },
+            _ => l,
+        }
     }
 }
 
@@ -220,13 +255,17 @@ impl<R: Read> Header<R> {
                     _ => return Err(bad(format!("GGUF: array of unknown type {ety}"))),
                 };
                 let total = n.checked_mul(size).filter(|&t| t <= self.left).ok_or_else(|| bad("GGUF: the file is cut short"))?;
-                if !keep || !matches!(ety, 4 | 5 | 10) {
+                if !keep || !matches!(ety, 4 | 5 | 7 | 10) {
                     self.skip(total)?;
                     return Ok(Value::Other);
                 }
                 let mut v = Vec::new();
                 for _ in 0..n {
-                    v.push(if ety == 10 { self.u64()? } else { self.u32()? as u64 });
+                    v.push(match ety {
+                        10 => self.u64()?,
+                        7 => self.bytes::<1>()?[0] as u64,
+                        _ => self.u32()? as u64,
+                    });
                 }
                 Value::Ints(v)
             }
@@ -335,7 +374,7 @@ impl Gguf {
     }
 
     fn read(path: PathBuf) -> Result<Gguf> {
-        let raw = Raw::read(&path, |key| key.starts_with("colibri.") || key.ends_with("head_count_kv"))?;
+        let raw = Raw::read(&path, |key| key.starts_with("colibri.") || wanted(key))?;
         let (size, data, kv, infos) = (raw.size, raw.data, raw.kv, raw.infos);
         Self::index(path, size, data, &kv, infos)
     }
@@ -444,12 +483,26 @@ impl Gguf {
     }
 }
 
+/// The arrays of the model's metadata that are read.
+pub(crate) fn wanted(key: &str) -> bool {
+    key.ends_with("head_count_kv") || key.ends_with("sliding_window_pattern")
+}
+
 /// Whether a tensor belongs to what is run here: some files bring the parts that see pictures or
 /// guess tokens too.
 fn used(name: &str, layers: usize) -> bool {
     match name.strip_prefix("blk.").and_then(|n| n.split_once('.')) {
         Some((l, _)) => l.parse::<usize>().is_ok_and(|l| l < layers),
-        None => matches!(name, "token_embd.weight" | "output.weight" | "output_norm.weight"),
+        None => matches!(
+            name,
+            "token_embd.weight"
+                | "output.weight"
+                | "output_norm.weight"
+                | "per_layer_token_embd.weight"
+                | "per_layer_model_proj.weight"
+                | "per_layer_proj_norm.weight"
+                | "rope_freqs.weight"
+        ),
     }
 }
 
@@ -496,11 +549,47 @@ pub(crate) fn config(arch: Arch, kv: &HashMap<String, Value>) -> Result<Config> 
     let shared = match arch {
         Arch::Qwen3Moe => 0,
         Arch::Qwen35Moe => or("expert_shared_feed_forward_length", 1 << 18, Some(int("expert_feed_forward_length", 1 << 18)? as u64))?,
-        Arch::Qwen3 | Arch::Qwen35 => int("feed_forward_length", 1 << 18)?,
+        Arch::Qwen3 | Arch::Qwen35 | Arch::Gemma4 => int("feed_forward_length", 1 << 18)?,
+    };
+    let layers = int("block_count", 1024)?.checked_sub(guessing).filter(|n| *n > 0).ok_or_else(|| bad("GGUF: no layers"))?;
+    let gemma = match arch {
+        Arch::Gemma4 => {
+            let local: Vec<bool> = match get("attention.sliding_window_pattern") {
+                Some(Value::Ints(v)) if v.len() == layers => v.iter().map(|&b| b != 0).collect(),
+                _ => return Err(bad("GGUF: attention.sliding_window_pattern does not say every layer")),
+            };
+            let shared = match get("attention.shared_kv_layers") {
+                Some(Value::Int(n)) => *n as usize,
+                _ => 0,
+            };
+            let own_kv = layers.checked_sub(shared);
+            let head_dim_local = int("attention.key_length_swa", 4096)?;
+            let g = Gemma {
+                window: int("attention.sliding_window", 1 << 24)?,
+                own_kv: own_kv.filter(|&n| n >= 2).ok_or_else(|| bad("GGUF: fewer than 2 layers keep keys"))?,
+                head_dim_local,
+                theta_local: float("rope.freq_base_swa")?,
+                per_layer: int("embedding_length_per_layer_input", 1 << 16)?,
+                softcap: float("final_logit_softcapping").unwrap_or(0.0),
+                local,
+            };
+            // what the computation takes for granted: values as wide as keys, whole heads turning,
+            // and layers of both kinds before the shared ones
+            let same = |k: &str, v: usize| or(k, 4096, Some(v as u64)).is_ok_and(|x| x == v);
+            let shared_from = |local: bool| g.own_kv < layers && g.local[g.own_kv - if local { 2 } else { 1 }] != local;
+            if !same("attention.value_length", head_dim) || !same("attention.value_length_swa", head_dim_local) {
+                return Err(Error::Unsupported("Gemma 4 with values of another size than keys".into()));
+            }
+            if !same("rope.dimension_count_swa", head_dim_local) || shared_from(true) || shared_from(false) {
+                return Err(Error::Unsupported("this Gemma 4's layers".into()));
+            }
+            Some(g)
+        }
+        _ => None,
     };
     let c = Config {
         arch,
-        layers: int("block_count", 1024)?.checked_sub(guessing).filter(|n| *n > 0).ok_or_else(|| bad("GGUF: no layers"))?,
+        layers,
         hidden: int("embedding_length", 1 << 16)?,
         heads: int("attention.head_count", 1024)?,
         kv_heads: int("attention.head_count_kv", 1024)?,
@@ -516,6 +605,7 @@ pub(crate) fn config(arch: Arch, kv: &HashMap<String, Value>) -> Result<Config> 
         eps,
         attention_every: if delta.is_some() { or("full_attention_interval", 1024, Some(4))? } else { 1 },
         delta,
+        gemma,
     };
     let whole = [c.hidden, c.heads * c.head_dim, c.inter, c.shared].iter().all(|n| n.is_multiple_of(32));
     if !c.heads.is_multiple_of(c.kv_heads) || !c.head_dim.is_multiple_of(4) || c.top_k > c.experts || !whole {
