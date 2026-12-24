@@ -292,6 +292,39 @@ fn rope_factors_leave_pairs_alone() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn eights_give_the_same_bits() {
+    // Q4_K, Q5_K and Q6_K reordered eight rows at a time give each output the bits of the rows as
+    // they were, for one activation row or many, and give each row back as it was
+    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (kind, w, _) in golden() {
+        if !matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K) {
+            continue;
+        }
+        let (w, span) = (&w, kind.row_bytes(256).unwrap());
+        for (rows, cols) in [(16, 256), (32, 1024)] {
+            let plain: Vec<u8> =
+                (0..rows).flat_map(|r| (0..cols / 256).flat_map(move |b| w[(r + 3 * b) % 16 * span..][..span].to_vec())).collect();
+            let mut by8 = plain.clone();
+            assert!(eights(kind, &mut by8, rows), "{kind:?}");
+            let rb = kind.row_bytes(cols).unwrap();
+            let mut row = vec![0u8; rb];
+            for r in 0..rows {
+                eight_row(kind, &by8, rows, r, &mut row);
+                assert!(row == plain[r * rb..][..rb], "{kind:?}, row {r} of {rows}");
+            }
+            for n in [1, 2, 3, 4, 5, 8, 33, 70, 129] {
+                let a = activations(&noise(n * cols, 23 + n as u32), cols);
+                let (mut want, mut got) = (vec![0.0; n * rows], vec![1.0; n * rows]);
+                matmul(&mut want, &a, &plain, kind);
+                matmul_eights(&mut got, &a, &by8, kind);
+                assert_eq!(bits(&got), bits(&want), "{kind:?}, {rows} rows of {cols}, {n} activation rows");
+            }
+        }
+    }
+}
+
 #[test]
 fn matmul_floats_gives_the_dots() {
     // each output is `dot` of the weight row as floats and the activation row, to the bit, with

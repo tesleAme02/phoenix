@@ -368,6 +368,18 @@ pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize
 
 /// y[s][r] = weight row r . activation row s, on every thread.
 pub fn matmul(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
+    matmul_with(y, a, w, kind, rows);
+}
+
+/// `matmul` of weights that `eights` reordered.
+pub fn matmul_eights(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
+    matmul_with(y, a, w, kind, rows_eights);
+}
+
+type Rows = fn(&mut [f32], &Activations, std::ops::Range<usize>, &[u8], Kind, usize);
+
+/// `matmul` with the kernels of `rows`: of whole multiples of 8 weight rows at a time.
+fn matmul_with(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind, rows: Rows) {
     let n = a.rows();
     if n == 1 {
         return y.par_chunks_mut(GRAIN).enumerate().for_each(|(i, y)| rows(y, a, 0..1, w, kind, i * GRAIN));
@@ -390,6 +402,87 @@ pub fn matmul(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
         }
     });
     transpose(y, &t, n);
+}
+
+/// The pieces of a block of Q4_K, Q5_K or Q6_K: where in the block, how many bytes, and how many
+/// go together. `eights` puts each piece of eight rows' blocks together, an element of each row in
+/// turn: d and dmin two bytes at a time, the scales a byte, the codes four.
+const fn pieces(kind: Kind) -> &'static [(usize, usize, usize)] {
+    match kind {
+        Kind::Q4K => &[(0, 2, 2), (2, 2, 2), (4, 12, 1), (16, 128, 4)],
+        Kind::Q5K => &[(0, 2, 2), (2, 2, 2), (4, 12, 1), (16, 32, 4), (48, 128, 4)],
+        _ => &[(0, 128, 4), (128, 64, 4), (192, 16, 1), (208, 2, 2)],
+    }
+}
+
+/// For each element of a block's pieces: where it is in the block, where row 0's goes among the
+/// eight rows' (row r's goes r elements on), and its bytes.
+fn eight_places(kind: Kind) -> Vec<(usize, usize, usize)> {
+    let mut start = 0;
+    let mut places = Vec::new();
+    for &(at, len, el) in pieces(kind) {
+        places.extend((0..len / el).map(|i| (at + i * el, start + 8 * i * el, el)));
+        start += 8 * len;
+    }
+    places
+}
+
+/// Reorders a matrix of `rows` rows of Q4_K, Q5_K or Q6_K in place, eight rows at a time, as
+/// llama.cpp reorders its own when it loads them, where the CPU's kernels take them so: a block of
+/// eight rows is then one run of memory, and four codes of each of four rows are 16 bytes together.
+/// Whether it did; `matmul_eights` multiplies them then, and `eight_row` gives a row back.
+pub fn eights(kind: Kind, w: &mut [u8], rows: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if by_32(kind) && rows > 0 && rows % 8 == 0 && w.len() % rows == 0 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        let (rb, span, places) = (w.len() / rows, kind.block().1, eight_places(kind));
+        w.par_chunks_exact_mut(8 * rb).for_each_init(
+            || vec![0u8; 8 * rb],
+            |plain, group| {
+                plain.copy_from_slice(group);
+                for (b, eight) in group.chunks_exact_mut(8 * span).enumerate() {
+                    for r in 0..8 {
+                        let p = &plain[r * rb + b * span..][..span];
+                        for &(at, e, el) in &places {
+                            eight[e + r * el..][..el].copy_from_slice(&p[at..][..el]);
+                        }
+                    }
+                }
+            },
+        );
+        return true;
+    }
+    // the other CPUs' kernels take them as they are
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (kind, w, rows);
+    false
+}
+
+/// Row `r` of a matrix of `rows` rows that `eights` reordered, as it was.
+pub fn eight_row(kind: Kind, w: &[u8], rows: usize, r: usize, out: &mut [u8]) {
+    let (rb, span) = (w.len() / rows, kind.block().1);
+    let group = &w[r / 8 * 8 * rb..][..8 * rb];
+    for (eight, out) in group.chunks_exact(8 * span).zip(out.chunks_exact_mut(span)) {
+        for (at, e, el) in eight_places(kind) {
+            out[at..][..el].copy_from_slice(&eight[e + r % 8 * el..][..el]);
+        }
+    }
+}
+
+/// `rows` of weights that `eights` reordered, which it does only where the NEON kernels take them.
+fn rows_eights(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind, first: usize) {
+    let n = from.len();
+    assert!(from.end <= a.rows() && n > 0 && out.len() % (8 * n) == 0 && first % 8 == 0 && by_32(kind));
+    let rb = kind.row_bytes(a.cols).expect("rows of whole blocks");
+    let w = &w[first * rb..][..out.len() / n * rb];
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `eights` reorders weights only where the CPU has dotprod, and the slices above bound
+    // every row read.
+    return unsafe { neon::rows_eights(out, a, from, w, kind) };
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (out, a, from, w);
+        unreachable!("weights are reordered only for the NEON kernels");
+    }
 }
 
 /// y[s][r] = weight row r . x row s, on every thread, for weights of floats and rows of `cols`
@@ -669,8 +762,14 @@ mod neon {
     /// 64 of the block's codes, a vector per group.
     #[inline(always)]
     unsafe fn quad<const K: u8, const Q: usize>(b: *const u8) -> [int8x16_t; 4] {
+        unsafe { quad_with::<K, Q>(|at| vld1q_u8(b.add(at))) }
+    }
+
+    /// `quad` of the block whose 16 bytes from `at` `ld` reads: the same steps byte by byte, so the
+    /// same codes wherever the bytes are.
+    #[inline(always)]
+    unsafe fn quad_with<const K: u8, const Q: usize>(ld: impl Fn(usize) -> uint8x16_t) -> [int8x16_t; 4] {
         unsafe {
-            let ld = |at: usize| vld1q_u8(b.add(at));
             let (m3, m4) = (vdupq_n_u8(3), vdupq_n_u8(15));
             let c = Q / 2;
             let r = match K {
@@ -1378,6 +1477,197 @@ mod neon {
                 }
                 for wr in wr..wrs {
                     out[wr * n + s] = one_k::<K>(row(wr), a, r * a.stride, blocks, kind);
+                }
+            }
+        }
+    }
+
+    /// Where the 16 bytes of codes at `at` of a block are when `eights` has reordered it among its
+    /// eight rows: there, rows 0-3's first 4-byte pieces of them; rows 4-7's 16 bytes on, and each
+    /// next piece 32 on.
+    #[inline(always)]
+    const fn eight_at<const K: u8>(at: usize) -> usize {
+        let (piece, start) = match K {
+            Q4 => (16, 128),
+            Q5 if at < 48 => (16, 128),
+            Q5 => (48, 384),
+            _ if at < 128 => (0, 0),
+            _ => (128, 1024),
+        };
+        start + 8 * (at - piece)
+    }
+
+    /// `quad` of a block of eight rows that `eights` reordered: for each group, the codes 4k..4k + 4
+    /// of rows 4h..4h + 4, a lane a row.
+    #[inline(always)]
+    unsafe fn quad8<const K: u8, const Q: usize>(p: *const u8, k: usize, h: usize) -> [int8x16_t; 4] {
+        unsafe { quad_with::<K, Q>(|at| vld1q_u8(p.add(eight_at::<K>(at) + 32 * k + 16 * h))) }
+    }
+
+    type Lanes = [int32x4_t; 2];
+
+    /// The scales of a block of eight rows that `eights` reordered, a lane a row, rows 0-3 and 4-7:
+    /// each group's and each 32 values' min as i32, as `six_bits` makes them, and d and dmin.
+    #[inline(always)]
+    unsafe fn scales8<const K: u8>(p: *const u8) -> ([Lanes; 16], [Lanes; 8], [float32x4_t; 2], [float32x4_t; 2]) {
+        unsafe {
+            let halves = |v: uint8x8_t| {
+                let w = vmovl_u8(v);
+                [vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w))), vreinterpretq_s32_u32(vmovl_high_u16(w))]
+            };
+            let f16s = |at: usize| {
+                let v: [f32; 8] = std::array::from_fn(|r| {
+                    half::f16::from_bits(u16::from_le_bytes([*p.add(at + 2 * r), *p.add(at + 2 * r + 1)])).to_f32_const()
+                });
+                [vld1q_f32(v.as_ptr()), vld1q_f32(v.as_ptr().add(4))]
+            };
+            if K == Q6 {
+                let s = std::array::from_fn(|g| {
+                    let w = vmovl_s8(vld1_s8(p.add(1536 + 8 * g).cast()));
+                    [vmovl_s16(vget_low_s16(w)), vmovl_high_s16(w)]
+                });
+                return (s, [[vdupq_n_s32(0); 2]; 8], f16s(1664), [vdupq_n_f32(0.0); 2]);
+            }
+            // byte i of the twelve of six-bit scales and mins, eight rows at once
+            let b = |i: usize| vld1_u8(p.add(32 + 8 * i));
+            let (six, four, two) = (vdup_n_u8(0x3F), vdup_n_u8(0x0F), vdup_n_u8(0x30));
+            let high = |i: usize| vand_u8(vshr_n_u8::<2>(b(i)), two);
+            let s: [uint8x8_t; 8] =
+                std::array::from_fn(|j| if j < 4 { vand_u8(b(j), six) } else { vorr_u8(vand_u8(b(4 + j), four), high(j - 4)) });
+            let m: [uint8x8_t; 8] =
+                std::array::from_fn(|j| if j < 4 { vand_u8(b(4 + j), six) } else { vorr_u8(vshr_n_u8::<4>(b(4 + j)), high(j)) });
+            (std::array::from_fn(|g| halves(s[g / 2])), m.map(halves), f16s(0), f16s(16))
+        }
+    }
+
+    /// `eight` of a block of eight rows that `eights` reordered: no reordering left to do.
+    #[inline(always)]
+    unsafe fn eight8<const K: u8>(p: *const u8) -> Eight {
+        unsafe {
+            let (s, m, d, dmin) = scales8::<K>(p);
+            let mut e = Eight { w: [[[vdupq_n_s8(0); 2]; 4]; 16], s, d, dm: [[vdupq_n_f32(0.0); 2]; 8] };
+            for k in 0..4 {
+                for h in 0..2 {
+                    let q = [quad8::<K, 0>(p, k, h), quad8::<K, 1>(p, k, h), quad8::<K, 2>(p, k, h), quad8::<K, 3>(p, k, h)];
+                    for (g, v) in q.into_iter().flatten().enumerate() {
+                        e.w[g][k][h] = if K == Q6 { vsubq_s8(v, vdupq_n_s8(32)) } else { v };
+                    }
+                }
+            }
+            for (dm, m) in e.dm.iter_mut().zip(m) {
+                *dm = [vmulq_f32(dmin[0], vcvtq_f32_s32(m[0])), vmulq_f32(dmin[1], vcvtq_f32_s32(m[1]))];
+            }
+            e
+        }
+    }
+
+    /// Quarter Q of a block of eight rows that `eights` reordered against the activation codes at
+    /// `x`: its four groups' sums, a lane a row, rows 0-3 and 4-7; Q6_K's codes less 32, as 32
+    /// times the activations' sums of the block's groups, at `sums`, off them.
+    #[inline(always)]
+    unsafe fn quarter8<const K: u8, const Q: usize>(p: *const u8, x: *const i8, sums: *const i32) -> [Lanes; 4] {
+        unsafe {
+            let xs: [int8x16_t; 4] = std::array::from_fn(|i| vld1q_s8(x.add(64 * Q + 16 * i)));
+            let mut dots = [[vdupq_n_s32(0); 2]; 4];
+            for h in 0..2 {
+                let w = [quad8::<K, Q>(p, 0, h), quad8::<K, Q>(p, 1, h), quad8::<K, Q>(p, 2, h), quad8::<K, Q>(p, 3, h)];
+                for (i, d) in dots.iter_mut().enumerate() {
+                    let mut v = vdotq_laneq_s32::<0>(d[h], w[0][i], xs[i]);
+                    v = vdotq_laneq_s32::<1>(v, w[1][i], xs[i]);
+                    v = vdotq_laneq_s32::<2>(v, w[2][i], xs[i]);
+                    v = vdotq_laneq_s32::<3>(v, w[3][i], xs[i]);
+                    d[h] = if K == Q6 { vsubq_s32(v, vdupq_n_s32(32 * *sums.add(4 * Q + i))) } else { v };
+                }
+            }
+            dots
+        }
+    }
+
+    /// Eight weight rows that `eights` reordered against the activation row at `at`: what `one_k`
+    /// gives each, by the same steps, a lane a row, rows 0-3 and 4-7. One activation row, as
+    /// writing has: the eight rows are one run of memory, as llama.cpp's.
+    #[inline(always)]
+    unsafe fn eight_k<const K: u8>(w: *const u8, a: &Activations, at: usize, blocks: usize, span: usize) -> [float32x4_t; 2] {
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.0); 2];
+            for b in 0..blocks {
+                let (p, at) = (w.add(b * 8 * span), at + 256 * b);
+                let (x, g, sums) = (a.codes.as_ptr().add(at), at / 16, a.sum.as_ptr().add(at / 16));
+                let (s, m, d, dmin) = scales8::<K>(p);
+                let q = [
+                    quarter8::<K, 0>(p, x, sums),
+                    quarter8::<K, 1>(p, x, sums),
+                    quarter8::<K, 2>(p, x, sums),
+                    quarter8::<K, 3>(p, x, sums),
+                ];
+                for k in (0..16).step_by(2) {
+                    let (dots, g) = (&q[k / 4], g + k);
+                    let da = *a.scale.get_unchecked(g);
+                    let off = *a.offset.get_unchecked(g) + *a.offset.get_unchecked(g + 1);
+                    for h in 0..2 {
+                        let t = vmlaq_s32(vmulq_s32(dots[k % 4][h], s[k][h]), dots[k % 4 + 1][h], s[k + 1][h]);
+                        acc[h] = vfmaq_f32(acc[h], vcvtq_f32_s32(t), vmulq_n_f32(d[h], da));
+                        if K != Q6 {
+                            acc[h] = vfmsq_f32(acc[h], vmulq_f32(dmin[h], vcvtq_f32_s32(m[k / 2][h])), vdupq_n_f32(off));
+                        }
+                    }
+                }
+            }
+            acc
+        }
+    }
+
+    /// `rows_k` of weights that `eights` reordered, all of them in eights.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn rows_eights(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        unsafe {
+            match kind {
+                Kind::Q4K => rows_eights_k::<Q4>(out, a, from, w, kind),
+                Kind::Q5K => rows_eights_k::<Q5>(out, a, from, w, kind),
+                _ => rows_eights_k::<Q6>(out, a, from, w, kind),
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn rows_eights_k<const K: u8>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        unsafe {
+            let (n, blocks, span) = (from.len(), a.cols / 256, kind.block().1);
+            let (bytes, groups, tiles) = (8 * blocks * span, out.len() / n / 8, n / 4);
+            let group = |e: usize| w.as_ptr().add(e * bytes);
+            let put = |out: &mut [f32], e: usize, s: usize, v: [float32x4_t; 2]| {
+                let mut lanes = [0f32; 8];
+                vst1q_f32(lanes.as_mut_ptr(), v[0]);
+                vst1q_f32(lanes.as_mut_ptr().add(4), v[1]);
+                for (l, v) in lanes.into_iter().enumerate() {
+                    out[(8 * e + l) * n + s] = v;
+                }
+            };
+            if tiles > 0 {
+                let (z, z8) = (vdupq_n_f32(0.0), vdupq_n_s8(0));
+                let mut acc = vec![[[z; 2]; 4]; groups * tiles];
+                let mut fours = vec![Four { x: [[z8; 4]; 16], a: [z; 8], off: [z; 8] }; tiles];
+                for b in 0..blocks {
+                    for (t, f) in fours.iter_mut().enumerate() {
+                        ready(f, a, from.start + 4 * t, b);
+                    }
+                    for e in 0..groups {
+                        let eight = eight8::<K>(group(e).add(b * 8 * span));
+                        for (t, f) in fours.iter().enumerate() {
+                            tile::<K>(&mut acc[e * tiles + t], &eight, f);
+                        }
+                    }
+                }
+                for (i, acc) in acc.iter().enumerate() {
+                    for (r, v) in acc.iter().enumerate() {
+                        put(out, i / tiles, 4 * (i % tiles) + r, *v);
+                    }
+                }
+            }
+            // the activation rows past the tiles, eight weight rows at a time
+            for (s, r) in from.clone().enumerate().skip(4 * tiles) {
+                for e in 0..groups {
+                    put(out, e, s, eight_k::<K>(group(e), a, r * a.stride, blocks, span));
                 }
             }
         }

@@ -31,6 +31,8 @@ pub(crate) struct Weight {
     buf: AlignedBuf,
     at: usize,
     bytes: usize,
+    /// Reordered eight rows at a time for the kernels (`kernels::eights`).
+    eights: bool,
 }
 
 impl Weight {
@@ -41,16 +43,39 @@ impl Weight {
         let size = (at + bytes).next_multiple_of(ALIGN as usize);
         let mut buf = AlignedBuf::new(size).map_err(|e| Error::OutOfMemory(e.to_string()))?;
         reader::read(file, start, &mut buf, at + bytes)?;
-        Ok(Weight { kind, rows, buf, at, bytes })
+        Ok(Weight { kind, rows, buf, at, bytes, eights: false })
     }
     pub(crate) fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
     }
+    /// Reordered as the kernels take it, where they do: in place, in no more memory.
+    fn reordered(mut self) -> Weight {
+        let (at, bytes) = (self.at, self.bytes);
+        self.eights = k::eights(self.kind, &mut self.buf[at..][..bytes], self.rows);
+        self
+    }
     /// y = x . self, for every row of x
     fn mul(&self, a: &Activations) -> Vec<f32> {
         let mut y = vec![0.0; a.rows() * self.rows];
-        k::matmul(&mut y, a, self.data(), self.kind);
+        self.matmul(&mut y, a);
         y
+    }
+    /// y[s][r] = row r . activation row s
+    pub(crate) fn matmul(&self, y: &mut [f32], a: &Activations) {
+        match self.eights {
+            true => k::matmul_eights(y, a, self.data(), self.kind),
+            false => k::matmul(y, a, self.data(), self.kind),
+        }
+    }
+    /// Row `r` as it is in the file, in `buf` if it has to be put back together.
+    fn row<'a>(&'a self, r: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
+        let row = self.bytes / self.rows;
+        if !self.eights {
+            return &self.data()[r * row..][..row];
+        }
+        buf.resize(row, 0);
+        k::eight_row(self.kind, self.data(), self.rows, r, buf);
+        buf
     }
 }
 
@@ -120,9 +145,9 @@ impl Embedding {
         let d = x.len() / ids.len().max(1);
         match self {
             Embedding::Output => {
-                let row = output.bytes / output.rows;
+                let mut buf = Vec::new();
                 for (x, &id) in x.chunks_exact_mut(d).zip(ids) {
-                    k::dequantize(output.kind, &output.data()[id as usize * row..][..row], x)?;
+                    k::dequantize(output.kind, output.row(id as usize, &mut buf), x)?;
                 }
                 Ok(())
             }
@@ -185,7 +210,7 @@ impl Loader<'_> {
     }
     pub(crate) fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
         let t = self.tensor(name, rows, cols)?;
-        Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)
+        Ok(Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?.reordered())
     }
     /// A matrix left in the file, whose rows are read when they are needed.
     pub(crate) fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {

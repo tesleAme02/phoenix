@@ -122,7 +122,7 @@ impl<'a> Input<'a> {
                 a.set(self.x, self.cols);
                 a
             });
-            k::matmul(&mut y, a, w.data(), w.kind);
+            w.matmul(&mut y, a);
         }
         y
     }
