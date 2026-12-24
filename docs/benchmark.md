@@ -423,6 +423,37 @@ than before, and llama.cpp now reads 1.10 times as fast instead of 1.55. Writing
 the Q6_K kernel lost 3.6 % with one row. The two phoenix texts are the same for 770 characters, and
 each engine wrote the same text all four times.
 
+### Writing
+
+A short request and 400 tokens, with the screen locked: a token took phoenix 89 ms and llama.cpp
+73. In `sample`, the products of Q4_K and Q6_K by the one activation row took 65 ms against 45; the
+F32 and BF16 products of the embeddings for every layer 9 ms against 9, phoenix's mostly in making
+room for 32 rows of floats at a time and copying them; the threads waited about 11 ms against 15.
+Three changes, each with the same text to the bit:
+
+1. One activation row takes each float weight row straight from its bytes, and five loops over a
+   single row stay on one thread (`b27d334`).
+2. The Q4_K, Q5_K and Q6_K weights that stay in memory are reordered when they are loaded, eight
+   rows at a time and in place, as llama.cpp reorders its own: eight rows are one run of memory and
+   16 bytes hold four codes of each of four rows (`bb1f0e5`). Loading takes 2.3 s instead of 1.7.
+3. The reordered blocks' d and dmin become floats eight at a time, not one by one (`64e1f26`).
+
+The short request and 300 tokens, each binary against the one before in turn, the screen locked;
+then the long prompt and 300 tokens:
+
+| Engine | Short: ms a token | tok/s | After the long prompt, tok/s |
+|---|---|---|---|
+| phoenix `5ddc449` | 77 to 79 | 12.7 to 13.0 | 12.3 |
+| 1, `b27d334` | 71 to 72 | 13.9 to 14.1 | |
+| 2, `bb1f0e5` | 63 to 64 | 15.7 to 15.8 | |
+| 3, `64e1f26` | 61 | 16.4 | 15.2 |
+| llama.cpp | 65 to 68 | 14.6 to 15.4 | 13.6 |
+
+phoenix writes 27 % faster than before, and 12 % faster than llama.cpp after the long prompt. A
+token reads the 2.99 GB of weights at about 49 GB/s, of the M1's 60 or so. On the kernel alone,
+one activation row: Q4_K 96 GMAC/s, reordered 103; Q6_K 70 and 72. Splitting attention among the
+four threads would save less than 1 ms a token at 2700 positions, as it is 1.5 to 2 ms of them.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:

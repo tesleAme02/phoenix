@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 8.859.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 9.217.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -70,7 +70,8 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    llama.cpp en la CPU, porque redondea en bloques de 32 y no de 256. Con `--ram 3.8` no pasa de
    3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca 36/60 y
    11/21. En la CPU, con 4 hilos, lee el prompt largo a 111 tokens por segundo (77 antes del núcleo
-   nuevo de Q4_K y Q6_K) y escribe a 12; llama.cpp lee a 122 y escribe a 14. Detalles en
+   nuevo de Q4_K y Q6_K), y después escribe a 15 (12 antes de reordenar los pesos de ocho en ocho
+   filas al cargarlos, como llama.cpp); llama.cpp lee a 122 y escribe a 14. Detalles en
    [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
    recurrente no se puede rebobinar) y la cabeza MTP; el 10 % de lectura que a Gemma 4 aún le falta
