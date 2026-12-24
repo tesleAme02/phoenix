@@ -27,6 +27,20 @@ fn gemma_chunked_equals_stepwise() {
     assert_eq!(last, want, "a token at a time");
 }
 
+/// A part of 590 rows goes through the FFN in blocks of 256: the same as in parts of 7 or 100.
+#[test]
+fn gemma_blocks_of_rows_change_nothing() {
+    let d = family("gemma4", "blocks");
+    let ids: Vec<u32> = (0..590u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+    let whole = load(&d, 590).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
+    for chunk in [7, 100] {
+        let mut m = load(&d, chunk);
+        go(&mut m, &ids[..589], 0);
+        assert_eq!(go(&mut m, &ids[589..], 589), whole[589 * 512..], "in parts of {chunk}");
+    }
+    assert_eq!(go(&mut load(&d, 590), &ids, 0), whole[589 * 512..]);
+}
+
 /// The layers that use others' keys compute only the rows whose scores are asked for.
 #[test]
 fn gemma_pruned_shared_layers_same_logits() {
@@ -54,3 +68,4 @@ fn gemma_rewind_past_the_ring() {
     let fresh = go(&mut load(&d, 4), &ids[..30], 0);
     assert_eq!(go(&mut m, &ids[..30], 0), fresh);
 }
+

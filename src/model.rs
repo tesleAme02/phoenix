@@ -754,12 +754,15 @@ fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
 /// server, and a chunk's buffers, with what the allocator keeps of them. Measured on macOS:
 /// tokenizers of 145 and 170 MB for Qwen3's 151,936 tokens and Qwen3.6's 248,320, chunks of 1024
 /// taking up to 211 MB in both models, whose hidden state is 2048 wide, and some 25 MB more serving.
-// shortcut: fitted to two models of 8 experts a token; measure again a family of another shape
+/// Gemma 4 takes the rows of its FFN, 10240 wide in E4B, a block of them at a time.
+// shortcut: fitted to two models of 8 experts a token and to gemma-4-E4B-it; measure again a family of another shape
 fn scratch(c: &Config, rows: usize) -> u64 {
     let text = 115_000_000 + 260 * c.vocab as u64;
     // code, threads, the server, and what a chunk needs whatever its length
     let rest = 64_000_000;
-    text + rest + 96 * (rows.max(1) * c.hidden) as u64
+    // gate and up, what their products are turned around in, and down's rows as int8
+    let block = c.gemma.as_ref().map_or(0, |_| 24 * (rows.clamp(1, gemma::BLOCK) * c.shared) as u64);
+    text + rest + 96 * (rows.max(1) * c.hidden) as u64 + block
 }
 
 fn dense_bytes(g: &Gguf) -> u64 {
@@ -838,5 +841,46 @@ mod tests {
         for (c, needed) in [(coder, 356_300_000), (qwen36, 377_900_000)] {
             assert!(scratch(&c, 1024) >= needed, "{:?}: {} < {needed}", c.arch, scratch(&c, 1024));
         }
+    }
+
+    /// gemma-4-E4B-it's configuration, as tests/gguf.rs reads it from its header.
+    fn gemma_e4b() -> Config {
+        use crate::gguf::{Arch, Gemma};
+        let local = (0..42).map(|l| l % 6 != 5).collect();
+        let gemma = Gemma { window: 512, local, own_kv: 24, head_dim_local: 256, theta_local: 1e4, per_layer: 256, softcap: 30.0 };
+        Config {
+            arch: Arch::Gemma4,
+            layers: 42,
+            hidden: 2560,
+            heads: 8,
+            kv_heads: 2,
+            head_dim: 512,
+            rotary: 512,
+            experts: 0,
+            top_k: 0,
+            inter: 0,
+            shared: 10240,
+            vocab: 262_144,
+            context: 131_072,
+            theta: 1e6,
+            eps: 1e-6,
+            delta: None,
+            attention_every: 1,
+            gemma: Some(gemma),
+        }
+    }
+
+    /// What gemma-4-E4B-it held besides its weights (2,992,418,816 bytes) and the conversation, at
+    /// its peak on macOS (2026-12-23): `run` with a prompt of 2431 tokens in parts of 256, 512 and
+    /// 1024, and `serve` with three turns up to 7384 tokens in parts of 1024.
+    #[test]
+    fn scratch_holds_what_gemma_needed() {
+        let c = gemma_e4b();
+        for (rows, needed) in [(256, 351_900_000), (512, 354_500_000), (1024, 452_600_000)] {
+            assert!(scratch(&c, rows) >= needed, "in parts of {rows}: {} < {needed}", scratch(&c, rows));
+        }
+        // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the
+        // 20 local ones, rings of 512 + 1024 + 256 positions of 2 heads of 256
+        assert_eq!(conversation_bytes(&c, 8192, 1024), (4 * 8192 * 2 * 2 * 512 * 2 + 20 * 1792 * 2 * 2 * 256 * 2) as u64);
     }
 }

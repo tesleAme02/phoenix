@@ -313,3 +313,26 @@ matching tokens made code, chat and SQL up to 20 % slower.
 all the same while reading the same bytes, and the second program always ran warmer, so these
 small losses are mostly the order of the runs. Through `coli serve`, the same edit gave 300 tokens
 in 73 steps, 10.2 tok/s. A longer edit gains more: the guesses grow to 31 tokens a step.
+
+## Gemma 4 E4B in 3.8 GB
+
+gemma-4-E4B-it Q4_K_M, 2026-12-23, `--ram 3.8`. Its weights take 2.99 GB in memory: its table of an
+embedding of each token for every layer, 1.94 GB, stays in the file, as do the keys and values of the
+18 layers that use other layers'. The long prompt, 2431 tokens, and 64 more with `run`; serving, three
+turns of it that end at 7384 tokens:
+
+| Parts of | `run`, GB | Serving, GB |
+|---|---|---|
+| 1024, before | 3.76 | 3.82 |
+| 512, before | 3.50 | |
+| 256, before | 3.43 | |
+| 1024, now | 3.55 | 3.64 |
+| 512, now | 3.44 | |
+| 256, now | 3.43 | |
+
+Its FFN is 10240 wide, four times its hidden state, and the embeddings of a row for every layer 10752:
+besides the weights and the conversation the engine held 657 MB in parts of 1024, and serving went
+22 MB over `--ram`. A part goes through the FFN and those embeddings in blocks of 256 rows now: 445 MB
+in parts of 1024. The texts are the same. The speeds were taken with the screen locked, so only
+roughly: reading 73.4 to 76.6 tok/s before and 73.5 to 73.6 now, writing 12.5 to 12.6 and 12.3 to 12.4.
+What is set aside counts a block now, and a context of 8192 tokens needs 3.76 GB.

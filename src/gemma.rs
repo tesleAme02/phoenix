@@ -14,6 +14,10 @@ use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
+/// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
+/// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part.
+pub(crate) const BLOCK: usize = 256;
+
 struct Layer {
     norm: Vec<f32>,
     q: Weight,
@@ -219,15 +223,16 @@ impl Gemma {
         let scale = (d as f32).sqrt();
         x.par_iter_mut().for_each(|v| *v *= scale);
 
-        // each layer's own embedding of each row: the table's, and x's projected
+        // each layer's own embedding of each row: the table's, and x's projected, a block at a time
         let mut ple = vec![0.0; rows * all];
         self.per_layer.rows(output, ids, &mut ple)?;
         let table = (p as f32).sqrt() / 2f32.sqrt();
         let s = 1.0 / (d as f32).sqrt();
-        let mut projected = Input::new(&x, d).mul(&self.model_proj);
-        projected.par_chunks_exact_mut(p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
-        ple.par_iter_mut().zip(&projected).for_each(|(e, q)| *e = q + *e * table);
-        drop(projected);
+        for (ple, x) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)) {
+            let mut projected = Input::new(x, d).mul(&self.model_proj);
+            projected.par_chunks_exact_mut(p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
+            ple.par_iter_mut().zip(&projected).for_each(|(e, q)| *e = q + *e * table);
+        }
 
         // the angles of each row's position, in the local layers and in the global ones
         let angles = |local: bool| -> Vec<Vec<(f32, f32)>> {
@@ -291,21 +296,25 @@ impl Gemma {
             let o = Input::new(&attended, c.heads * hd).mul(&layer.out);
             add(&mut x, &normed(&o, &layer.post_attention, c.eps));
 
-            let f = normed(&x, &layer.ffn_norm, c.eps);
-            let input = Input::new(&f, d);
-            let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
-            inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
-            let y = Input::new(&inner, layer.gate.rows).mul(&layer.down);
-            add(&mut x, &normed(&y, &layer.post_ffw, c.eps));
+            for (b, x) in x.chunks_mut(BLOCK * d).enumerate() {
+                let f = normed(x, &layer.ffn_norm, c.eps);
+                let input = Input::new(&f, d);
+                let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
+                inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
+                drop(up);
+                let y = Input::new(&inner, layer.gate.rows).mul(&layer.down);
+                drop(inner);
+                add(x, &normed(&y, &layer.post_ffw, c.eps));
 
-            let mut e = Input::new(&x, d).mul(&layer.inp_gate);
-            e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
-                k::gelu(e);
-                e.iter_mut().zip(&ple[(first + s) * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
-            });
-            let y = Input::new(&e, p).mul(&layer.proj);
-            add(&mut x, &normed(&y, &layer.post_norm, c.eps));
-            x.par_iter_mut().for_each(|v| *v *= layer.scale);
+                let (mut e, at) = (Input::new(x, d).mul(&layer.inp_gate), first + b * BLOCK);
+                e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
+                    k::gelu(e);
+                    e.iter_mut().zip(&ple[(at + s) * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
+                });
+                let y = Input::new(&e, p).mul(&layer.proj);
+                add(x, &normed(&y, &layer.post_norm, c.eps));
+                x.par_iter_mut().for_each(|v| *v *= layer.scale);
+            }
         }
         Ok(Some(x))
     }
