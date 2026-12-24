@@ -336,3 +336,42 @@ besides the weights and the conversation the engine held 657 MB in parts of 1024
 in parts of 1024. The texts are the same. The speeds were taken with the screen locked, so only
 roughly: reading 73.4 to 76.6 tok/s before and 73.5 to 73.6 now, writing 12.5 to 12.6 and 12.3 to 12.4.
 What is set aside counts a block now, and a context of 8192 tokens needs 3.76 GB.
+
+### Against llama.cpp
+
+The same tokens as llama.cpp b13660's `llama-tokenize` for 20 texts, and the same prompts as its
+`/apply-template` for seven conversations, with tools, calls and their answers, and thinking. Given
+the 200 tokens that llama.cpp wrote on the CPU after each of three requests, phoenix picks llama.cpp's
+token at every step but at 3 near ties, and its probabilities of the 10 likeliest differ from those of
+llama.cpp on the CPU as much as llama.cpp's own differ on the M1's GPU:
+
+| Request | Steps within, half | Nine in ten | Over 0.05 | At most | GPU: half | Nine in ten | Over 0.05 | At most |
+|---|---|---|---|---|---|---|---|---|
+| sky colours, Spanish | 0.003 | 0.031 | 4 | 0.105 | 0.002 | 0.028 | 7 | 0.093 |
+| an LRU cache in Python | 0.000 | 0.022 | 4 | 0.140 | 0.000 | 0.022 | 8 | 0.109 |
+| a tank's pipes | 0.000 | 0.013 | 4 | 0.090 | 0.000 | 0.012 | 6 | 0.115 |
+
+Served, it asked for the weather tool as both OpenAI's and Anthropic's APIs say, with the city and
+the days, and then answered from what the tool gave. Thinking on the tank's problem, it wrote 1715
+characters of thoughts to llama.cpp's 1819, beginning with the same words; both found 36/7 hours.
+
+### The exam
+
+The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
+without thinking, each answer compiled and its errors given back up to three times, `--ram 3.8` and a
+context of 4096. 2026-12-23 and 24, commit `7c339a1`:
+
+| | Write | Fix | Refactor | Tools | Not reserved | Reserved | All | Peak |
+|---|---|---|---|---|---|---|---|---|
+| llama.cpp, `gemma4c` | 7/20 | 13/20 | 9/10 | 7/10 | 27/40 | 9/20 | 36/60 | |
+| phoenix | 8/20 | 13/20 | 9/10 | 8/10 | 28/40 | 10/20 | 38/60 | 3.44 GB |
+
+| | Python web | C | Rust | Not reserved | Reserved | All | Peak |
+|---|---|---|---|---|---|---|---|
+| llama.cpp, `gemma4prop` | 1/7 | 5/7 | 5/7 | 8/14 | 3/7 | 11/21 | |
+| phoenix | 2/7 | 5/7 | 4/7 | 8/14 | 3/7 | 11/21 | 3.36 GB |
+
+phoenix wins 2 tasks and loses none of the 60, wins one and loses one of the 21: 49 of 81 against
+47. Greedy answers part where two tokens nearly tie, so a task here or there goes either way. Both
+exams took 50 min, llama.cpp's 37, with the screen locked; llama.cpp's own peak, 375 MB, leaves out the
+weights that it maps from the file.

@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-23.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-24.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -12,12 +12,12 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 
 | Parte | Líneas | Hecho en phoenix |
 |---|---|---|
-| Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3, Qwen3-Coder, Qwen3.5 y Qwen3.6 (solo texto) |
+| Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3, Qwen3-Coder, Qwen3.5 y Qwen3.6 (solo texto); además Gemma 4, que colibri no tiene |
 | GPU: CUDA, Vulkan, Metal | 131.000 | nada |
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 7.526.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 8.485.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -61,8 +61,17 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16 expertos por capa y
    escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y sirviendo no pasa de
    3,60 GB. Detalles en [benchmark.md](benchmark.md).
+   **Gemma 4 E4B (2026-12-23 y 24):** una familia que colibri no tiene, comparada con llama.cpp
+   b13660. Los mismos tokens y la misma plantilla; las capas locales guardan solo su ventana, las 18
+   últimas usan las claves de otras y calculan solo lo que hace falta, y la tabla de 1,94 GB de
+   embeddings por capa se queda en el disco. Paso a paso, sus probabilidades se separan de las de
+   llama.cpp en la CPU lo mismo que las de llama.cpp en la GPU. Con `--ram 3.8` no pasa de 3,64 GB
+   sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca 36/60 y 11/21.
+   Escribe unos 12 tokens por segundo, medidos con la pantalla bloqueada; llama.cpp, 14 en las mismas
+   condiciones. Detalles en [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
-   recurrente no se puede rebobinar) y la cabeza MTP.
+   recurrente no se puede rebobinar) y la cabeza MTP; la velocidad de Gemma 4 frente a llama.cpp con
+   la pantalla desbloqueada, y sus otros tamaños.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
@@ -72,7 +81,7 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
 
 Hechas en Qwen3-Coder y aplicables a las demás familias MoE: cálculo a la vez que lectura, expertos
 leídos por adelantado, desalojo por frecuencia, varios tokens a la vez al copiar texto.
-Nuevas en el camino: un solo ejecutable sin Python, y un límite de memoria que se respeta.
+Nuevas en el camino: un solo ejecutable sin Python, un límite de memoria que se respeta, y Gemma 4.
 
 ## Lo que no se puede comprobar en este equipo
 

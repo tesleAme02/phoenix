@@ -14,9 +14,11 @@ It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in 
 | Qwen3 | `qwen3` | used: Qwen3-0.6B |
 | Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
 | Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | used and measured: Qwen3.6-35B-A3B; text only |
+| Gemma 4 | `gemma4` | used and measured: gemma-4-E4B-it, in 3.8 GB; text only |
 
-Only the experts come from the disk, and the embedding when a model has an output of its own: a
-token reads its row. All the rest stays in memory, in models without experts too.
+Only the experts come from the disk, and the embedding when a model has an output of its own, as
+Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
+memory, in models without experts too.
 
 ## Use
 
@@ -74,7 +76,8 @@ Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 
 `cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh`,
 `tools/make_chat_golden.py` and `tools/make_families.py` rebuild, from a colibri checkout, the test models, the C engine's scores
-and the server's prompts and tool calls that the tests compare with. `tools/linux.sh` runs the tests on
+and the server's prompts and tool calls that the tests compare with; `tests/families/gemma4.py`, from
+llama.cpp, a tiny Gemma 4 and what llama.cpp gives for it and for gemma-4-E4B-it. `tools/linux.sh` runs the tests on
 Linux in Docker, for ARM or x86. `cargo bench --bench kernels`
 and `cargo bench --bench disk -- <directory>` measure the parts.
 
