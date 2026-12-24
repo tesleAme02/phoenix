@@ -70,11 +70,8 @@ impl Sampler {
 
 /// The highest score, the lower id among equals. Not a number is no score.
 pub fn likeliest(x: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, v) in x.iter().enumerate() {
-        if *v > x[best] || x[best].is_nan() && !v.is_nan() {
-            best = i;
-        }
-    }
-    best as u32
+    // the highest, which `max` finds past not-a-numbers several lanes at a time; then where it is
+    // first
+    let high = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    x.iter().position(|&v| v == high).unwrap_or(0) as u32
 }
