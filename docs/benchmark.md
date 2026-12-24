@@ -408,6 +408,21 @@ at nine steps in ten, and 8, 4 and 5 steps more than 0.05 apart. Rounded by 32, 
 phoenix is twice as close, so it stays so. Qwen3.6, whose output layer is Q6_K, wrote the same 150
 tokens as before, at the same speed.
 
+The long prompt and 300 tokens as in [speed](#speed), the three engines in turn after a minute's
+rest each, 2026-12-24 at 9:32, the screen unlocked; in the first run and the last, other programs
+took up to 1.3 cores:
+
+| Engine | Prompt, s | Reading, tok/s | Writing, tok/s | Peak |
+|---|---|---|---|---|
+| phoenix before, `91723f6` | 31.6 31.8 31.2 31.6 | 77.0 | 12.5 to 12.6 | 3.48 to 3.55 GB |
+| phoenix now, `5ddc449` | 23.5 21.7 22.1 22.1 | 110.8 | 12.2 to 12.4 | 3.54 to 3.56 GB |
+| llama.cpp | 20.2 20.2 19.9 19.7 | 121.6 | 13.6 to 14.0 | 3.27 GB |
+
+Without the two runs that others shared, phoenix reads the prompt at 110.8 tok/s, in 31 % less time
+than before, and llama.cpp now reads 1.10 times as fast instead of 1.55. Writing is 1.6 % slower;
+the Q6_K kernel lost 3.6 % with one row. The two phoenix texts are the same for 770 characters, and
+each engine wrote the same text all four times.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
