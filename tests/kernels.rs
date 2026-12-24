@@ -302,8 +302,17 @@ fn eights_give_the_same_bits() {
         if !matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K) {
             continue;
         }
-        let (w, span) = (&w, kind.row_bytes(256).unwrap());
-        for (rows, cols) in [(16, 256), (32, 1024)] {
+        let span = kind.row_bytes(256).unwrap();
+        // and the same blocks with d and dmin below f16's normal numbers
+        let mut tiny = w.clone();
+        for (i, b) in tiny.chunks_exact_mut(span).enumerate() {
+            let d = if kind == Kind::Q6K { 208 } else { 0 };
+            b[d..d + 2].copy_from_slice(&(1 + i as u16 * 37 % 1023).to_le_bytes());
+            if kind != Kind::Q6K {
+                b[2..4].copy_from_slice(&(0x8000 | (3 + i as u16 * 11 % 1023)).to_le_bytes());
+            }
+        }
+        for (w, (rows, cols)) in [(&w, (16, 256)), (&w, (32, 1024)), (&tiny, (32, 1024))] {
             let plain: Vec<u8> =
                 (0..rows).flat_map(|r| (0..cols / 256).flat_map(move |b| w[(r + 3 * b) % 16 * span..][..span].to_vec())).collect();
             let mut by8 = plain.clone();

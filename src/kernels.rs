@@ -1506,6 +1506,24 @@ mod neon {
 
     type Lanes = [int32x4_t; 2];
 
+    /// Eight f16 at `p` as f32, four to a vector, exactly: their bits moved into an f32's and the
+    /// f32 times 2^112, which is exact for every f16 but the infinities and NaNs, whose bits are
+    /// made by hand.
+    #[inline(always)]
+    unsafe fn f16x8(p: *const u8) -> [float32x4_t; 2] {
+        unsafe {
+            let h = vld1q_u16(p.cast());
+            [vmovl_u16(vget_low_u16(h)), vmovl_high_u16(h)].map(|x| {
+                let sign = vshlq_n_u32::<16>(vandq_u32(x, vdupq_n_u32(0x8000)));
+                let body = vreinterpretq_f32_u32(vshlq_n_u32::<13>(vandq_u32(x, vdupq_n_u32(0x7FFF))));
+                let scaled = vreinterpretq_u32_f32(vmulq_n_f32(body, f32::from_bits(0x7780_0000)));
+                let special = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7C00)), vdupq_n_u32(0x7C00));
+                let wide = vorrq_u32(vdupq_n_u32(0x7F80_0000), vshlq_n_u32::<13>(vandq_u32(x, vdupq_n_u32(0x3FF))));
+                vreinterpretq_f32_u32(vorrq_u32(vbslq_u32(special, wide, scaled), sign))
+            })
+        }
+    }
+
     /// The scales of a block of eight rows that `eights` reordered, a lane a row, rows 0-3 and 4-7:
     /// each group's and each 32 values' min as i32, as `six_bits` makes them, and d and dmin.
     #[inline(always)]
@@ -1515,12 +1533,7 @@ mod neon {
                 let w = vmovl_u8(v);
                 [vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w))), vreinterpretq_s32_u32(vmovl_high_u16(w))]
             };
-            let f16s = |at: usize| {
-                let v: [f32; 8] = std::array::from_fn(|r| {
-                    half::f16::from_bits(u16::from_le_bytes([*p.add(at + 2 * r), *p.add(at + 2 * r + 1)])).to_f32_const()
-                });
-                [vld1q_f32(v.as_ptr()), vld1q_f32(v.as_ptr().add(4))]
-            };
+            let f16s = |at: usize| f16x8(p.add(at));
             if K == Q6 {
                 let s = std::array::from_fn(|g| {
                     let w = vmovl_s8(vld1_s8(p.add(1536 + 8 * g).cast()));
