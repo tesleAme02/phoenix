@@ -233,3 +233,65 @@ fn attention_matches_the_definition() {
         }
     }
 }
+
+#[test]
+fn gelu_is_the_tanh_formula() {
+    let xs = [-3.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 3.0];
+    let mut y = xs.to_vec();
+    gelu(&mut y);
+    for (&x, &y) in xs.iter().zip(&y) {
+        let x = x as f64;
+        let want = 0.5 * x * (1.0 + (0.7978845608 * (x + 0.044715 * x * x * x)).tanh());
+        assert!((y as f64 - want).abs() < 1e-6, "{x}: {y} and {want}");
+    }
+    let mut g = xs.to_vec();
+    gelu_mul(&mut g, &[2.0; 7]);
+    assert!(g.iter().zip(&y).all(|(g, y)| (g - 2.0 * y).abs() < 1e-6), "{g:?}");
+    // far from 0, its limits and no NaN
+    let mut far = vec![-100.0f32, 100.0];
+    gelu(&mut far);
+    assert!(far[0].abs() < 1e-30 && far[1] == 100.0, "{far:?}");
+}
+
+#[test]
+fn rope_factors_leave_pairs_alone() {
+    let (mut plain, mut angles) = (Vec::new(), Vec::new());
+    rope_angles(7, 8, 10000.0, &mut plain);
+    rope_angles_with(7, 8, 10000.0, &[], &mut angles);
+    assert_eq!(angles, plain);
+    rope_angles_with(7, 8, 10000.0, &[1.0, 1.0, 1e30, 1e30], &mut angles);
+    assert_eq!(angles[..2], plain[..2]);
+    let head: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+    let mut h = head.clone();
+    rope(&mut h, &angles);
+    // pairs (j, j + 4): the first two turn, the others stay
+    for j in 0..4 {
+        assert_eq!((h[j], h[j + 4]) == (head[j], head[j + 4]), j >= 2, "pair {j}: {h:?}");
+    }
+}
+
+#[test]
+fn matmul_f32_and_bf16() {
+    let cols = 40;
+    for (n, wr) in [(1, 3), (3, 3), (3, 70)] {
+        let (w, x) = (noise(wr * cols, 11), noise(n * cols, 13));
+        for kind in [Kind::F32, Kind::Bf16] {
+            let (bytes, w): (Vec<u8>, Vec<f32>) = match kind {
+                Kind::F32 => (w.iter().flat_map(|v| v.to_le_bytes()).collect(), w.clone()),
+                _ => {
+                    let b: Vec<half::bf16> = w.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                    (b.iter().flat_map(|v| v.to_le_bytes()).collect(), b.iter().map(|v| v.to_f32()).collect())
+                }
+            };
+            let mut y = vec![0.0; n * wr];
+            matmul_floats(&mut y, &x, cols, &bytes, kind);
+            for s in 0..n {
+                for r in 0..wr {
+                    let want: f64 = (0..cols).map(|i| w[r * cols + i] as f64 * x[s * cols + i] as f64).sum();
+                    let got = y[s * wr + r] as f64;
+                    assert!((got - want).abs() < 1e-4, "{kind:?}, row {s} of {n}, weight {r} of {wr}: {got} and {want}");
+                }
+            }
+        }
+    }
+}

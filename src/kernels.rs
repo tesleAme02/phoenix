@@ -349,6 +349,31 @@ pub fn matmul(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
     transpose(y, &t, n);
 }
 
+/// y[s][r] = weight row r . x row s, on every thread, for weights of floats and rows of `cols`
+/// floats as they are: no rounding to int8, and any width.
+pub fn matmul_floats(y: &mut [f32], x: &[f32], cols: usize, w: &[u8], kind: Kind) {
+    let n = x.len() / cols.max(1);
+    let bytes = kind.row_bytes(cols).filter(|_| kind.is_float()).expect("rows of floats");
+    assert!(n > 0 && x.len() == n * cols && y.len() % n == 0 && w.len() == y.len() / n * bytes);
+    // GRAIN weight rows as floats, each x row taken once for all of them
+    let each = |t: &mut [f32], w: &[u8]| {
+        let wr = t.len() / n;
+        let mut rows = vec![0.0; wr * cols];
+        rows.chunks_exact_mut(cols).zip(w.chunks_exact(bytes)).for_each(|(r, w)| floats(kind, w, r));
+        for (s, x) in x.chunks_exact(cols).enumerate() {
+            for (r, row) in rows.chunks_exact(cols).enumerate() {
+                t[r * n + s] = dot(row, x);
+            }
+        }
+    };
+    if n == 1 {
+        return y.par_chunks_mut(GRAIN).zip(w.par_chunks(GRAIN * bytes)).for_each(|(y, w)| each(y, w));
+    }
+    let mut t = vec![0.0; y.len()];
+    t.par_chunks_mut(GRAIN * n).zip(w.par_chunks(GRAIN * bytes)).for_each(|(t, w)| each(t, w));
+    transpose(y, &t, n);
+}
+
 /// y[s][r] = t[r][s], with rows of `n` in `t`.
 pub fn transpose(y: &mut [f32], t: &[f32], n: usize) {
     let rows = t.len() / n;
@@ -437,11 +462,36 @@ pub fn silu_mul(g: &mut [f32], u: &[f32]) {
     }
 }
 
+/// GELU as ggml writes it, with tanh: x/2 (1 + tanh(z)), z = sqrt(2/pi) (x + 0.044715 x^3), which
+/// is x / (1 + e^-2z), for the exp that vectorises. ggml rounds x and the result to f16 on the CPU;
+/// this does not.
+#[inline(always)]
+fn gelu1(x: f32) -> f32 {
+    let z = 0.797_884_6 * x * (1.0 + 0.044_715 * x * x);
+    x / (1.0 + exp(-2.0 * z))
+}
+
+pub fn gelu(x: &mut [f32]) {
+    x.iter_mut().for_each(|x| *x = gelu1(*x));
+}
+
+/// g = gelu(g) * u
+pub fn gelu_mul(g: &mut [f32], u: &[f32]) {
+    g.iter_mut().zip(u).for_each(|(g, u)| *g = gelu1(*g) * u);
+}
+
 /// The cosines and sines of a position, for `rope`.
 pub fn rope_angles(pos: usize, head_dim: usize, theta: f32, out: &mut Vec<(f32, f32)>) {
+    rope_angles_with(pos, head_dim, theta, &[], out);
+}
+
+/// The same for the first `n_rot` values of a head, each angle divided by its factor, as llama.cpp's
+/// `rope_freqs`: none means all 1.
+pub fn rope_angles_with(pos: usize, n_rot: usize, theta: f32, factors: &[f32], out: &mut Vec<(f32, f32)>) {
+    assert!(factors.is_empty() || factors.len() >= n_rot / 2);
     out.clear();
-    out.extend((0..head_dim / 2).map(|j| {
-        let angle = pos as f32 * theta.powf(-2.0 * j as f32 / head_dim as f32);
+    out.extend((0..n_rot / 2).map(|j| {
+        let angle = pos as f32 * theta.powf(-2.0 * j as f32 / n_rot as f32) / factors.get(j).copied().unwrap_or(1.0);
         (angle.cos(), angle.sin())
     }));
 }
