@@ -223,8 +223,22 @@ DeltaNet memories, took 85 MB more than `run`:
 | Qwen3.6, serving two turns | 3.5 | 19 | 16 | 3.43 |
 | Qwen3-Coder, `run` | 2.8 | 22 | 20 | 2.63 |
 
-Fewer experts read more while writing: `--ram 3.65` gives Qwen3.6 the 19 it had at 3.5. The speeds
-were not measured again.
+Fewer experts read more while writing. The long prompt and 300 tokens, against the engine before
+this change, pairs in both orders after a minute's rest, 2026-12-23:
+
+| Engine | `--ram` | Experts a layer | ms a token | MB read a token | Peak, GB |
+|---|---|---|---|---|---|
+| `f35db2a` | 3.5 | 19 | 129 131 134 | 273 to 274 | 3.51 |
+| now | 3.5 | 16 | 138 138 134 136 | 294 to 295 | 3.35 to 3.36 |
+| `f35db2a` | 3.5 | 19 | 130 130 129 129 | 273 | 3.51 |
+| now | 3.65 | 19 | 128 129 127 129 | 273 | 3.51 to 3.52 |
+
+At 3.5 the engine now writes 4 % slower, 7.31 tok/s against 7.64 between medians, and reads 8 %
+more. At 3.65 it has the 19 experts and the speed it had at 3.5, and serving two turns of the long
+prompt peaks at 3.60 GB. The prompt took as long, 38 to 41 s, and the texts are the same. A first
+round of the pair at 3.5 had three runs in a row far slower than the rest, a prompt of up to 144 s
+and a token of up to 379 ms. It was run again, leaving out the one run during which the screen was
+locked, XProtect ran or Docker was on.
 
 ## Behind colibri's server
 

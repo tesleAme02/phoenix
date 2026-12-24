@@ -58,8 +58,9 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    **Qwen3.6-35B-A3B real (2026-12-22 y 23):** UD-Q3_K_M, con los expertos en IQ3_XXS e IQ4_XS.
    Funciona con `phoenix serve`, y el motor pide al menos 3,12 GB. En el M1, con `--ram 3.5` y 19
    expertos por capa, leía un prompt de 2338 tokens en unos 40 s y escribía de 7,5 a 7,8 tokens por
-   segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16 expertos por capa y con
-   3.65 los 19 de antes; la velocidad no se ha vuelto a medir. Detalles en [benchmark.md](benchmark.md).
+   segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16 expertos por capa y
+   escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y sirviendo no pasa de
+   3,60 GB. Detalles en [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
    recurrente no se puede rebobinar) y la cabeza MTP.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
