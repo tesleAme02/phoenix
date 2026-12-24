@@ -247,7 +247,7 @@ fn run() -> Result<()> {
 
     let start = Instant::now();
     let text = Text::load(dir)?;
-    let ids = text.encode(&std::fs::read_to_string(prompt)?)?;
+    let ids = text.prompt(&std::fs::read_to_string(prompt)?)?;
     let mut model = Model::load(dir, &o)?;
     eprintln!("loaded in {:.1} s: {} experts a layer, {} threads", start.elapsed().as_secs_f64(), model.slots(), o.threads);
 

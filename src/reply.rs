@@ -79,6 +79,8 @@ impl Stops {
 
 const THINK: [&str; 2] = ["<think>", "</think>"];
 const GEMMA_CALL: [&str; 2] = ["<|tool_call>", "<tool_call|>"];
+/// Gemma's thoughts and their end: control tokens, never text, so they are marks wherever they are.
+const GEMMA_THINK: [&str; 2] = ["<|channel>thought", "<channel|>"];
 
 /// How a family writes its thoughts and its calls to tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,14 +101,14 @@ impl Dialect {
     fn open(self) -> &'static str {
         match self {
             Dialect::Qwen => THINK[0],
-            Dialect::Gemma => "<|channel>thought",
+            Dialect::Gemma => GEMMA_THINK[0],
         }
     }
     /// What ends the thoughts. Gemma may call a tool without closing them: the call stays.
     fn closes(self) -> &'static [&'static str] {
         match self {
             Dialect::Qwen => &THINK[1..],
-            Dialect::Gemma => &["<channel|>", GEMMA_CALL[0]],
+            Dialect::Gemma => &[GEMMA_THINK[1], GEMMA_CALL[0]],
         }
     }
     /// Where a call may start.
@@ -148,16 +150,21 @@ impl Thinking {
                 self.pending.drain(..self.pending.len() - rest);
                 self.leaving = self.pending.is_empty();
             }
-            let open = [self.dialect.open()];
-            let marks = if self.inside { self.dialect.closes() } else { &open[..] };
+            // Gemma's open anywhere, and a stray end is dropped, as llama.cpp's parser does; Qwen's
+            // thoughts only open at the start
+            let (open, gemma) = ([self.dialect.open()], self.dialect == Dialect::Gemma);
+            let marks = match (self.inside, gemma) {
+                (true, _) => self.dialect.closes(),
+                (false, true) => &GEMMA_THINK[..],
+                (false, false) => &open[..],
+            };
             let first = marks.iter().filter_map(|&m| Some((self.pending.find(m)?, m))).min_by_key(|f| f.0);
             let (upto, found) = match first {
-                // the thoughts only open at the start
-                Some((at, m)) if self.inside || !self.begun && self.pending[..at].trim().is_empty() => (at, Some(m)),
-                _ if self.inside || !self.begun => {
+                Some((at, m)) if self.inside || gemma || !self.begun && self.pending[..at].trim().is_empty() => (at, Some(m)),
+                _ if self.inside || gemma || !self.begun => {
                     let upto = self.pending.len() - may_start(&self.pending, marks);
                     // blank so far: thoughts may follow
-                    let blank = !self.inside && self.pending[..upto].trim().is_empty();
+                    let blank = !self.inside && !gemma && self.pending[..upto].trim().is_empty();
                     (if blank { 0 } else { upto }, None)
                 }
                 _ => (self.pending.len(), None),
@@ -167,14 +174,17 @@ impl Thinking {
                 thoughts += &part;
             } else {
                 self.begun |= !part.trim().is_empty();
-                // the space before the thoughts is dropped with them
-                if found.is_none() {
+                // the space before Qwen's thoughts is dropped with them
+                if found.is_none() || gemma {
                     answer += &part;
                 }
             }
             let Some(mark) = found else { return (thoughts, answer) };
             if mark != GEMMA_CALL[0] {
                 self.pending.drain(..mark.len());
+            }
+            if !self.inside && mark == GEMMA_THINK[1] {
+                continue;
             }
             self.begun |= self.inside;
             self.leaving = self.inside || self.dialect == Dialect::Gemma;

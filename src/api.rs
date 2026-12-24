@@ -282,7 +282,7 @@ impl Server {
         }
         let ask = self.ask(shape, &body)?;
         if counting {
-            let n = self.text.encode(&ask.prompt).map_err(|e| ApiError::new(500, e.to_string()))?.len();
+            let n = self.text.prompt(&ask.prompt).map_err(|e| ApiError::new(500, e.to_string()))?.len();
             return sent(http.json(200, &json!({"input_tokens": n})));
         }
         self.generate(http, &ask)

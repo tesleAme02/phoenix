@@ -195,7 +195,11 @@ fn gemma_thinking_splits_channel() {
     for size in [1, 2, 5, 100] {
         for (prompt, reply, want) in [
             ("<|turn>model\n", "<|channel>thought\nA<channel|>B", ("A", "B")),
-            ("<|turn>model\n", "B, and <|channel>thought is a mark", ("", "B, and <|channel>thought is a mark")),
+            // thoughts after the answer has begun, an empty channel at its end and a stray end, as
+            // llama.cpp's parser takes them: the marks are control tokens, never text
+            ("<|turn>model\n", "B<|channel>thought\nA<channel|>C", ("A", "BC")),
+            ("<|turn>model\n", "Answer.<|channel>thought\n<channel|>", ("", "Answer.")),
+            ("<|turn>model\n", "Answer.<channel|>", ("", "Answer.")),
             ("<|tool_response><|channel>thought\n", "A\n<channel|>\nB", ("A\n", "B")),
             ("<|turn>model\n", &format!("<|channel>thought\nA{call}"), ("A", call)),
             ("<|turn>model\n", "<think>x</think>y", ("", "<think>x</think>y")),

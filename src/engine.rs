@@ -114,7 +114,7 @@ impl Engine {
 
     pub fn answer(&mut self, r: &Request, sink: &mut dyn Sink) -> std::result::Result<Report, Failure> {
         let (model, held) = (&mut self.model, &mut self.held);
-        let ids = self.text.encode(r.prompt).map_err(Failure::Engine)?;
+        let ids = self.text.prompt(r.prompt).map_err(Failure::Engine)?;
         let (n, context) = (ids.len(), model.context());
         if n == 0 {
             return Err(Failure::EmptyPrompt);

@@ -10,6 +10,8 @@ pub struct Text {
     /// Each token's bytes: a character may be split between two tokens, so they are not strings.
     pieces: Vec<Vec<u8>>,
     stops: Vec<u32>,
+    /// What a prompt starts with, if the model wants it, as Gemma does.
+    bos: Option<u32>,
 }
 
 impl Text {
@@ -53,12 +55,25 @@ impl Text {
             serde_json::Value::Array(a) => a.iter().filter_map(id).collect(),
             v => id(v).into_iter().collect(),
         };
-        Ok(Text { tokenizer, pieces, stops })
+        // tokenizer_config.json, if it is there, says whether prompts start with a BOS
+        let config: serde_json::Value =
+            std::fs::read(dir.join("tokenizer_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let bos = config["bos_token"].as_str().filter(|_| config["add_bos_token"] == true).and_then(|t| tokenizer.token_to_id(t));
+        Ok(Text { tokenizer, pieces, stops, bos })
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let e = self.tokenizer.encode(text, false).map_err(|e| Error::Format(format!("tokenizer: {e}")))?;
         Ok(e.get_ids().to_vec())
+    }
+    /// A prompt's tokens: the text's, after a BOS if the model wants one and the text has none, as
+    /// llama.cpp adds it.
+    pub fn prompt(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = self.encode(text)?;
+        if let Some(bos) = self.bos.filter(|b| ids.first() != Some(b)) {
+            ids.insert(0, bos);
+        }
+        Ok(ids)
     }
     pub fn piece(&self, id: u32) -> &[u8] {
         self.pieces.get(id as usize).map_or(&[], Vec::as_slice)

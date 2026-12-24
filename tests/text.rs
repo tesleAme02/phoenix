@@ -53,6 +53,19 @@ fn gemma_pieces_are_bytes() {
     assert_eq!(stops, [1, 9, 12]);
 }
 
+/// A prompt starts with <bos> where the model wants one, as llama.cpp's do, whether a template wrote
+/// it or not: Gemma's; Qwen's have none.
+#[test]
+fn prompts_start_with_bos_where_the_model_wants_it() {
+    let d = common::family("gemma4", "bos");
+    let t = Text::load(&d.0).unwrap();
+    assert_eq!(t.prompt(" the").unwrap(), [2, 284]);
+    assert_eq!(t.prompt("<bos> the").unwrap(), [2, 284]);
+    assert_eq!(t.encode(" the").unwrap(), [284]);
+    let q = Text::load(&fixture()).unwrap();
+    assert_eq!(q.prompt("Hi there").unwrap(), q.encode("Hi there").unwrap());
+}
+
 /// What llama-tokenize of b13660 gives for gemma-4-E4B-it (tests/families/gemma4.py tokens).
 #[test]
 #[ignore = "needs gemma-4-E4B-it imported, in PHOENIX_GEMMA4"]
