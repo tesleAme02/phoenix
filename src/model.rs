@@ -54,6 +54,18 @@ impl Weight {
         self.eights = k::eights(self.kind, &mut self.buf[at..][..bytes], self.rows);
         self
     }
+    /// F32 rows whose values are all BF16 ones, as BF16: the same values, so the same products, in
+    /// half the memory and half the bytes read for each. Gemma's are so, from weights trained in
+    /// BF16.
+    fn narrowed(self) -> Result<Weight> {
+        if self.kind != Kind::F32 || self.data().chunks_exact(4).any(|b| b[0] != 0 || b[1] != 0) {
+            return Ok(self);
+        }
+        let bytes = self.bytes / 2;
+        let mut buf = AlignedBuf::new(bytes).map_err(|e| Error::OutOfMemory(e.to_string()))?;
+        buf.chunks_exact_mut(2).zip(self.data().chunks_exact(4)).for_each(|(h, f)| h.copy_from_slice(&f[2..]));
+        Ok(Weight { kind: Kind::Bf16, rows: self.rows, buf, at: 0, bytes, eights: false })
+    }
     /// y = x . self, for every row of x
     fn mul(&self, a: &Activations) -> Vec<f32> {
         let mut y = vec![0.0; a.rows() * self.rows];
@@ -210,7 +222,7 @@ impl Loader<'_> {
     }
     pub(crate) fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
         let t = self.tensor(name, rows, cols)?;
-        Ok(Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?.reordered())
+        Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?.reordered().narrowed()
     }
     /// A matrix left in the file, whose rows are read when they are needed.
     pub(crate) fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {
@@ -811,6 +823,37 @@ fn dense_bytes(g: &Gguf) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A weight of F32 rows with the bytes given.
+    fn f32_weight(values: &[f32], rows: usize) -> Weight {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut buf = AlignedBuf::new(bytes.len()).unwrap();
+        buf.copy_from_slice(&bytes);
+        Weight { kind: Kind::F32, rows, buf, at: 0, bytes: bytes.len(), eights: false }
+    }
+
+    #[test]
+    fn f32_rows_of_bf16_values_become_bf16() {
+        let (rows, cols) = (37, 48);
+        // BF16 values from about 0.1 to 8, a third of them negative
+        let bf16 = |i: usize| (0x3d80 + (i * 7919 % 0x0800) as u32) | if i % 3 == 0 { 0x8000 } else { 0 };
+        let values: Vec<f32> = (0..rows * cols).map(|i| f32::from_bits(bf16(i) << 16)).collect();
+        assert!(values.iter().all(|v| v.to_bits() & 0xffff == 0));
+        let (wide, narrow) = (f32_weight(&values, rows), f32_weight(&values, rows).narrowed().unwrap());
+        assert_eq!((narrow.kind, narrow.data().len()), (Kind::Bf16, wide.data().len() / 2));
+        // the same products to the bit, for one row of x and for several
+        for n in [1, 5] {
+            let x: Vec<f32> = (0..n * cols).map(|i| (i % 13) as f32 / 6.0 - 1.0).collect();
+            let (mut a, mut b) = (vec![0.0; n * rows], vec![0.0; n * rows]);
+            k::matmul_floats(&mut a, &x, cols, wide.data(), wide.kind);
+            k::matmul_floats(&mut b, &x, cols, narrow.data(), narrow.kind);
+            assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{n} rows");
+        }
+        // one value with bits past BF16's keeps the rows as they are
+        let mut other = values.clone();
+        other[100] = f32::from_bits(other[100].to_bits() | 1);
+        assert_eq!(f32_weight(&other, rows).narrowed().unwrap().kind, Kind::F32);
+    }
 
     #[test]
     fn rows_read_from_the_file_are_those_in_memory() {
