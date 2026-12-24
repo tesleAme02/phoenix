@@ -410,11 +410,38 @@ pub fn matmul_floats(y: &mut [f32], x: &[f32], cols: usize, w: &[u8], kind: Kind
         }
     };
     if n == 1 {
-        return y.par_chunks_mut(GRAIN).zip(w.par_chunks(GRAIN * bytes)).for_each(|(y, w)| each(y, w));
+        // one row, as in writing: nothing to make floats once for several, so each weight row
+        // straight from its bytes
+        return y.par_chunks_mut(GRAIN).zip(w.par_chunks(GRAIN * bytes)).for_each(|(y, w)| {
+            y.iter_mut().zip(w.chunks_exact(bytes)).for_each(|(y, w)| *y = dot_floats(kind, w, x));
+        });
     }
     let mut t = vec![0.0; y.len()];
     t.par_chunks_mut(GRAIN * n).zip(w.par_chunks(GRAIN * bytes)).for_each(|(t, w)| each(t, w));
     transpose(y, &t, n);
+}
+
+/// `dot` of a weight row of floats, as its bytes, and x: the same products, added in the same order.
+fn dot_floats(kind: Kind, w: &[u8], x: &[f32]) -> f32 {
+    match kind {
+        Kind::F32 => dot_by::<4>(w, x, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        Kind::F16 => dot_by::<2>(w, x, |b| f16::from_le_bytes([b[0], b[1]]).to_f32()),
+        _ => dot_by::<2>(w, x, |b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
+    }
+}
+
+/// `dot` of a row of floats of `B` bytes, which `value` reads, and x.
+#[inline(always)]
+fn dot_by<const B: usize>(w: &[u8], x: &[f32], value: impl Fn(&[u8]) -> f32) -> f32 {
+    let (cw, cx) = (w.chunks_exact(16 * B), x.chunks_exact(16));
+    let tail: f32 = cw.remainder().chunks_exact(B).zip(cx.remainder()).map(|(w, x)| value(w) * x).sum();
+    let mut acc = [0f32; 16];
+    for (w, x) in cw.zip(cx) {
+        for i in 0..16 {
+            acc[i] += value(&w[B * i..B * i + B]) * x[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 /// y[s][r] = t[r][s], with rows of `n` in `t`.

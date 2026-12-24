@@ -293,6 +293,36 @@ fn rope_factors_leave_pairs_alone() {
 }
 
 #[test]
+fn matmul_floats_gives_the_dots() {
+    // each output is `dot` of the weight row as floats and the activation row, to the bit, with
+    // one activation row as with several, rows of any width
+    for (cols, n, wr) in [(40, 1, 3), (40, 3, 70), (2560, 1, 70), (2560, 2, 33)] {
+        let (w, x) = (noise(wr * cols, 17), noise(n * cols, 19));
+        for kind in [Kind::F32, Kind::F16, Kind::Bf16] {
+            let (bytes, w): (Vec<u8>, Vec<f32>) = match kind {
+                Kind::F32 => (w.iter().flat_map(|v| v.to_le_bytes()).collect(), w.clone()),
+                Kind::F16 => {
+                    let h: Vec<f16> = w.iter().map(|&v| f16::from_f32(v)).collect();
+                    (h.iter().flat_map(|v| v.to_le_bytes()).collect(), h.iter().map(|v| v.to_f32()).collect())
+                }
+                _ => {
+                    let b: Vec<half::bf16> = w.iter().map(|&v| half::bf16::from_f32(v)).collect();
+                    (b.iter().flat_map(|v| v.to_le_bytes()).collect(), b.iter().map(|v| v.to_f32()).collect())
+                }
+            };
+            let mut y = vec![0.0; n * wr];
+            matmul_floats(&mut y, &x, cols, &bytes, kind);
+            for s in 0..n {
+                for r in 0..wr {
+                    let want = dot(&w[r * cols..][..cols], &x[s * cols..][..cols]);
+                    assert_eq!(y[s * wr + r].to_bits(), want.to_bits(), "{kind:?}, {cols} wide, row {s} of {n}, weight {r}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn matmul_f32_and_bf16() {
     let cols = 40;
     for (n, wr) in [(1, 3), (3, 3), (3, 70)] {

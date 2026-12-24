@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
 /// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part.
 pub(crate) const BLOCK: usize = 256;
+/// Values that are not worth the other threads' time.
+const SMALL: usize = 1 << 14;
 
 struct Layer {
     norm: Vec<f32>,
@@ -270,7 +272,8 @@ impl Gemma {
             self.kept = None;
         }
         let scale = (d as f32).sqrt();
-        x.par_iter_mut().for_each(|v| *v *= scale);
+        // a row alone, as in writing, is less work than handing it to the other threads
+        x.par_iter_mut().with_min_len(SMALL).for_each(|v| *v *= scale);
 
         // each layer's own embedding of each row: the table's, and x's projected, a block at a time
         let mut ple = vec![0.0; rows * all];
@@ -279,8 +282,8 @@ impl Gemma {
         let s = 1.0 / (d as f32).sqrt();
         for (ple, x) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)) {
             let mut projected = Input::new(x, d).mul(&self.model_proj);
-            projected.par_chunks_exact_mut(p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
-            ple.par_iter_mut().zip(&projected).for_each(|(e, q)| *e = q + *e * table);
+            projected.par_chunks_exact_mut(p).with_min_len(SMALL / p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
+            ple.par_iter_mut().zip(&projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
         }
 
         // the angles of each row's position, in the local layers and in the global ones
@@ -332,7 +335,7 @@ impl Gemma {
                 let mut value = wv.as_ref().map_or_else(|| key.clone(), |w| input.mul(w));
                 heads(&mut key, c.kv_heads, &layer.k_norm);
                 let ones = vec![1.0; hd];
-                value.par_chunks_exact_mut(hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
+                value.par_chunks_exact_mut(hd).with_min_len(SMALL / hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
                 let kv = c.kv_heads * hd;
                 for s in 0..n {
                     let (b, at) = place(ring, local, pos + first + s, kv);
@@ -362,7 +365,7 @@ impl Gemma {
                 });
                 let y = Input::new(&e, p).mul(&layer.proj);
                 add(x, &normed(&y, &layer.post_norm, c.eps));
-                x.par_iter_mut().for_each(|v| *v *= layer.scale);
+                x.par_iter_mut().with_min_len(SMALL).for_each(|v| *v *= layer.scale);
             }
         }
         Ok(Some(x))
