@@ -331,8 +331,10 @@ fn tokenizer(head: &Raw) -> Result<(Json, Json, Json)> {
     let rules = match (head.str(&key("model")), head.str(&key("pre"))) {
         (Some("gpt2"), Some("qwen2")) => Rules::Qwen2,
         (Some("gpt2"), Some("qwen35")) => Rules::Qwen35,
+        (Some("gemma4"), _) => Rules::Gemma4,
         (m, p) => {
-            return Err(Error::Unsupported(format!("tokenizer {}/{}: only Qwen's is supported", m.unwrap_or("none"), p.unwrap_or("none"))));
+            let (m, p) = (m.unwrap_or("none"), p.unwrap_or("none"));
+            return Err(Error::Unsupported(format!("tokenizer {m}/{p}: only Qwen's and Gemma 4's are supported")));
         }
     };
     let (Some(Value::Strs(tokens)), Some(Value::Strs(merges))) = (head.kv.get(&key("tokens")), head.kv.get(&key("merges"))) else {
@@ -342,13 +344,30 @@ fn tokenizer(head: &Raw) -> Result<(Json, Json, Json)> {
         Some(Value::Ints(t)) => &t[..],
         _ => &[],
     };
-    // 3 is a control token and 4 one that users added: neither comes from merging
-    let is_added = |i: usize| matches!(types.get(i), Some(3 | 4));
+    let id = |k: &str| head.int(&key(&format!("{k}_token_id")));
+    let name = |k: &str| id(k).and_then(|i| tokens.get(i as usize));
+    let mut ends: Vec<u64> = ["eos", "eot", "eom"].into_iter().filter_map(id).collect();
+    if let Some(Value::Ints(more)) = head.kv.get(&key("eog_token_ids")) {
+        ends.extend(more);
+    }
+    // as llama.cpp finds them, Gemma 4's among them: the end of a turn, and a call waiting for its answer
+    let texts = ["<|endoftext|>", "<|im_end|>", "<eos>", "<turn|>", "<|tool_response>"];
+    ends.extend(texts.iter().filter_map(|t| tokens.iter().position(|x| x == t)).map(|i| i as u64));
+    let mut once = Vec::new();
+    ends.into_iter().for_each(|e| {
+        if !once.contains(&e) {
+            once.push(e)
+        }
+    });
+    // 3 is a control token and 4 one that users added: neither comes from merging, nor do those that
+    // end a turn, which llama.cpp makes control tokens whatever the GGUF says
+    let is_added = |i: usize| matches!(types.get(i), Some(3 | 4)) || once.contains(&(i as u64));
     let tail = (0..tokens.len()).rev().take_while(|&i| is_added(i)).last().unwrap_or(tokens.len());
     let (mut vocab, mut added) = (serde_json::Map::new(), Vec::new());
     for (i, t) in tokens.iter().enumerate() {
         if is_added(i) {
-            added.push(json!({"id": i, "content": t, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": types[i] == 3}));
+            let special = types.get(i) != Some(&4);
+            added.push(json!({"id": i, "content": t, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}));
         }
         if !is_added(i) || i < tail {
             vocab.insert(t.clone(), i.into());
@@ -363,19 +382,6 @@ fn tokenizer(head: &Raw) -> Result<(Json, Json, Json)> {
     });
     rules.set(&mut tokenizer);
 
-    let id = |k: &str| head.int(&key(&format!("{k}_token_id")));
-    let name = |k: &str| id(k).and_then(|i| tokens.get(i as usize));
-    let mut ends: Vec<u64> = ["eos", "eot", "eom"].into_iter().filter_map(id).collect();
-    if let Some(Value::Ints(more)) = head.kv.get(&key("eog_token_ids")) {
-        ends.extend(more);
-    }
-    ends.extend(["<|endoftext|>", "<|im_end|>"].iter().filter_map(|t| tokens.iter().position(|x| x == t)).map(|i| i as u64));
-    let mut once = Vec::new();
-    ends.into_iter().for_each(|e| {
-        if !once.contains(&e) {
-            once.push(e)
-        }
-    });
     let bos = matches!(head.kv.get(&key("add_bos_token")), Some(Value::Bool(true)));
     let config = json!({"chat_template": head.str("tokenizer.chat_template"), "bos_token": name("bos"), "eos_token": name("eos"),
                         "pad_token": name("padding"), "add_bos_token": bos});

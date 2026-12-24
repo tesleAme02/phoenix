@@ -31,3 +31,11 @@ pub fn edited(name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Edited {
 pub fn after(b: &[u8], key: &str) -> usize {
     b.windows(key.len()).position(|w| w == key.as_bytes()).unwrap() + key.len()
 }
+
+/// A tiny model of tests/families, imported; removed when dropped.
+pub fn family(arch: &str, test: &str) -> Edited {
+    let dir = std::env::temp_dir().join(format!("phoenix-{}-{test}-{arch}", std::process::id()));
+    let gguf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families").join(format!("{arch}.gguf"));
+    phoenix::import::import(&gguf, &dir, |_, _| ()).unwrap();
+    Edited(dir)
+}

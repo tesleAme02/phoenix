@@ -787,6 +787,10 @@ fn messages(raw: Option<&Json>) -> Answer<Vec<Json>> {
         if let Some(thoughts) = m["reasoning_content"].as_str().filter(|_| role == "assistant") {
             message["reasoning_content"] = thoughts.into();
         }
+        // and some name the tool that answered by the call it answers, as Gemma's
+        if let Some(call) = m["tool_call_id"].as_str().filter(|_| role == "tool") {
+            message["tool_call_id"] = call.into();
+        }
         let calls = match &m["tool_calls"] {
             Json::Array(c) if role == "assistant" && !c.is_empty() => c,
             Json::Null | Json::Array(_) => return Ok(message),
@@ -973,5 +977,35 @@ pub fn load(dir: &std::path::Path, options: &crate::model::Options) -> Result<(E
 impl From<ApiError> for Error {
     fn from(e: ApiError) -> Self {
         Error::Format(e.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gemma's template names the tool that answered by the call it answers.
+    #[test]
+    fn tool_messages_keep_their_call() {
+        let m = messages(Some(&json!([{"role": "tool", "tool_call_id": "call_1", "content": "21"}]))).unwrap();
+        assert_eq!(m[0]["tool_call_id"], "call_1");
+    }
+
+    /// What llama-server of b13660 writes for gemma-4-E4B-it (tests/families/gemma4.py template),
+    /// after the BOS that it leaves to the tokenizer.
+    #[test]
+    #[ignore = "needs gemma-4-E4B-it imported, in PHOENIX_GEMMA4"]
+    fn gemma_template_matches_llama() {
+        let dir = std::path::PathBuf::from(std::env::var("PHOENIX_GEMMA4").unwrap());
+        let template = Template::load(&dir).unwrap().unwrap();
+        let cases: Map<String, Json> = serde_json::from_str(include_str!("../tests/families/gemma4-template.json")).unwrap();
+        for (name, case) in cases {
+            let request = case["request"].as_object().unwrap();
+            let offered = tools(request).unwrap();
+            let offered = (!offered.is_empty()).then(|| Json::Array(offered));
+            let think = request["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap();
+            let text = template.render(&messages(request.get("messages")).unwrap(), offered.as_ref(), false, think).unwrap();
+            assert_eq!(text, format!("<bos>{}", case["prompt"].as_str().unwrap()), "{name}");
+        }
     }
 }

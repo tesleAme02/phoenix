@@ -9,6 +9,8 @@ use std::path::Path;
 
 pub struct Template {
     env: Environment<'static>,
+    /// What the template writes first, where it asks for it: the tokenizer does not add it.
+    bos: Option<String>,
 }
 
 impl Template {
@@ -25,7 +27,9 @@ impl Template {
             },
             _ => return Ok(None),
         };
-        Template::new(source).map(Some)
+        let mut template = Template::new(source)?;
+        template.bos = config["bos_token"].as_str().map(str::to_string);
+        Ok(Some(template))
     }
 
     pub fn new(source: String) -> Result<Template> {
@@ -51,7 +55,7 @@ impl Template {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, m))
         });
         env.add_template_owned("chat", source).map_err(|e| Error::Format(format!("the model's chat template: {e:#}")))?;
-        Ok(Template { env })
+        Ok(Template { env, bos: None })
     }
 
     /// `messages` as the template wants them (`api::messages` makes them so). With `open`, the last
@@ -61,6 +65,9 @@ impl Template {
         with.insert("messages".into(), messages.into());
         with.insert("add_generation_prompt".into(), (!open).into());
         with.insert("enable_thinking".into(), think.into());
+        if let Some(bos) = &self.bos {
+            with.insert("bos_token".into(), bos.as_str().into());
+        }
         if let Some(tools) = tools {
             with.insert("tools".into(), tools.clone());
         }

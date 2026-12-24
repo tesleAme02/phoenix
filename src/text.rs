@@ -28,11 +28,17 @@ impl Text {
             let new = about["arch"].as_str().is_some_and(|a| a.starts_with("qwen35"));
             if new { Rules::Qwen35 } else { Rules::Qwen2 }.set(&mut json);
         }
+        // SentencePiece's way, Gemma's: a space is ▁ and a byte that the vocabulary lacks <0xXX>
+        let spm = json["model"]["byte_fallback"] == true;
         let tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
         let added = tokenizer.get_added_tokens_decoder();
         let bytes = byte_chars();
         let piece = |id: u32| match (added.get(&id), tokenizer.id_to_token(id)) {
             (Some(t), _) => t.content.as_bytes().to_vec(),
+            (_, Some(t)) if spm => match t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')).filter(|h| h.len() == 2) {
+                Some(hex) => u8::from_str_radix(hex, 16).map_or_else(|_| t.clone().into_bytes(), |b| vec![b]),
+                None => t.replace('\u{2581}', " ").into_bytes(),
+            },
             (_, Some(t)) => t.chars().filter_map(|c| bytes.iter().position(|&b| b == c)).map(|b| b as u8).collect(),
             _ => Vec::new(),
         };
@@ -69,6 +75,9 @@ pub enum Rules {
     Qwen2,
     /// Qwen3.5 and 3.6: marks go with their letters
     Qwen35,
+    /// Gemma 4: spaces become ▁, the text is split only where lines end, as llama.cpp splits it, and
+    /// what the vocabulary lacks is bytes
+    Gemma4,
 }
 
 impl Rules {
@@ -76,6 +85,15 @@ impl Rules {
         let (letters, not) = match self {
             Rules::Qwen2 => (r"\p{L}", r"\p{L}"),
             Rules::Qwen35 => (r"[\p{L}\p{M}]", r"\p{L}\p{M}"),
+            Rules::Gemma4 => {
+                let space = |from: &str, to: &str| json!({"type": "Replace", "pattern": {"String": from}, "content": to});
+                tokenizer["normalizer"] = space(" ", "\u{2581}");
+                tokenizer["pre_tokenizer"] = json!({"type": "Split", "pattern": {"Regex": "\n+"}, "behavior": "Isolated", "invert": false});
+                tokenizer["decoder"] =
+                    json!({"type": "Sequence", "decoders": [space("\u{2581}", " "), {"type": "ByteFallback"}, {"type": "Fuse"}]});
+                tokenizer["model"]["byte_fallback"] = true.into();
+                return;
+            }
         };
         let rule = format!(
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{{L}}\p{{N}}]?{letters}+|\p{{N}}| ?[^\s{not}\p{{N}}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"

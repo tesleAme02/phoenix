@@ -2,6 +2,8 @@
 
     python3 -I tests/families/gemma4.py            writes tests/families/gemma4.gguf
     python3 -I tests/families/gemma4.py logits     writes tests/families/gemma4.logits
+    python3 -I tests/families/gemma4.py tokens G   writes tests/families/gemma4-tokens.json
+    python3 -I tests/families/gemma4.py template   writes tests/families/gemma4-template.json
 
 The second asks a llama-server of llama.cpp b13660 (commit 4aec11771dacb1bb4cdd03a37cfc5021bef799da),
 started on the CPU alone, without flash attention and with the cache of keys and values in f16:
@@ -14,14 +16,22 @@ with the probabilities of the whole vocabulary before sampling, and keeps their 
 says nothing of a token that leaves a character unfinished. That changes what it samples, not the
 probabilities before sampling.
 
+The third gives the tokens of TEXTS in gemma-4-E4B-it's GGUF, G, as llama-tokenize gives them (with
+--no-bos), from the folder of llama.cpp b13660's programs in LLAMA_CPP.
+
+The fourth asks /apply-template of a llama-server of b13660 that has gemma-4-E4B-it-Q4_K_M.gguf, on
+port 8019, how its chat template writes CONVERSATIONS.
+
 The model has the shape of gemma-4-E4B-it, small: 6 layers, of which the 4th and the 6th attend to
 every position and the others to the last 4; the last 2 layers use the keys and values of the 3rd and
 the 4th; heads of 16 in the local layers and of 32 in the others, whose rotation turns only 4 of
 their 16 pairs; an embedding of 8 for every layer; the scores capped at 30.
 """
 import json
+import os
 import random
 import struct
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -141,6 +151,77 @@ def gguf():
     (HERE / "gemma4.gguf").write_bytes(head + bytes(-len(head) % 32) + data)
 
 
+# What a tokenizer may get wrong: words, code, runs of newlines, bytes for what is not in the vocabulary,
+# special tokens written in the text, spaces.
+TEXTS = [
+    "Hola, ¿cómo estás? Escribe una función en Python que invierta una lista.",
+    "The quick brown fox jumps over the lazy dog.",
+    "def f(x):\n    if x > 0:\n        return x * 2\n    return -x\n",
+    'fn main() {\n\tprintln!("{}", 1 + 2);\n}\n',
+    "\n",
+    "\n\n",
+    "a\n\n\nb",
+    "\n" * 8,
+    "\n" * 31,
+    "\n" * 32,
+    "\n" * 40 + "x",
+    "Emoji: \U0001F600\U0001F389\U0001F469\u200d\U0001F4BB y banderas \U0001F1EA\U0001F1F8.",
+    "中文测试：你好，世界。日本語のテキスト。한국어.",
+    "rare CJK: \U0002070E\U00020731\U00020779 and controls: \x01\x07\x1b[0m",
+    "<|turn>user\nHola<turn|>\n<|turn>model\n",
+    "  leading and trailing spaces   ",
+    "multiple     spaces\tand\ttabs",
+    "Números: 3.14159, 1e-10, -42, 1,000,000 y https://example.com/a?b=c&d=e",
+    'tokens <bos> and <eos> and <|"|>quoted<|"|> <|tool_call>call:f{}<tool_call|>',
+    "Ünïcödé àccents, e\u0301 and é, ﬁ ligature",
+]
+
+
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "El tiempo de una ciudad", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string", "description": "La ciudad"}, "days": {"type": "integer"},
+                                     "units": {"type": "string", "enum": ["c", "f"]}}, "required": ["city"]}}}
+SEARCH = {"type": "function", "function": {"name": "search", "description": "Busca en la web", "parameters": {
+    "type": "object", "properties": {"query": {"type": "string"}, "filters": {"type": "object", "properties": {"lang": {"type": "string"}}}},
+    "required": ["query"]}}}
+CALL_1 = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Lima", "days": 2}'}}
+CALL_2 = {"id": "call_2", "type": "function", "function": {"name": "search", "arguments": '{"query": "lluvia en Lima", "filters": {"lang": "es"}}'}}
+# Requests of OpenAI's API, as both servers take them.
+CONVERSATIONS = {
+    "system": {"messages": [{"role": "system", "content": "Eres un asistente breve."}, {"role": "user", "content": "¿Qué hora es en Madrid?"}]},
+    "turns": {"messages": [{"role": "user", "content": "Hola"}, {"role": "assistant", "content": "¡Hola! ¿En qué te ayudo?"},
+                           {"role": "user", "content": "Cuéntame un chiste corto."}]},
+    "tools": {"tools": [WEATHER, SEARCH], "messages": [{"role": "user", "content": "¿Qué tiempo hará en Lima?"}]},
+    "call": {"tools": [WEATHER], "messages": [{"role": "user", "content": "¿Qué tiempo hace en Lima?"},
+                                              {"role": "assistant", "content": "", "tool_calls": [CALL_1]},
+                                              {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 21, "sky": "nublado"}'}]},
+    "thinking": {"chat_template_kwargs": {"enable_thinking": True},
+                 "messages": [{"role": "system", "content": "Piensa antes de responder."}, {"role": "user", "content": "¿Cuánto es 17 por 23?"}]},
+    "calls": {"tools": [WEATHER, SEARCH], "messages": [
+        {"role": "user", "content": "¿Llueve en Lima?"}, {"role": "assistant", "content": "", "tool_calls": [CALL_1, CALL_2]},
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 21}'}, {"role": "tool", "tool_call_id": "call_2", "content": "Sin resultados"},
+        {"role": "assistant", "content": "En Lima hacen 21 grados y no llueve."}, {"role": "user", "content": "Gracias"}]},
+}
+
+
+def template(server="http://127.0.0.1:8019"):
+    out = {}
+    for name, body in CONVERSATIONS.items():
+        # llama-server thinks unless told not to; phoenix only when asked
+        body = {"chat_template_kwargs": {"enable_thinking": False}} | body
+        req = urllib.request.Request(server + "/apply-template", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        out[name] = {"request": body, "prompt": json.load(urllib.request.urlopen(req))["prompt"]}
+    (HERE / "gemma4-template.json").write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n")
+
+
+def tokens(gguf):
+    out = []
+    for text in TEXTS:
+        tool = Path(os.environ["LLAMA_CPP"]) / "llama-tokenize"
+        r = subprocess.run([tool, "-m", gguf, "--ids", "--log-disable", "--no-bos", "-p", text], capture_output=True, check=True)
+        out.append({"text": text, "ids": json.loads(r.stdout.decode().strip().splitlines()[-1])})
+    (HERE / "gemma4-tokens.json").write_text(json.dumps(out, ensure_ascii=False, indent=0) + "\n")
+
+
 def logits(server="http://127.0.0.1:8019"):
     rows = []
     for n in range(1, len(PROMPT) + 1):
@@ -157,4 +238,12 @@ def logits(server="http://127.0.0.1:8019"):
 
 
 if __name__ == "__main__":
-    logits() if sys.argv[1:] == ["logits"] else gguf()
+    match sys.argv[1:]:
+        case ["logits"]:
+            logits()
+        case ["tokens", g]:
+            tokens(g)
+        case ["template"]:
+            template()
+        case _:
+            gguf()

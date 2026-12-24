@@ -1,0 +1,306 @@
+{
+ "system": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "Eres un asistente breve."
+    },
+    {
+     "role": "user",
+     "content": "¿Qué hora es en Madrid?"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\nEres un asistente breve.<turn|>\n<|turn>user\n¿Qué hora es en Madrid?<turn|>\n<|turn>model\n"
+ },
+ "turns": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hola"
+    },
+    {
+     "role": "assistant",
+     "content": "¡Hola! ¿En qué te ayudo?"
+    },
+    {
+     "role": "user",
+     "content": "Cuéntame un chiste corto."
+    }
+   ]
+  },
+  "prompt": "<|turn>user\nHola<turn|>\n<|turn>model\n¡Hola! ¿En qué te ayudo?<turn|>\n<|turn>user\nCuéntame un chiste corto.<turn|>\n<|turn>model\n"
+ },
+ "tools": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "El tiempo de una ciudad",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "La ciudad"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Busca en la web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object",
+         "properties": {
+          "lang": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "¿Qué tiempo hará en Lima?"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>El tiempo de una ciudad<|\"|>,parameters:{properties:{city:{description:<|\"|>La ciudad<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:search{description:<|\"|>Busca en la web<|\"|>,parameters:{properties:{filters:{properties:{lang:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>},query:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>query<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\n¿Qué tiempo hará en Lima?<turn|>\n<|turn>model\n"
+ },
+ "call": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "El tiempo de una ciudad",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "La ciudad"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "¿Qué tiempo hace en Lima?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Lima\", \"days\": 2}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temp\": 21, \"sky\": \"nublado\"}"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>El tiempo de una ciudad<|\"|>,parameters:{properties:{city:{description:<|\"|>La ciudad<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\n¿Qué tiempo hace en Lima?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>,days:2}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21, \"sky\": \"nublado\"}<|\"|>}<tool_response|>"
+ },
+ "thinking": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "Piensa antes de responder."
+    },
+    {
+     "role": "user",
+     "content": "¿Cuánto es 17 por 23?"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\n<|think|>\nPiensa antes de responder.<turn|>\n<|turn>user\n¿Cuánto es 17 por 23?<turn|>\n<|turn>model\n"
+ },
+ "calls": {
+  "request": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "El tiempo de una ciudad",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "La ciudad"
+        },
+        "days": {
+         "type": "integer"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Busca en la web",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object",
+         "properties": {
+          "lang": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "¿Llueve en Lima?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Lima\", \"days\": 2}"
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": "{\"query\": \"lluvia en Lima\", \"filters\": {\"lang\": \"es\"}}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temp\": 21}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Sin resultados"
+    },
+    {
+     "role": "assistant",
+     "content": "En Lima hacen 21 grados y no llueve."
+    },
+    {
+     "role": "user",
+     "content": "Gracias"
+    }
+   ]
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>El tiempo de una ciudad<|\"|>,parameters:{properties:{city:{description:<|\"|>La ciudad<|\"|>,type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:search{description:<|\"|>Busca en la web<|\"|>,parameters:{properties:{filters:{properties:{lang:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>},query:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>query<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\n¿Llueve en Lima?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>,days:2}<tool_call|><|tool_call>call:search{filters:{lang:<|\"|>es<|\"|>},query:<|\"|>lluvia en Lima<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21}<|\"|>}<tool_response|><|tool_response>response:search{value:<|\"|>Sin resultados<|\"|>}<tool_response|>En Lima hacen 21 grados y no llueve.<turn|>\n<|turn>user\nGracias<turn|>\n<|turn>model\n"
+ }
+}
