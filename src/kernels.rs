@@ -85,6 +85,11 @@ pub struct Activations {
 impl Activations {
     /// `x` is whole rows of `cols`, a multiple of 32.
     pub fn set(&mut self, x: &[f32], cols: usize) {
+        self.set_with(x, cols, true);
+    }
+
+    /// `set`, and the rounding by 256 that only Q2_K and Q3_K take if `wide`.
+    pub fn set_with(&mut self, x: &[f32], cols: usize, wide: bool) {
         assert!(cols > 0 && cols % 32 == 0 && x.len() % cols == 0);
         let stride = cols.next_multiple_of(256);
         if (self.cols, self.stride) != (cols, stride) {
@@ -92,32 +97,30 @@ impl Activations {
             *self = Activations { cols, stride, ..Default::default() };
         }
         let (n, g) = (x.len() / cols * stride, stride / 16);
-        for v in [&mut self.codes, &mut self.wide] {
-            v.resize(n, 0);
-        }
+        let w = if wide { n } else { 0 };
+        self.codes.resize(n, 0);
+        self.wide.resize(w, 0);
         for v in [&mut self.scale, &mut self.offset] {
             v.resize(n / 16, 0.0);
         }
-        for v in [&mut self.sum, &mut self.wide_sum] {
-            v.resize(n / 16, 0);
-        }
-        self.wide_scale.resize(n / 256, 0.0);
+        self.sum.resize(n / 16, 0);
+        self.wide_sum.resize(w / 16, 0);
+        self.wide_scale.resize(w / 256, 0.0);
         let rows = (x.par_chunks_exact(cols), self.codes.par_chunks_exact_mut(stride), self.scale.par_chunks_exact_mut(g));
         let sums = (self.sum.par_chunks_exact_mut(g), self.offset.par_chunks_exact_mut(g));
-        let wide = (
-            self.wide.par_chunks_exact_mut(stride),
-            self.wide_scale.par_chunks_exact_mut(stride / 256),
-            self.wide_sum.par_chunks_exact_mut(g),
-        );
-        (rows, sums, wide).into_par_iter().with_min_len(8).for_each(
-            |((x, codes, scales), (sums, offsets), (wide, wide_scale, wide_sum))| {
-                for (b, (x, codes)) in x.chunks_exact(32).zip(codes.chunks_exact_mut(32)).enumerate() {
-                    let s = &mut sums[2 * b..][..2];
-                    let scale = quantize(x, codes, s);
-                    scales[2 * b..][..2].fill(scale);
-                    offsets[2 * b] = scale * s[0] as f32;
-                    offsets[2 * b + 1] = scale * s[1] as f32;
-                }
+        (rows, sums).into_par_iter().with_min_len(8).for_each(|((x, codes, scales), (sums, offsets))| {
+            for (b, (x, codes)) in x.chunks_exact(32).zip(codes.chunks_exact_mut(32)).enumerate() {
+                let s = &mut sums[2 * b..][..2];
+                let scale = quantize(x, codes, s);
+                scales[2 * b..][..2].fill(scale);
+                offsets[2 * b] = scale * s[0] as f32;
+                offsets[2 * b + 1] = scale * s[1] as f32;
+            }
+        });
+        if wide {
+            let rows = (x.par_chunks_exact(cols), self.wide.par_chunks_exact_mut(stride));
+            let sums = (self.wide_scale.par_chunks_exact_mut(stride / 256), self.wide_sum.par_chunks_exact_mut(g));
+            (rows, sums).into_par_iter().with_min_len(8).for_each(|((x, wide), (wide_scale, wide_sum))| {
                 for (b, (wide, scale)) in wide.chunks_exact_mut(256).zip(wide_scale).enumerate() {
                     let (x, sums) = (&x[256 * b..x.len().min(256 * b + 256)], &mut wide_sum[16 * b..][..16]);
                     *scale = if x.len() == 256 {
@@ -129,8 +132,8 @@ impl Activations {
                         quantize(&whole, wide, sums)
                     };
                 }
-            },
-        );
+            });
+        }
         self.split_sums();
         self.mix();
     }
@@ -150,7 +153,7 @@ impl Activations {
     fn split_sums(&mut self) {
         let (blocks, g, rows) = (self.stride / 256, self.stride / 16, self.rows());
         self.fours.clear();
-        if !cfg!(target_arch = "aarch64") || rows == 0 {
+        if !cfg!(target_arch = "aarch64") || rows == 0 || self.wide_sum.is_empty() {
             return;
         }
         self.fours.resize(rows.div_ceil(4) * blocks * 128, 0);
@@ -187,9 +190,11 @@ impl Activations {
             self.scale.extend_from_slice(&src.scale[r * g..][..g]);
             self.sum.extend_from_slice(&src.sum[r * g..][..g]);
             self.offset.extend_from_slice(&src.offset[r * g..][..g]);
-            self.wide.extend_from_slice(&src.wide[r * c..][..c]);
-            self.wide_scale.extend_from_slice(&src.wide_scale[r * c / 256..][..c / 256]);
-            self.wide_sum.extend_from_slice(&src.wide_sum[r * g..][..g]);
+            if !src.wide.is_empty() {
+                self.wide.extend_from_slice(&src.wide[r * c..][..c]);
+                self.wide_scale.extend_from_slice(&src.wide_scale[r * c / 256..][..c / 256]);
+                self.wide_sum.extend_from_slice(&src.wide_sum[r * g..][..g]);
+            }
         }
         self.split_sums();
         self.mix();
@@ -222,6 +227,7 @@ fn quantize_scalar(x: &[f32], codes: &mut [i8], sums: &mut [i32]) -> f32 {
 pub fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind, first: usize) {
     let n = from.len();
     assert!(from.end <= a.rows() && n > 0 && out.len() % n == 0);
+    assert!(a.wide.len() == a.codes.len() || !matches!(kind, Kind::Q2K | Kind::Q3K), "Q2_K and Q3_K take the rounding by 256");
     let rb = kind.row_bytes(a.cols).expect("rows of whole blocks");
     let w = &w[first * rb..][..out.len() / n * rb];
     if kind.is_float() {
@@ -303,6 +309,7 @@ pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize
     }
     let n = from.len();
     if matches!(kind, Kind::Q2K | Kind::Q3K) {
+        assert!(a.wide.len() == a.codes.len(), "Q2_K and Q3_K take the rounding by 256");
         let mut blocks = Vec::new();
         for (y, w) in out.chunks_exact_mut(n).zip(w.chunks_exact(kind.row_bytes(a.cols).unwrap())) {
             unpack_row(kind, w, &mut blocks);

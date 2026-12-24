@@ -160,6 +160,31 @@ fn matmul_puts_each_output_in_its_place() {
 }
 
 #[test]
+fn activations_without_the_rounding_by_256() {
+    // every kind but Q2_K and Q3_K gives the same without it, and those two refuse to go without it
+    for (kind, w, _) in golden() {
+        let x = noise(9 * 1024, 21);
+        let mut narrow = Activations::default();
+        narrow.set_with(&x, 1024, false);
+        let (mut want, mut got) = (vec![0.0; 9 * 4], vec![0.0; 9 * 4]);
+        matmul(&mut want, &activations(&x, 1024), &w, kind);
+        if matches!(kind, Kind::Q2K | Kind::Q3K) {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| matmul(&mut got, &narrow, &w, kind))).is_err(), "{kind:?}");
+            continue;
+        }
+        matmul(&mut got, &narrow, &w, kind);
+        assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{kind:?}");
+        // and gathered rows of them
+        let mut g = Activations::default();
+        g.gather(&narrow, &[4, 1]);
+        let mut two = vec![0.0; 2 * 4];
+        matmul(&mut two, &g, &w, kind);
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!((bits(&two[..4]), bits(&two[4..])), (bits(&want[16..20]), bits(&want[4..8])), "{kind:?} gathered");
+    }
+}
+
+#[test]
 fn gathered_rows_are_the_same_rows() {
     let (kind, w, _) = golden().remove(8);
     let a = activations(&noise(5 * 1024, 3), 1024);

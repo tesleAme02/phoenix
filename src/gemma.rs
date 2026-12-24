@@ -4,7 +4,7 @@
 //! only the rows whose scores are asked for. Each token has an embedding of its own for every
 //! layer, which the layer's output takes in, and the scores are capped.
 
-use crate::gguf::Config;
+use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
 use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
 use crate::sys::AlignedBuf;
@@ -12,7 +12,6 @@ use crate::{Error, Result};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
-use std::sync::OnceLock;
 
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
 /// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part.
@@ -59,6 +58,8 @@ pub(crate) struct Gemma {
     /// The oldest position that the rings still hold.
     low: usize,
     kept: Option<Kept>,
+    /// Whether a weight is Q2_K or Q3_K, whose kernels take the activations rounded by 256 too.
+    wide: bool,
 }
 
 /// What the local layers that keep their keys held of the window before `at`, which an answer longer
@@ -100,29 +101,32 @@ fn head(
         .collect()
 }
 
-/// Rows of `cols` floats, and the same rows as int8 once a weight that is not of floats wants them.
+/// Rows of `cols` floats, and the same rows as int8 for the weights that are not of floats.
 struct Input<'a> {
     x: &'a [f32],
     cols: usize,
-    a: OnceLock<Activations>,
+    a: Option<Activations>,
 }
 
 impl<'a> Input<'a> {
-    fn new(x: &'a [f32], cols: usize) -> Input<'a> {
-        Input { x, cols, a: OnceLock::new() }
+    /// `x` for the weights `ws`: as int8 too if one of them takes it so, made here and not when it
+    /// is first wanted, as products that share it go at once, and one of them that made it while
+    /// another waited for it could end up waiting for itself. `wide` as `Gemma::wide`.
+    fn new(x: &'a [f32], cols: usize, wide: bool, ws: &[&Weight]) -> Input<'a> {
+        let a = ws.iter().any(|w| !w.kind.is_float()).then(|| {
+            let mut a = Activations::default();
+            a.set_with(x, cols, wide);
+            a
+        });
+        Input { x, cols, a }
     }
     /// y = x . w, for every row of x
     fn mul(&self, w: &Weight) -> Vec<f32> {
         let mut y = vec![0.0; self.x.len() / self.cols * w.rows];
-        if w.kind.is_float() {
-            k::matmul_floats(&mut y, self.x, self.cols, w.data(), w.kind);
-        } else {
-            let a = self.a.get_or_init(|| {
-                let mut a = Activations::default();
-                a.set(self.x, self.cols);
-                a
-            });
-            w.matmul(&mut y, a);
+        match &self.a {
+            _ if w.kind.is_float() => k::matmul_floats(&mut y, self.x, self.cols, w.data(), w.kind),
+            Some(a) => w.matmul(&mut y, a),
+            None => unreachable!("an input made for weights of floats only"),
         }
         y
     }
@@ -168,15 +172,23 @@ impl Gemma {
         let mut proj_norm = l.floats("per_layer_proj_norm.weight", 1, p)?;
         proj_norm.iter_mut().for_each(|w| *w *= 1.0 / 2f32.sqrt());
         let rope_freqs = if some("rope_freqs.weight") { l.floats("rope_freqs.weight", 1, c.rotary / 2)? } else { Vec::new() };
+        let model_proj = l.weight("per_layer_model_proj.weight", c.layers * p, d)?;
+        let q23 = |w: &Weight| matches!(w.kind, Kind::Q2K | Kind::Q3K);
+        let wide = q23(&model_proj)
+            || layers.iter().any(|l| {
+                let kv = l.kv.iter().flat_map(|(k, v)| std::iter::once(k).chain(v));
+                [&l.q, &l.out, &l.gate, &l.up, &l.down, &l.inp_gate, &l.proj].into_iter().chain(kv).any(q23)
+            });
         Ok(Gemma {
             layers,
             per_layer: l.in_file("per_layer_token_embd.weight", c.vocab, c.layers * p)?,
-            model_proj: l.weight("per_layer_model_proj.weight", c.layers * p, d)?,
+            model_proj,
             proj_norm,
             rope_freqs,
             ring: ring(g, chunk),
             low: 0,
             kept: None,
+            wide,
         })
     }
 
@@ -258,7 +270,7 @@ impl Gemma {
         stop: &mut (dyn FnMut() -> bool + Send),
     ) -> Result<Option<Vec<f32>>> {
         let g = c.gemma.as_ref().expect("a Gemma");
-        let (d, p, rows, all) = (c.hidden, g.per_layer, ids.len(), c.layers * g.per_layer);
+        let (d, p, rows, all, wide) = (c.hidden, g.per_layer, ids.len(), c.layers * g.per_layer, self.wide);
         if pos.saturating_sub(g.window - 1) < self.low {
             return Err(Error::Format(format!("the local layers no longer hold the positions before {pos}")));
         }
@@ -277,12 +289,18 @@ impl Gemma {
 
         // each layer's own embedding of each row: the table's, and x's projected, a block at a time
         let mut ple = vec![0.0; rows * all];
-        self.per_layer.rows(output, ids, &mut ple)?;
-        let table = (p as f32).sqrt() / 2f32.sqrt();
-        let s = 1.0 / (d as f32).sqrt();
-        for (ple, x) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)) {
-            let mut projected = Input::new(x, d).mul(&self.model_proj);
+        let (table, s) = ((p as f32).sqrt() / 2f32.sqrt(), 1.0 / (d as f32).sqrt());
+        let project = |x: &[f32]| {
+            let mut projected = Input::new(x, d, wide, &[&self.model_proj]).mul(&self.model_proj);
             projected.par_chunks_exact_mut(p).with_min_len(SMALL / p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
+            projected
+        };
+        // the table's rows come from the disk while the first block is projected: a row alone, as
+        // in writing, waits for the disk otherwise
+        let (read, mut first) = rayon::join(|| self.per_layer.rows(output, ids, &mut ple), || project(&x[..rows.min(BLOCK) * d]));
+        read?;
+        for (b, (ple, x)) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)).enumerate() {
+            let projected = if b == 0 { std::mem::take(&mut first) } else { project(x) };
             ple.par_iter_mut().zip(&projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
         }
 
@@ -318,7 +336,9 @@ impl Gemma {
             let angles = if local { &local_angles[first..] } else { &global_angles[first..] };
             let layer = &mut self.layers[l];
             let h = normed(&x, &layer.norm, c.eps);
-            let input = Input::new(&h, d);
+            let ws: Vec<&Weight> =
+                std::iter::once(&layer.q).chain(layer.kv.iter().flat_map(|(k, v)| std::iter::once(k).chain(v))).collect();
+            let input = Input::new(&h, d, wide, &ws);
             let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
                 m.par_chunks_exact_mut(per_row * hd).with_min_len(16).zip(angles).for_each(|(m, angles)| {
                     for h in m.chunks_exact_mut(hd) {
@@ -327,12 +347,13 @@ impl Gemma {
                     }
                 })
             };
-            let mut q = input.mul(&layer.q);
+            // the queries, keys and values at once: threads done with one take on the others
+            let kv = |(wk, wv): &(Weight, Option<Weight>)| rayon::join(|| input.mul(wk), || wv.as_ref().map(|w| input.mul(w)));
+            let (mut q, kv) = rayon::join(|| input.mul(&layer.q), || layer.kv.as_ref().map(kv));
             heads(&mut q, c.heads, &layer.q_norm);
-            if let Some((wk, wv)) = &layer.kv {
-                let mut key = input.mul(wk);
+            if let Some((mut key, value)) = kv {
                 // the keys' projection, before their norm and turn, if there are no values
-                let mut value = wv.as_ref().map_or_else(|| key.clone(), |w| input.mul(w));
+                let mut value = value.unwrap_or_else(|| key.clone());
                 heads(&mut key, c.kv_heads, &layer.k_norm);
                 let ones = vec![1.0; hd];
                 value.par_chunks_exact_mut(hd).with_min_len(SMALL / hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
@@ -345,25 +366,25 @@ impl Gemma {
             }
             let attended = self.attend(c, l, &q, pos + first, n);
             let layer = &self.layers[l];
-            let o = Input::new(&attended, c.heads * hd).mul(&layer.out);
+            let o = Input::new(&attended, c.heads * hd, wide, &[&layer.out]).mul(&layer.out);
             add(&mut x, &normed(&o, &layer.post_attention, c.eps));
 
             for (b, x) in x.chunks_mut(BLOCK * d).enumerate() {
                 let f = normed(x, &layer.ffn_norm, c.eps);
-                let input = Input::new(&f, d);
+                let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
                 let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
                 inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
                 drop(up);
-                let y = Input::new(&inner, layer.gate.rows).mul(&layer.down);
+                let y = Input::new(&inner, layer.gate.rows, wide, &[&layer.down]).mul(&layer.down);
                 drop(inner);
                 add(x, &normed(&y, &layer.post_ffw, c.eps));
 
-                let (mut e, at) = (Input::new(x, d).mul(&layer.inp_gate), first + b * BLOCK);
+                let (mut e, at) = (Input::new(x, d, wide, &[&layer.inp_gate]).mul(&layer.inp_gate), first + b * BLOCK);
                 e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
                     k::gelu(e);
                     e.iter_mut().zip(&ple[(at + s) * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
                 });
-                let y = Input::new(&e, p).mul(&layer.proj);
+                let y = Input::new(&e, p, wide, &[&layer.proj]).mul(&layer.proj);
                 add(x, &normed(&y, &layer.post_norm, c.eps));
                 x.par_iter_mut().with_min_len(SMALL).for_each(|v| *v *= layer.scale);
             }
