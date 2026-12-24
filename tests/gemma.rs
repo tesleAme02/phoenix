@@ -69,6 +69,39 @@ fn gemma_rewind_past_the_ring() {
     assert_eq!(go(&mut m, &ids[..30], 0), fresh);
 }
 
+/// An answer longer than the rings takes from them the prompt's last positions, which `keep` copied:
+/// the conversation goes back to the end of the prompt, not to the start.
+#[test]
+fn gemma_kept_window_outlives_a_long_answer() {
+    let d = family("gemma4", "kept");
+    let ids: Vec<u32> = (0..400u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+    let other: Vec<u32> = (0..30u32).map(|i| (i * 31 + 7) % 512).collect();
+    let mut m = load(&d, 4);
+    go(&mut m, &ids[..100], 0);
+    m.keep();
+    // 300 positions more: the rings, of 264, hold from 136 on
+    go(&mut m, &ids[100..], 100);
+    // 120 needs 117 to 119, which are gone; the copy has 97 to 99
+    assert_eq!(m.rewind(120), 100);
+    let fresh = go(&mut load(&d, 4), &[&ids[..100], &other].concat(), 0);
+    assert_eq!(go(&mut m, &other, 100), fresh);
+}
+
+/// Other tokens before where `keep` copied the window make the copy another conversation's.
+#[test]
+fn gemma_kept_window_goes_with_its_tokens() {
+    let d = family("gemma4", "stale");
+    let ids: Vec<u32> = (0..100u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+    let other: Vec<u32> = (0..350u32).map(|i| (i * 31 + 7) % 512).collect();
+    let mut m = load(&d, 4);
+    go(&mut m, &ids, 0);
+    m.keep();
+    assert_eq!(m.rewind(50), 50);
+    go(&mut m, &other, 50);
+    // 100 needs 97 to 99, which the rings no longer hold, and which were others than the copy's
+    assert_eq!(m.rewind(100), 0);
+}
+
 /// gemma-4-E4B-it against llama.cpp b13660 on the CPU (tests/families/gemma4.py text): given the
 /// tokens that llama.cpp wrote after three requests, phoenix's likeliest is llama.cpp's but where
 /// llama.cpp's two likeliest are within 0.05 of each other, and the probabilities of the 10 likeliest

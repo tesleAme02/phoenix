@@ -335,7 +335,8 @@ besides the weights and the conversation the engine held 657 MB in parts of 1024
 22 MB over `--ram`. A part goes through the FFN and those embeddings in blocks of 256 rows now: 445 MB
 in parts of 1024. The texts are the same. The speeds were taken with the screen locked, so only
 roughly: reading 73.4 to 76.6 tok/s before and 73.5 to 73.6 now, writing 12.5 to 12.6 and 12.3 to 12.4.
-What is set aside counts a block now, and a context of 8192 tokens needs 3.76 GB.
+What is set aside counts a block now, and a context of 8192 tokens needs 3.76 GB; 3.78 with the copy
+of the window of [the next turn](#the-next-turn).
 
 ### Against llama.cpp
 
@@ -375,3 +376,21 @@ phoenix wins 2 tasks and loses none of the 60, wins one and loses one of the 21:
 47. Greedy answers part where two tokens nearly tie, so a task here or there goes either way. Both
 exams took 50 min, llama.cpp's 37, with the screen locked; llama.cpp's own peak, 375 MB, leaves out the
 weights that it maps from the file.
+
+### The next turn
+
+The local layers keep 512 + 1024 + 256 positions. An answer longer than 1281 tokens past where the
+next prompt stops being the same took from them the window that the next turn needs, and the whole
+conversation was read again. Thinking does that every time, as the template leaves the thoughts out.
+At the end of each prompt the local layers' window is copied now, 21 MB, and the next turn goes back
+to it. Serving with `--ram 3.8` the long prompt and a request after it, 2026-12-24, with the screen
+unlocked, two runs of each binary; the first token of the second turn:
+
+| Second turn | Its prompt | Before | Now |
+|---|---|---|---|
+| after a copy of 1500 tokens, which the client keeps as another answer | 2448 | 32.2, 32.8 s | 0.4, 0.4 s |
+| after thinking, 2211 tokens | 3715 | 50.6, 50.7 s | 18.0, 18.2 s |
+
+Both binaries wrote the same texts, byte for byte, in all four turns. After thinking, the turn reads
+again only the answer, which the template puts where the thoughts were. Serving peaked at 3.63 and
+3.64 GB.

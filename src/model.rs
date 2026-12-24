@@ -368,7 +368,9 @@ impl Model {
     /// Goes back to the first `len` tokens, or to as many of them as it can. How many those are.
     pub fn rewind(&mut self, len: usize) -> usize {
         if let Some(g) = &mut self.gemma {
-            return g.rewind(&self.c, len);
+            let at = g.rewind(&self.c, len);
+            self.memory.at = Some(at);
+            return at;
         }
         if !self.one_way() || self.memory.at == Some(len) {
             return len;
@@ -388,6 +390,9 @@ impl Model {
 
     /// Keeps a copy of what it holds now, for `rewind`.
     pub fn keep(&mut self) {
+        if let (Some(g), Some(at)) = (&mut self.gemma, self.memory.at) {
+            return g.keep(&self.c, at);
+        }
         if let Some(at) = self.memory.at.filter(|_| self.one_way()) {
             let states = self.states().map(|s| s.clone()).collect();
             self.memory.kept = Some((at, states));
@@ -738,10 +743,10 @@ fn expert_a_layer(g: &Gguf) -> u64 {
 
 /// Keys and values of `len` positions, in whole steps, and the other layers' memories and their copy;
 /// for Gemma, of the global layers that keep theirs, and the local layers' rings, which a longer
-/// `chunk` makes longer.
+/// `chunk` makes longer, with a copy of their window.
 fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
     if let Some(g) = &c.gemma {
-        let (len, ring) = (len.next_multiple_of(KV_STEP), gemma::ring(g, chunk));
+        let (len, ring) = (len.next_multiple_of(KV_STEP), gemma::ring(g, chunk) + g.window - 1);
         let kept = |l: usize| if g.local[l] { ring } else { len } * c.kv_heads * c.head_dim_of(l) * 4;
         return (0..g.own_kv).map(kept).sum::<usize>() as u64;
     }
@@ -880,7 +885,7 @@ mod tests {
             assert!(scratch(&c, rows) >= needed, "in parts of {rows}: {} < {needed}", scratch(&c, rows));
         }
         // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the
-        // 20 local ones, rings of 512 + 1024 + 256 positions of 2 heads of 256
-        assert_eq!(conversation_bytes(&c, 8192, 1024), (4 * 8192 * 2 * 2 * 512 * 2 + 20 * 1792 * 2 * 2 * 256 * 2) as u64);
+        // 20 local ones, rings of 512 + 1024 + 256 positions of 2 heads of 256, and a copy of 511
+        assert_eq!(conversation_bytes(&c, 8192, 1024), (4 * 8192 * 2 * 2 * 512 * 2 + 20 * (1792 + 511) * 2 * 2 * 256 * 2) as u64);
     }
 }

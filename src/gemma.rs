@@ -56,6 +56,15 @@ pub(crate) struct Gemma {
     ring: usize,
     /// The oldest position that the rings still hold.
     low: usize,
+    kept: Option<Kept>,
+}
+
+/// What the local layers that keep their keys held of the window before `at`, which an answer longer
+/// than their rings takes from them: keys and values, f16 [position][kv head][head_dim], a layer.
+#[derive(Default)]
+struct Kept {
+    at: usize,
+    layers: Vec<(Vec<f16>, Vec<f16>)>,
 }
 
 /// The positions a local layer keeps: its window and a part of the prompt, and some more to go back.
@@ -165,6 +174,7 @@ impl Gemma {
             rope_freqs,
             ring: ring(g, chunk),
             low: 0,
+            kept: None,
         })
     }
 
@@ -185,15 +195,50 @@ impl Gemma {
         Ok(())
     }
 
+    /// Copies the local layers' keys and values of the window before `at`, for `rewind` to go back
+    /// there once a longer answer has taken them from the rings.
+    pub(crate) fn keep(&mut self, c: &Config, at: usize) {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let from = at.saturating_sub(g.window - 1);
+        let mut kept = self.kept.take().unwrap_or_default();
+        let locals: Vec<_> = self.layers.iter().enumerate().take(g.own_kv).filter(|&(i, _)| g.local[i]).collect();
+        kept.layers.resize_with(locals.len(), Default::default);
+        for ((i, layer), (keys, values)) in locals.into_iter().zip(&mut kept.layers) {
+            let kv = c.kv_heads * c.head_dim_of(i);
+            for (copy, bufs) in [(keys, &layer.keys), (values, &layer.values)] {
+                copy.clear();
+                copy.reserve_exact((at - from) * kv);
+                head(bufs, self.ring, true, kv, 0..kv, from..at).into_iter().for_each(|h| copy.extend_from_slice(h));
+            }
+        }
+        kept.at = at;
+        self.kept = Some(kept);
+    }
+
     /// Goes back to the first `len` positions if the rings still hold the window before them; to
-    /// the start if not. Where it went.
+    /// where `keep` copied it, if that is not after them; to the start if not. Where it went.
     pub(crate) fn rewind(&mut self, c: &Config, len: usize) -> usize {
-        let window = c.gemma.as_ref().expect("a Gemma").window;
-        if len.saturating_sub(window - 1) >= self.low {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        if len.saturating_sub(g.window - 1) >= self.low {
             return len;
         }
-        self.low = 0;
-        0
+        let Some(kept) = self.kept.as_ref().filter(|k| k.at <= len) else {
+            self.low = 0;
+            return 0;
+        };
+        let from = kept.at.saturating_sub(g.window - 1);
+        let locals = self.layers.iter_mut().enumerate().take(g.own_kv).filter(|(i, _)| g.local[*i]);
+        for ((i, layer), (keys, values)) in locals.zip(&kept.layers) {
+            let kv = c.kv_heads * c.head_dim_of(i);
+            for (copy, bufs) in [(keys, &mut layer.keys), (values, &mut layer.values)] {
+                for (t, h) in (from..kept.at).zip(copy.chunks_exact(kv)) {
+                    let (b, at) = place(self.ring, true, t, kv);
+                    bufs[b].halves_mut()[at..][..kv].copy_from_slice(h);
+                }
+            }
+        }
+        self.low = from;
+        kept.at
     }
 
     /// The layers over a part of a conversation: `ids` after `pos` tokens, with `x` their rows of
@@ -220,6 +265,10 @@ impl Gemma {
             return Err(Error::Format(format!("{rows} tokens at once do not fit beside the local layers' window")));
         }
         self.low = self.low.max((pos + rows).saturating_sub(self.ring));
+        // the positions it copied may get other tokens
+        if self.kept.as_ref().is_some_and(|k| pos < k.at) {
+            self.kept = None;
+        }
         let scale = (d as f32).sqrt();
         x.par_iter_mut().for_each(|v| *v *= scale);
 

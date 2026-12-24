@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 8.485.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 8.563.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -62,13 +62,14 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y sirviendo no pasa de
    3,60 GB. Detalles en [benchmark.md](benchmark.md).
    **Gemma 4 E4B (2026-12-23 y 24):** una familia que colibri no tiene, comparada con llama.cpp
-   b13660. Los mismos tokens y la misma plantilla; las capas locales guardan solo su ventana, las 18
-   últimas usan las claves de otras y calculan solo lo que hace falta, y la tabla de 1,94 GB de
-   embeddings por capa se queda en el disco. Paso a paso, sus probabilidades se separan de las de
-   llama.cpp en la CPU lo mismo que las de llama.cpp en la GPU. Con `--ram 3.8` no pasa de 3,64 GB
-   sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca 36/60 y 11/21.
-   Escribe unos 12 tokens por segundo, medidos con la pantalla bloqueada; llama.cpp, 14 en las mismas
-   condiciones. Detalles en [benchmark.md](benchmark.md).
+   b13660. Los mismos tokens y la misma plantilla; las capas locales guardan solo su ventana, y una
+   copia de ella al final de cada prompt para que el turno siguiente no relea la conversación tras
+   una respuesta larga; las 18 últimas usan las claves de otras y calculan solo lo que hace falta, y
+   la tabla de 1,94 GB de embeddings por capa se queda en el disco. Paso a paso, sus probabilidades
+   se separan de las de llama.cpp en la CPU lo mismo que las de llama.cpp en la GPU. Con `--ram 3.8`
+   no pasa de 3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca
+   36/60 y 11/21. Escribe unos 12 tokens por segundo, medidos con la pantalla bloqueada; llama.cpp,
+   14 en las mismas condiciones. Detalles en [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
    recurrente no se puede rebobinar) y la cabeza MTP; la velocidad de Gemma 4 frente a llama.cpp con
    la pantalla desbloqueada, y sus otros tamaños.
