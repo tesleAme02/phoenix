@@ -356,6 +356,22 @@ Served, it asked for the weather tool as both OpenAI's and Anthropic's APIs say,
 the days, and then answered from what the tool gave. Thinking on the tank's problem, it wrote 1715
 characters of thoughts to llama.cpp's 1819, beginning with the same words; both found 36/7 hours.
 
+### Speed
+
+The long prompt and 300 tokens after it, with `phoenix run` at `--ram 3.8` and with llama.cpp
+b13660's `llama-completion` on the CPU alone (`-dev none -ngl 0`), both on 4 threads and greedy.
+2026-12-24, the screen unlocked and nothing else running, pairs in both orders after a minute's
+rest:
+
+| Engine | Prompt, s | Reading, tok/s | Writing, tok/s | Peak |
+|---|---|---|---|---|
+| phoenix `91723f6` | 29.5 30.2 30.4 30.5 | 80.6 | 12.9 to 13.1 | 3.47 to 3.56 GB |
+| llama.cpp | 19.5 19.6 19.4 19.3 | 125.1 | 13.9 to 14.1 | 3.27 GB |
+
+llama.cpp reads the prompt 1.55 times as fast and writes 8 % faster. The two texts are the same for
+63 tokens; at the 64th, llama.cpp's two likeliest, " knobs" and " runtime", are 0.240 and 0.210, and
+phoenix takes the second.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
