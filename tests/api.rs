@@ -196,6 +196,31 @@ fn bad_requests_say_what_is_wrong() {
         assert_eq!((s, e["error"]["param"].as_str()), (400, Some(param)), "{more}: {e}");
         assert_eq!(e["error"]["type"], "invalid_request_error");
     }
+    let function = json!({"type": "function", "name": "f"});
+    for (more, param) in [
+        (json!({"input": []}), "input"),
+        (json!({"input": null}), "input"),
+        (json!({"input": "long ".repeat(200)}), "input"),
+        (json!({"input": [{"role": "robot", "content": "x"}]}), "input.0"),
+        (json!({"input": [{"role": "user", "content": [{"type": "input_image"}]}]}), "input.0"),
+        // what it does not keep, nor run
+        (json!({"input": [{"type": "item_reference", "id": "msg_1"}]}), "input.0"),
+        (json!({"input": [{"type": "web_search_call"}]}), "input.0"),
+        (json!({"previous_response_id": "resp_1"}), "previous_response_id"),
+        (json!({"conversation": "conv_1"}), "conversation"),
+        (json!({"background": true}), "background"),
+        (json!({"prompt": {"id": "p"}}), "prompt"),
+        (json!({"tools": [{"type": "web_search"}]}), "tools"),
+        (json!({"tools": [function], "tool_choice": {"type": "function", "name": "g"}}), "tool_choice"),
+        (json!({"max_output_tokens": 0}), "max_output_tokens"),
+        (json!({"text": {"format": {"type": "xml"}}}), "text.format"),
+        (json!({"reasoning": {"effort": "lots"}}), "reasoning.effort"),
+    ] {
+        let mut b = json!({"input": "Hi"});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, e) = post(to, "/v1/responses", b);
+        assert_eq!((s, e["error"]["param"].as_str()), (400, Some(param)), "{more}: {e}");
+    }
     // the stream had not started, so this is an error like the others
     let long = json!({"messages": [{"role": "user", "content": "long ".repeat(200)}], "stream": true});
     let (s, e) = post(to, "/v1/chat/completions", long);
@@ -413,9 +438,20 @@ fn conversations_reach_the_template() {
         {"role": "assistant", "content": "Yes", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]},
         {"role": "tool", "tool_call_id": "1", "content": "done"},
         {"role": "user", "content": "and"}]});
+    // OpenAI's newer API tells apart the thoughts, the text and the calls of a turn
+    let responses = json!({"instructions": "Be brief.", "max_output_tokens": 1, "tools": [{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {}}}], "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "Go"}]},
+        {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "hm"}]},
+        {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Yes", "annotations": []}]},
+        {"type": "function_call", "id": "fc_1", "call_id": "1", "name": "f", "arguments": "{\"a\": 1}"},
+        {"type": "function_call_output", "call_id": "1", "output": "done"},
+        {"type": "message", "role": "user", "content": "and"}]});
     let a = count("/v1/messages/count_tokens", anthropic)["input_tokens"].as_u64().unwrap();
     let o = count("/v1/chat/completions", openai.clone())["usage"]["prompt_tokens"].as_u64().unwrap();
-    assert_eq!(a, o);
+    let r = count("/v1/responses", responses)["usage"].clone();
+    assert_eq!((a, &r["input_tokens"]), (o, &json!(o)));
+    // word for word: all but the last token of it had been read
+    assert_eq!(r["input_tokens_details"]["cached_tokens"], o - 1);
     let with = |choice: Value| {
         let mut b = openai.clone();
         b["tool_choice"] = choice;
@@ -752,4 +788,121 @@ fn conversations_take_turns() {
             talk.extend([a["choices"][0]["message"].clone(), json!({"role": "user", "content": "Go on."})]);
         }
     }
+}
+
+/// What the events of a response add up to, each of them checked against those before it.
+fn added_up(events: &[(String, Value)]) -> Value {
+    let mut items: Vec<Value> = Vec::new();
+    for (i, (name, e)) in events.iter().enumerate() {
+        assert_eq!((&e["type"], &e["sequence_number"]), (&json!(name), &json!(i)));
+        let at = e["output_index"].as_u64().unwrap_or(0) as usize;
+        assert!(e.get("item_id").is_none_or(|id| *id == items[at]["id"]), "{e}");
+        let add = |to: &mut Value| *to = (to.as_str().unwrap().to_string() + e["delta"].as_str().unwrap()).into();
+        match &name[..] {
+            "response.created" | "response.in_progress" => {
+                assert_eq!((&e["response"]["status"], &e["response"]["output"]), (&json!("in_progress"), &json!([])))
+            }
+            "response.output_item.added" => {
+                assert_eq!((at, &e["item"]["status"]), (items.len(), &json!("in_progress")));
+                items.push(e["item"].clone());
+            }
+            "response.content_part.added" => items[at]["content"] = json!([e["part"]]),
+            "response.output_text.delta" | "response.reasoning_text.delta" => add(&mut items[at]["content"][0]["text"]),
+            "response.output_text.done" | "response.reasoning_text.done" => assert_eq!(items[at]["content"][0]["text"], e["text"]),
+            "response.content_part.done" => assert_eq!(items[at]["content"][0], e["part"]),
+            "response.function_call_arguments.delta" => add(&mut items[at]["arguments"]),
+            "response.function_call_arguments.done" => assert_eq!(items[at]["arguments"], e["arguments"]),
+            "response.output_item.done" => {
+                items[at]["status"] = e["item"]["status"].clone();
+                assert_eq!(items[at], e["item"]);
+            }
+            _ => {
+                assert_eq!((name[..].strip_prefix("response."), i), (e["response"]["status"].as_str(), events.len() - 1));
+                assert_eq!(e["response"]["output"], json!(items));
+                return e["response"].clone();
+            }
+        }
+    }
+    panic!("it does not end");
+}
+
+/// OpenAI's newer API says the same another way.
+#[test]
+fn responses() {
+    let to = start("api-responses", 4096, settings());
+    let text = |r: &Value| r["output"][0]["content"][0]["text"].as_str().unwrap().to_string();
+    let (_, chat) = post(to, "/v1/chat/completions", json!({"messages": hello(), "max_tokens": 12, "temperature": 0}));
+    let ask = json!({"input": "Hi", "max_output_tokens": 12, "temperature": 0, "store": true, "metadata": {"a": "b"}});
+    let (s, r) = post(to, "/v1/responses", ask.clone());
+    assert_eq!((s, &r["object"], &r["status"]), (200, &json!("response"), &json!("incomplete")), "{r}");
+    assert_eq!(r["incomplete_details"], json!({"reason": "max_output_tokens"}));
+    assert_eq!(text(&r), chat["choices"][0]["message"]["content"]);
+    assert_eq!((&r["output"][0]["type"], &r["output"][0]["role"]), (&json!("message"), &json!("assistant")));
+    let usage = &chat["usage"];
+    assert_eq!((&r["usage"]["input_tokens"], &r["usage"]["output_tokens"]), (&usage["prompt_tokens"], &json!(12)));
+    assert_eq!(r["usage"]["total_tokens"], usage["total_tokens"]);
+    // what it was asked, but it keeps nothing
+    assert_eq!((&r["temperature"], &r["max_output_tokens"], &r["metadata"]["a"]), (&json!(0), &json!(12), &json!("b")));
+    assert_eq!((&r["store"], &r["tools"], &r["instructions"], &r["error"]), (&json!(false), &json!([]), &Value::Null, &Value::Null));
+    let events = stream(to, "/v1/responses", ask);
+    let whole = added_up(&events);
+    assert_eq!((text(&whole), &whole["usage"]["total_tokens"]), (text(&r), &r["usage"]["total_tokens"]));
+    assert!(events.iter().filter(|e| e.0 == "response.output_text.delta").count() > 1);
+
+    let schema = json!({"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}});
+    let format = json!({"input": "Hi", "text": {"format": {"type": "json_schema", "name": "x", "schema": schema, "strict": true}}});
+    let r = post(to, "/v1/responses", format).1;
+    assert_eq!((&r["status"], &r["incomplete_details"]), (&json!("completed"), &Value::Null));
+    assert!(serde_json::from_str::<Value>(&text(&r)).unwrap()["ok"].is_boolean(), "{r}");
+
+    // calls, and what is said after they are answered
+    let tools = json!([{"type": "function", "name": "light", "strict": true,
+                        "parameters": {"type": "object", "required": ["on"], "properties": {"on": {"type": "boolean"}}}}]);
+    let ask = json!({"input": "Hi", "tools": tools, "tool_choice": "required", "parallel_tool_calls": false, "seed": 3, "max_output_tokens": 900});
+    let r = post(to, "/v1/responses", ask.clone()).1;
+    let whole = added_up(&stream(to, "/v1/responses", ask.clone()));
+    for r in [&r, &whole] {
+        let call = &r["output"][0];
+        assert_eq!(
+            (&call["type"], &call["name"], r["output"].as_array().unwrap().len()),
+            (&json!("function_call"), &json!("light"), 1),
+            "{r}"
+        );
+        assert!(call["call_id"].as_str().unwrap().starts_with("call_") && call["id"] != call["call_id"]);
+        assert!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap()["on"].is_boolean());
+        assert_eq!((&r["status"], &r["tools"], &r["tool_choice"]), (&json!("completed"), &tools, &json!("required")));
+    }
+    assert_eq!(r["output"][0]["arguments"], whole["output"][0]["arguments"]);
+    let answered = json!([{"role": "user", "content": "Hi"}, r["output"][0], {"type": "function_call_output", "call_id": r["output"][0]["call_id"], "output": [{"type": "input_text", "text": "done"}]}]);
+    let (s, r) = post(
+        to,
+        "/v1/responses",
+        json!({"input": answered, "tools": tools, "tool_choice": {"type": "function", "name": "light"}, "parallel_tool_calls": false, "max_output_tokens": 900}),
+    );
+    assert_eq!((s, &r["output"][0]["name"]), (200, &json!("light")), "{r}");
+}
+
+/// The thoughts are an item of their own, and their tokens are counted.
+#[test]
+fn responses_with_thoughts() {
+    let template = "{{ messages[0].content }}{% if enable_thinking %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}";
+    let to = start_with("api-responses-think", 600, settings(), template);
+    let ask = json!({"input": "Hi", "max_output_tokens": 40, "temperature": 0, "reasoning": {"effort": "low"}, "reasoning_budget": 5});
+    let r = post(to, "/v1/responses", ask.clone()).1;
+    let whole = added_up(&stream(to, "/v1/responses", ask.clone()));
+    for r in [&r, &whole] {
+        let kinds: Vec<&Value> = r["output"].as_array().unwrap().iter().map(|i| &i["type"]).collect();
+        assert_eq!(kinds, ["reasoning", "message"], "{r}");
+        assert_eq!(r["output"][0]["content"][0]["type"], "reasoning_text");
+        let thought = r["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap();
+        // with those that end them, which this tokenizer has no token for
+        assert!((5..20).contains(&thought), "{r}");
+        assert_eq!(r["reasoning"]["effort"], "low");
+    }
+    assert_eq!(r["output"][0]["content"], whole["output"][0]["content"]);
+    let chat = json!({"messages": hello(), "max_tokens": 40, "temperature": 0, "reasoning_budget": 5});
+    let usage = post(to, "/v1/chat/completions", chat).1["usage"].clone();
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], r["usage"]["output_tokens_details"]["reasoning_tokens"]);
+    let quiet = post(to, "/v1/responses", json!({"input": "Hi", "max_output_tokens": 5, "reasoning": {"effort": "none"}})).1;
+    assert_eq!((&quiet["output"][0]["type"], &quiet["usage"]["output_tokens_details"]["reasoning_tokens"]), (&json!("message"), &json!(0)));
 }

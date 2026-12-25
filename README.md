@@ -71,6 +71,7 @@ memory, in models without experts too.
 | Path | |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI's, with tools and streaming |
+| `POST /v1/responses` | OpenAI's newer one, with the whole conversation in `input`: it keeps no responses |
 | `POST /v1/completions` | text as it is |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's, with tools and streaming |
 | `GET /v1/models`, `/health` | the model's name; whether the server works |
@@ -82,11 +83,11 @@ think do it when `enable_thinking`, `reasoning_effort` or Anthropic's `thinking`
 `reasoning_budget` tokens at most (`budget_tokens` in Anthropic's), and it comes apart from the answer.
 
 What a program asks of an answer is kept, not only suggested to the model: with `response_format`
-(`output_config.format` in Anthropic's) it can only write JSON that follows the schema, and with
-`tools` only calls to one of them, with the arguments that it takes; `tool_choice` makes it call, or
-not. Of a schema, it keeps the types, the fields and which are required, `enum`, `const`, `anyOf`,
-`$ref`, lengths and numbers of items; not patterns, formats or the range of a number. Images and log
-probabilities get an error that says so.
+(`text.format` in responses, `output_config.format` in Anthropic's) it can only write JSON that follows
+the schema, and with `tools` only calls to one of them, with the arguments that it takes; `tool_choice`
+makes it call, or not. Of a schema, it keeps the types, the fields and which are required, `enum`,
+`const`, `anyOf`, `$ref`, lengths and numbers of items; not patterns, formats or the range of a number.
+Images and log probabilities get an error that says so.
 
 ### API keys
 

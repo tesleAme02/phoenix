@@ -1,4 +1,5 @@
-//! The server that programs talk to: OpenAI's chat and text completions, and Anthropic's messages.
+//! The server that programs talk to: OpenAI's chat and text completions and its responses, and
+//! Anthropic's messages.
 
 use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
 use crate::guide::{Answer as Form, Calls, Guide};
@@ -110,6 +111,10 @@ impl Drop for Turn<'_> {
     }
 }
 
+fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn unique(prefix: &str) -> String {
     let random = || RandomState::new().hash_one(0);
     format!("{prefix}{:016x}{:08x}", random(), random() as u32)
@@ -127,6 +132,7 @@ fn unsupported(message: impl Into<String>, param: &str) -> ApiError {
 enum Shape {
     Chat,
     Text,
+    Responses,
     Anthropic,
 }
 
@@ -145,11 +151,13 @@ struct Ask {
     usage: bool,
     /// The client wants to see the thoughts, where that is asked for.
     think: bool,
+    /// What a response repeats of its request.
+    repeats: Json,
 }
 
 impl Server {
     pub fn new(engine: Engine, template: Option<Template>, settings: Settings) -> Server {
-        let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let created = now();
         let (text, context) = (engine.text.clone(), engine.model.context());
         let (line, connections) = Default::default();
         let asks = settings.keys.as_ref().is_some_and(|k| !matches!(k.list(), Ok(None))).into();
@@ -297,6 +305,7 @@ impl Server {
         let shape = match path.as_str() {
             "/v1/chat/completions" => Shape::Chat,
             "/v1/completions" => Shape::Text,
+            "/v1/responses" => Shape::Responses,
             "/v1/messages" | "/v1/messages/count_tokens" => Shape::Anthropic,
             _ => return Err(ApiError::new(404, "Not found.").code("not_found")),
         };
@@ -314,6 +323,17 @@ impl Server {
                 return Err(invalid("`max_tokens` is required.", "max_tokens"));
             }
             body = from_anthropic(body)?;
+        }
+        if shape == Shape::Responses {
+            let repeats = repeated(&body);
+            let ask = from_responses(body).and_then(|b| self.ask(shape, &b));
+            return ask.and_then(|ask| self.generate(http, &Ask { repeats, ..ask })).map_err(|mut e| {
+                // what chat completions call by another name
+                let names = [("messages", "input"), ("response_format", "text.format"), ("reasoning_effort", "reasoning.effort")];
+                let own = names.iter().find(|n| e.param.as_deref() == Some(n.0));
+                e.param = own.map(|n| n.1.into()).or(e.param);
+                e
+            });
         }
         let ask = self.ask(shape, &body)?;
         if counting {
@@ -373,7 +393,7 @@ impl Server {
             Some(v) => v.as_bool().ok_or_else(|| invalid(format!("`{key}` must be a boolean."), key)),
         };
         // no limit given, or one over the context: the context is the limit
-        let key = if get("max_completion_tokens").is_some() { "max_completion_tokens" } else { "max_tokens" };
+        let key = ["max_completion_tokens", "max_output_tokens"].into_iter().find(|k| get(k).is_some()).unwrap_or("max_tokens");
         let max_tokens = match get(key) {
             None => self.context,
             Some(v) => match v.as_u64() {
@@ -452,6 +472,7 @@ impl Server {
             stops,
             stream: flag(get("stream"), "stream")?,
             think,
+            repeats: Json::Null,
             usage: flag(get("stream_options").and_then(|o| o.get("include_usage")), "stream_options.include_usage")?,
         })
     }
@@ -494,6 +515,7 @@ impl Server {
         let id = unique(match ask.shape {
             Shape::Chat => "chatcmpl-",
             Shape::Text => "cmpl-",
+            Shape::Responses => "resp_",
             Shape::Anthropic => "msg_",
         });
         let dialect = self.template.as_ref().map_or(Dialect::Qwen, Template::dialect);
@@ -504,7 +526,7 @@ impl Server {
             ask,
             id,
             model: &self.settings.id,
-            created: self.created,
+            created: now(),
             utf8: Utf8::default(),
             stops,
             tools,
@@ -512,8 +534,11 @@ impl Server {
             // plain text is given as it is
             thinking: (ask.shape != Shape::Text).then(|| Thinking::after(&ask.prompt, dialect)),
             thoughts: String::new(),
+            thought: 0,
             block: None,
             blocks: 0,
+            items: Vec::new(),
+            events: 0,
         };
         let request =
             Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, sampling: ask.sampling, seed: ask.seed, guide: ask.guide.as_ref() };
@@ -552,14 +577,21 @@ struct Live<'a> {
     text: String,
     thinking: Option<Thinking>,
     thoughts: String,
-    /// The kind of Anthropic's block that is open, and how many have been.
+    /// The tokens of the thoughts.
+    thought: usize,
+    /// The kind of Anthropic's block or of the item of a response that is open,
     block: Option<&'static str>,
+    /// how many blocks have been,
     blocks: usize,
+    /// and the items, with the open one, whose text is in `text`.
+    items: Vec<Json>,
+    /// The events of a response that were sent.
+    events: usize,
 }
 
 impl Live<'_> {
     fn event(&mut self, name: &str, data: &Json) -> Result<()> {
-        let name = if self.ask.shape == Shape::Anthropic { format!("event: {name}\n") } else { String::new() };
+        let name = if name.is_empty() { String::new() } else { format!("event: {name}\n") };
         Ok(self.http.send(format!("{name}data: {data}\n\n").as_bytes())?)
     }
 
@@ -580,12 +612,15 @@ impl Live<'_> {
         if text.is_empty() {
             return Ok(());
         }
+        if self.ask.shape == Shape::Responses {
+            return self.show_item("output_text", text);
+        }
         if !self.ask.stream {
             self.text.push_str(text);
             return Ok(());
         }
         match self.ask.shape {
-            Shape::Chat => self.delta(json!({"content": text}), None),
+            Shape::Chat | Shape::Responses => self.delta(json!({"content": text}), None),
             Shape::Text => self.chunk(json!([{"index": 0, "text": text, "logprobs": null, "finish_reason": null}]), None),
             Shape::Anthropic => self.show_block("text", json!({"type": "text_delta", "text": text})),
         }
@@ -594,6 +629,9 @@ impl Live<'_> {
     fn show_thoughts(&mut self, text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
+        }
+        if self.ask.shape == Shape::Responses {
+            return self.show_item("reasoning_text", text);
         }
         if !self.ask.stream {
             self.thoughts.push_str(text);
@@ -631,6 +669,80 @@ impl Live<'_> {
         self.event("content_block_stop", &json!({"type": "content_block_stop", "index": self.blocks}))?;
         self.blocks += 1;
         Ok(())
+    }
+
+    /// An event of a response, which says its kind and is numbered, if they were asked for.
+    fn tell(&mut self, kind: &str, mut data: Json) -> Result<()> {
+        if !self.ask.stream {
+            return Ok(());
+        }
+        data["type"] = kind.into();
+        data["sequence_number"] = self.events.into();
+        self.events += 1;
+        self.event(kind, &data)
+    }
+
+    /// One about the last item.
+    fn tell_item(&mut self, kind: &str, mut data: Json) -> Result<()> {
+        let at = self.items.len() - 1;
+        data["output_index"] = at.into();
+        data["item_id"] = self.items[at]["id"].clone();
+        self.tell(kind, data)
+    }
+
+    /// A piece of the text of a response or of its thoughts, whose item is opened if it is not.
+    fn show_item(&mut self, kind: &'static str, mut text: &str) -> Result<()> {
+        if self.block != Some(kind) {
+            if !self.ask.tools.is_empty() {
+                // the blank lines before a call are no message
+                text = text.trim_start();
+                if text.is_empty() {
+                    return Ok(());
+                }
+            }
+            self.close_item("completed")?;
+            self.items.push(match kind {
+                "output_text" => {
+                    json!({"id": unique("msg_"), "type": "message", "status": "in_progress", "role": "assistant", "content": []})
+                }
+                _ => json!({"id": unique("rs_"), "type": "reasoning", "status": "in_progress", "summary": [], "content": []}),
+            });
+            self.block = Some(kind);
+            let at = self.items.len() - 1;
+            self.tell("response.output_item.added", json!({"output_index": at, "item": self.items[at]}))?;
+            self.tell_item("response.content_part.added", json!({"content_index": 0, "part": part(kind, "")}))?;
+        }
+        self.text.push_str(text);
+        let mut data = json!({"content_index": 0, "delta": text});
+        if kind == "output_text" {
+            data["logprobs"] = json!([]);
+        }
+        self.tell_item(&format!("response.{kind}.delta"), data)
+    }
+
+    fn close_item(&mut self, status: &str) -> Result<()> {
+        let Some(kind) = self.block.take() else { return Ok(()) };
+        let whole = part(kind, &std::mem::take(&mut self.text));
+        let mut data = json!({"content_index": 0, "text": whole["text"]});
+        if kind == "output_text" {
+            data["logprobs"] = json!([]);
+        }
+        self.tell_item(&format!("response.{kind}.done"), data)?;
+        self.tell_item("response.content_part.done", json!({"content_index": 0, "part": whole}))?;
+        let at = self.items.len() - 1;
+        self.items[at]["content"] = json!([whole]);
+        self.items[at]["status"] = status.into();
+        self.tell("response.output_item.done", json!({"output_index": at, "item": self.items[at]}))
+    }
+
+    /// The response so far, or all of it.
+    fn response(&self, status: &str) -> Json {
+        let mut r =
+            json!({"id": self.id, "object": "response", "created_at": self.created, "status": status, "model": self.model, "output": []});
+        for (key, value) in self.ask.repeats.as_object().into_iter().flatten() {
+            r[key] = value.clone();
+        }
+        r
     }
 
     fn write(&mut self, text: String) -> Result<()> {
@@ -671,13 +783,14 @@ impl Live<'_> {
         };
         match self.ask.shape {
             Shape::Anthropic => self.finish_anthropic(r, &calls, finish, matched),
-            _ => self.finish_openai(r, &calls, finish),
+            Shape::Responses => self.finish_response(r, &calls, finish),
+            Shape::Chat | Shape::Text => self.finish_openai(r, &calls, finish),
         }
     }
 
     fn finish_openai(mut self, r: &Report, calls: &[Call], finish: &str) -> Result<()> {
         let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.made, "total_tokens": r.prompt + r.made,
-                           "prompt_tokens_details": {"cached_tokens": r.held}});
+                           "prompt_tokens_details": {"cached_tokens": r.held}, "completion_tokens_details": {"reasoning_tokens": self.thought}});
         let calls: Vec<Json> = calls
             .iter()
             .map(|c| json!({"id": unique("call_"), "type": "function", "function": {"name": c.name, "arguments": python_json(&Json::Object(c.arguments.clone()))}}))
@@ -715,6 +828,39 @@ impl Live<'_> {
         let body =
             json!({"id": self.id, "object": object, "created": self.created, "model": self.model, "choices": [choice], "usage": usage});
         Ok(self.http.json(200, &body)?)
+    }
+
+    fn finish_response(mut self, r: &Report, calls: &[Call], finish: &str) -> Result<()> {
+        if self.items.is_empty() && calls.is_empty() {
+            // clients expect a message, if an empty one
+            self.show_item("output_text", "")?;
+        }
+        let status = if finish == "length" { "incomplete" } else { "completed" };
+        self.close_item(if calls.is_empty() { status } else { "completed" })?;
+        for c in calls {
+            let arguments = python_json(&Json::Object(c.arguments.clone()));
+            let mut item = json!({"id": unique("fc_"), "type": "function_call", "status": "in_progress", "call_id": unique("call_"),
+                                  "name": c.name, "arguments": ""});
+            let at = self.items.len();
+            self.tell("response.output_item.added", json!({"output_index": at, "item": item}))?;
+            item["status"] = "completed".into();
+            item["arguments"] = arguments.clone().into();
+            self.items.push(item);
+            self.tell_item("response.function_call_arguments.delta", json!({"delta": arguments}))?;
+            self.tell_item("response.function_call_arguments.done", json!({"name": c.name, "arguments": arguments}))?;
+            self.tell("response.output_item.done", json!({"output_index": at, "item": self.items[at]}))?;
+        }
+        let mut whole = self.response(status);
+        whole["output"] = std::mem::take(&mut self.items).into();
+        if status == "incomplete" {
+            whole["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        }
+        whole["usage"] = json!({"input_tokens": r.prompt, "input_tokens_details": {"cached_tokens": r.held}, "output_tokens": r.made,
+                                "output_tokens_details": {"reasoning_tokens": self.thought}, "total_tokens": r.prompt + r.made});
+        if self.ask.stream {
+            return self.tell(&format!("response.{status}"), json!({"response": whole}));
+        }
+        Ok(self.http.json(200, &whole)?)
     }
 
     fn finish_anthropic(mut self, r: &Report, calls: &[Call], finish: &str, matched: Option<String>) -> Result<()> {
@@ -767,6 +913,11 @@ impl Sink for Live<'_> {
         match self.ask.shape {
             Shape::Chat => self.delta(json!({"role": "assistant", "content": ""}), None),
             Shape::Text => Ok(()),
+            Shape::Responses => {
+                let begun = json!({"response": self.response("in_progress")});
+                self.tell("response.created", begun.clone())?;
+                self.tell("response.in_progress", begun)
+            }
             Shape::Anthropic => {
                 let message = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
                                      "stop_sequence": null, "usage": anthropic_usage(prompt_tokens, held, 0)});
@@ -776,6 +927,7 @@ impl Sink for Live<'_> {
     }
 
     fn piece(&mut self, bytes: &[u8]) -> Result<()> {
+        self.thought += self.thinking.as_ref().is_some_and(Thinking::inside) as usize;
         let text = self.utf8.feed(bytes);
         let text = self.stops.feed(&text);
         self.write(text)
@@ -796,6 +948,14 @@ impl Sink for Live<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+/// What an item of a response holds.
+fn part(kind: &str, text: &str) -> Json {
+    match kind {
+        "output_text" => json!({"type": kind, "text": text, "annotations": [], "logprobs": []}),
+        _ => json!({"type": kind, "text": text}),
     }
 }
 
@@ -834,7 +994,7 @@ fn content(v: &Json, param: &str) -> Answer<String> {
         _ => return Err(invalid("A message's content must be a string or an array of parts.", param)),
     };
     let text = |p: &Json| match p["type"].as_str() {
-        Some("text" | "input_text") => p["text"].as_str().map(str::to_string),
+        Some("text" | "input_text" | "output_text") => p["text"].as_str().map(str::to_string),
         _ => None,
     };
     parts.iter().map(text).collect::<Option<String>>().ok_or_else(|| {
@@ -964,6 +1124,108 @@ fn tool_choice(v: Option<&Json>, tools: &[Json]) -> Answer<Choice> {
         return Err(invalid("`tool_choice` needs `tools`.", "tool_choice"));
     }
     Ok(choice)
+}
+
+/// What a response repeats of its request, or what holds if it does not say.
+fn repeated(body: &Map<String, Json>) -> Json {
+    let mut all = json!({"error": null, "incomplete_details": null, "instructions": null, "max_output_tokens": null, "metadata": {},
+                         "parallel_tool_calls": true, "previous_response_id": null, "reasoning": {"effort": null, "summary": null},
+                         "temperature": 0.7, "text": {"format": {"type": "text"}}, "tool_choice": "auto", "tools": [], "top_p": 0.9, "usage": null});
+    for (key, value) in all.as_object_mut().expect("made above") {
+        if let Some(given) = body.get(key).filter(|v| !v.is_null()) {
+            *value = given.clone();
+        }
+    }
+    // whatever was asked
+    all["store"] = false.into();
+    all["truncation"] = "disabled".into();
+    all
+}
+
+/// A request for OpenAI's responses as one for its chat completions.
+fn from_responses(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
+    let kept = "This server keeps no responses: send the whole conversation in `input`, with `store` false";
+    for (key, why) in [("previous_response_id", kept), ("conversation", kept), ("background", "Not supported"), ("prompt", "Not supported")]
+    {
+        if body.get(key).is_some_and(|v| !v.is_null() && *v != false) {
+            return Err(unsupported(format!("{why}."), key));
+        }
+    }
+    let mut messages = Vec::new();
+    let system = content(body.get("instructions").unwrap_or(&Json::Null), "instructions")?;
+    if !system.is_empty() {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    let said;
+    let items = match body.get("input") {
+        Some(Json::String(s)) => {
+            said = [json!({"role": "user", "content": s})];
+            &said[..]
+        }
+        Some(Json::Array(items)) if !items.is_empty() => items,
+        _ => return Err(invalid("`input` must be a string or an array of items, and not empty.", "input")),
+    };
+    // the thoughts, the text and the calls of a turn are items of their own, in that order
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("input.{i}");
+        let turn = messages.last_mut().filter(|m| m["role"] == "assistant");
+        match item["type"].as_str().unwrap_or("message") {
+            "message" => {
+                let role = item["role"].as_str().filter(|r| ["user", "assistant", "system", "developer"].contains(r));
+                let role = role.ok_or_else(|| invalid("A message's role is user, assistant, system or developer.", &at))?;
+                let text = content(&item["content"], &at)?;
+                match turn.filter(|t| role == "assistant" && t["content"] == "" && t.get("tool_calls").is_none()) {
+                    Some(turn) => turn["content"] = text.into(),
+                    None => messages.push(json!({"role": role, "content": text})),
+                }
+            }
+            "reasoning" => {
+                let thoughts: String = item["content"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
+                if !thoughts.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": "", "reasoning_content": thoughts}));
+                }
+            }
+            "function_call" => {
+                let function = json!({"name": item["name"], "arguments": item["arguments"]});
+                let call = json!({"id": item["call_id"], "type": "function", "function": function});
+                match turn {
+                    Some(turn) => match turn["tool_calls"].as_array_mut() {
+                        Some(calls) => calls.push(call),
+                        None => turn["tool_calls"] = json!([call]),
+                    },
+                    None => messages.push(json!({"role": "assistant", "content": "", "tool_calls": [call]})),
+                }
+            }
+            "function_call_output" => {
+                messages.push(json!({"role": "tool", "tool_call_id": item["call_id"], "content": content(&item["output"], &at)?}))
+            }
+            "item_reference" => return Err(unsupported(format!("{kept}."), &at)),
+            kind => return Err(unsupported(format!("Items of type `{kind}` are not supported."), &at)),
+        }
+    }
+    body.insert("messages".into(), messages.into());
+    if let Some(tools) = body.get("tools").filter(|t| !t.is_null()) {
+        let tools = tools.as_array().ok_or_else(|| invalid("`tools` must be an array.", "tools"))?;
+        if let Some(kind) = tools.iter().map(|t| t["type"].as_str().unwrap_or_default()).find(|k| *k != "function") {
+            return Err(unsupported(format!("The tool `{kind}` is OpenAI's own: give one of type `function`."), "tools"));
+        }
+        let one = |t: &Json| {
+            let mut function = t.clone();
+            function.as_object_mut().expect("it has a type").shift_remove("type");
+            json!({"type": "function", "function": function})
+        };
+        let tools: Vec<Json> = tools.iter().map(one).collect();
+        body.insert("tools".into(), tools.into());
+    }
+    if let Some(name) = body.get("tool_choice").and_then(|c| c.get("name")).cloned() {
+        body.insert("tool_choice".into(), json!({"type": "function", "function": {"name": name}}));
+    }
+    for (from, key, to) in [("text", "format", "response_format"), ("reasoning", "effort", "reasoning_effort")] {
+        if let Some(v) = body.get(from).and_then(|v| v.get(key)).cloned() {
+            body.insert(to.into(), v);
+        }
+    }
+    Ok(body)
 }
 
 /// A request for Anthropic's API as one for OpenAI's.
