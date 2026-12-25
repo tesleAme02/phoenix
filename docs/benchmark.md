@@ -116,10 +116,11 @@ attention 1 %).
 ## Reading a long prompt with Qwen3.6
 
 Qwen3.6-35B-A3B UD-Q3_K_M, `--ram 3.8`, a prompt of 2338 tokens. Its experts' gate and up are
-IQ3_XXS and their down IQ4_XS; its attention, linear attention and shared expert are Q8_0. A token
-of the prompt is 1.41 G products in Q8_0, 0.67 G in IQ3_XXS and 0.34 G in IQ4_XS, all in the
-generic kernel, which none of the work above had touched: it unpacked a weight row into blocks and
-read each block back for every activation row.
+IQ3_XXS and their down IQ4_XS, but Q6_K in layers 34, 38 and 39; its attention, linear attention
+and shared expert are Q8_0. A token of the prompt is 1.41 G products in Q8_0, 0.67 G in IQ3_XXS,
+0.31 G in IQ4_XS and 0.03 G in Q6_K, all but the last in the generic kernel, which none of the work
+above had touched: it unpacked a weight row into blocks and read each block back for every
+activation row.
 
 Three steps, each with the same output bits. Two weight rows go together from two activation rows
 on, as Q4_K's to Q6_K's did. IQ3_XXS makes the signs of each 32 values in one vector, from their
@@ -406,7 +407,7 @@ activations again in blocks of 256, as llama.cpp does for these kinds, made 365 
 128 rows, but put phoenix as far from llama.cpp's GPU as llama.cpp's CPU is: 0.026, 0.022 and 0.015
 at nine steps in ten, and 8, 4 and 5 steps more than 0.05 apart. Rounded by 32, as colibri does,
 phoenix is twice as close, so it stays so. Qwen3.6, whose output layer is Q6_K, wrote the same 150
-tokens as before, at the same speed.
+tokens as before, at the same speed; over the 81 answers of [the exam](#the-exam), 17 changed.
 
 The long prompt and 300 tokens as in [speed](#speed), the three engines in turn after a minute's
 rest each, 2026-12-24 at 9:32, the screen unlocked; in the first run and the last, other programs
@@ -587,6 +588,39 @@ phoenix wins 2 tasks and loses none of the 60, wins one and loses one of the 21:
 47. Greedy answers part where two tokens nearly tie, so a task here or there goes either way. Both
 exams took 50 min, llama.cpp's 37, with the screen locked; llama.cpp's own peak, 375 MB, leaves out the
 weights that it maps from the file.
+
+On 2026-12-24 Gemma 4 took it again with `6a9cd8e`, after the new kernels, the reordered weights and
+the team, and so did Qwen3.6-35B-A3B, whose last round was with `a2c0637`:
+
+| | The 60 | The 21 | Peak |
+|---|---|---|---|
+| Gemma 4, `7c339a1` | 38 | 11 | 3.44 GB |
+| Gemma 4, `6a9cd8e` | 38 | 10 | 3.28 GB |
+| Qwen3.6, `a2c0637` | 45 | 15 | 3.64 GB |
+| Qwen3.6, `6a9cd8e` | 45 | 14 | 3.66 GB |
+
+One task won and three lost of 162: by chance alone, four changes split as unevenly or more six
+times in ten.
+
+Qwen3.6's answers had been the same to the letter since `2534c95`. The kernel of `5ddc449` changed 17
+of them, and 37 of Gemma 4's: it adds the floats of Q4_K, Q5_K and Q6_K in another order, and Gemma 4
+is nearly all of those kinds, Qwen3.6 only in its output layer and three layers' experts. Some of the
+answers were asked again until they part, with the commit before it and with `5ddc449`; the exact
+sums are of each kernel's own integers, with the output layer's weights and states:
+
+| | Qwen3.6 | Gemma 4 |
+|---|---|---|
+| Old text with the commit before, new text with `5ddc449` | 9 of 9 | 7 of 7 |
+| Scores, rms | 2.6 | 17.6 |
+| The old kernel from the exact sum, rms (most) | 2e-7 (1e-6) | 1e-6 (8e-6) |
+| The new kernel from the exact sum | 3e-7 (5e-6) | 3e-6 (3e-5) |
+| Rounding the activations to int8, as both do, moves that sum, rms | 1e-2 | 3e-2 |
+| The likeliest token's lead over the second moves, median, with `5ddc449` | 0.03 | 0.10 |
+| The same, with only the last bit of each value of the embedding flipped | 0.19 | 0.10 |
+| That lead where the answers part, at most | 0.08 | 0.27 |
+
+So the kernel loses nothing that shows. The rounding to int8 turns any change of a last bit into one
+of the scores, and the answers part where two or three tokens nearly tie.
 
 ### The next turn
 

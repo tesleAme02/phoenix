@@ -55,12 +55,13 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    Con Qwen3-0.6B y Qwen3.5-0.8B reales (Q4_K_M), tres de seis textos de 80 tokens son idénticos a
    los del motor C; los otros tres se separan donde dos tokens casi empatan (0,003, 0,04 y 0,06 de
    diferencia). Herramientas, razonamiento y la API de Anthropic funcionan con los dos.
-   **Qwen3.6-35B-A3B real (2026-12-22 y 23):** UD-Q3_K_M, con los expertos en IQ3_XXS e IQ4_XS.
-   Funciona con `phoenix serve`, y el motor pide al menos 3,12 GB. En el M1, con `--ram 3.5` y 19
-   expertos por capa, leía un prompt de 2338 tokens en unos 40 s y escribía de 7,5 a 7,8 tokens por
-   segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16 expertos por capa y
-   escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y sirviendo no pasa de
-   3,60 GB. Detalles en [benchmark.md](benchmark.md).
+   **Qwen3.6-35B-A3B real (2026-12-22 y 23):** UD-Q3_K_M, con los expertos en IQ3_XXS e IQ4_XS, y
+   Q6_K en tres capas. Funciona con `phoenix serve`, y el motor pide al menos 3,12 GB. En el M1, con
+   `--ram 3.5` y 19 expertos por capa, leía un prompt de 2338 tokens en unos 40 s y escribía de 7,5
+   a 7,8 tokens por segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16
+   expertos por capa y escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y
+   sirviendo no pasa de 3,60 GB. En el examen saca 45/60 y 14/21. Detalles en
+   [benchmark.md](benchmark.md).
    **Gemma 4 E4B (2026-12-23 y 24):** una familia que colibri no tiene, comparada con llama.cpp
    b13660. Los mismos tokens y la misma plantilla; las capas locales guardan solo su ventana, y una
    copia de ella al final de cada prompt para que el turno siguiente no relea la conversación tras
@@ -68,14 +69,15 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    la tabla de 1,94 GB de embeddings por capa se queda en el disco. Paso a paso elige lo mismo que
    llama.cpp en la GPU, que no redondea las activaciones, y queda la mitad de lejos de ella que
    llama.cpp en la CPU, porque redondea en bloques de 32 y no de 256. Con `--ram 3.8` no pasa de
-   3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca 36/60 y
-   11/21. En la CPU, con 4 hilos, lee el prompt largo en un 5 % menos de tiempo que llama.cpp (129
-   tokens por segundo frente a 122; 77 antes de los núcleos nuevos), y después escribe a 16,4 (12
-   antes de reordenar los pesos de ocho en ocho filas al cargarlos, como llama.cpp), donde
-   llama.cpp escribe a 13,5; una petición corta, a 18 tokens por segundo. Guarda en BF16 los pesos
-   F32 que lo son, y ocupa 110 MB menos. Al escribir, los hilos recorren juntos las capas de cada
-   token, como los de llama.cpp: con otros programas ocupando los núcleos escribe la mitad más
-   rápido que repartiendo cada producto con rayon. Detalles en [benchmark.md](benchmark.md).
+   3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 10/21 (11/21 antes de los núcleos
+   nuevos), donde llama.cpp saca 36/60 y 11/21. En la CPU, con 4 hilos, lee el prompt largo en un
+   5 % menos de tiempo que llama.cpp (129 tokens por segundo frente a 122; 77 antes de los núcleos
+   nuevos), y después escribe a 16,4 (12 antes de reordenar los pesos de ocho en ocho filas al
+   cargarlos, como llama.cpp), donde llama.cpp escribe a 13,5; una petición corta, a 18 tokens por
+   segundo. Guarda en BF16 los pesos F32 que lo son, y ocupa 110 MB menos. Al escribir, los hilos
+   recorren juntos las capas de cada token, como los de llama.cpp: con otros programas ocupando los
+   núcleos escribe la mitad más rápido que repartiendo cada producto con rayon. Detalles en
+   [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
    recurrente no se puede rebobinar) y la cabeza MTP, y los otros tamaños de Gemma 4.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
