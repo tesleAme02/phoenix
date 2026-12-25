@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 9.486.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 9.846.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -73,7 +73,9 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    tokens por segundo frente a 122; 77 antes de los núcleos nuevos), y después escribe a 16,4 (12
    antes de reordenar los pesos de ocho en ocho filas al cargarlos, como llama.cpp), donde
    llama.cpp escribe a 13,5; una petición corta, a 18 tokens por segundo. Guarda en BF16 los pesos
-   F32 que lo son, y ocupa 110 MB menos. Detalles en [benchmark.md](benchmark.md).
+   F32 que lo son, y ocupa 110 MB menos. Al escribir, los hilos recorren juntos las capas de cada
+   token, como los de llama.cpp: con otros programas ocupando los núcleos escribe la mitad más
+   rápido que repartiendo cada producto con rayon. Detalles en [benchmark.md](benchmark.md).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
    recurrente no se puede rebobinar) y la cabeza MTP, y los otros tamaños de Gemma 4.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.

@@ -543,6 +543,30 @@ llama.cpp, holding 130 MB less, and the same text as before. Timed again, a toke
 request spends about 5 ms more than reading its weights at the kernel's speed would take: rayon
 hands out some 300 small products a token, each with tens of microseconds of waiting.
 
+### A team of threads
+
+So with one row, as in writing, the pool's threads now go through a token's layers together, as
+llama.cpp's do (`587f1b7`): each takes parts of 32 rows of every product as soon as it is free, and
+they wait for one another at a barrier, spinning a while and then giving the core away, between one
+product and the next; what lies between products each does on its own. The same text, and the same
+memory once each thread's buffers were made once a token: made and dropped layer after layer, they
+left the allocator holding 100 MB more.
+
+Against `a87827e`, each in turn:
+
+| The Mac | `a87827e`, tok/s | Team, tok/s |
+|---|---|---|
+| Quiet, the screen unlocked | 17.86 to 18.00 | 18.37 to 18.51 |
+| The screen locked, its wallpaper's video on | 17.23 to 17.96 | 17.52 to 18.38 |
+| One core taken by another program | 16.61 to 16.63 | 16.57 to 17.24 |
+| Four cores taken by other programs | 8.30 to 8.37 | 12.39 to 13.02 |
+| After the long prompt | 16.49 to 16.51 | 16.12 to 16.87 |
+
+On a quiet Mac a token takes 54.2 ms instead of 55.7, less than the 4 ms it waited: the members
+still wait for one another at some 300 barriers a token, and each doing on its own what one did
+before takes as long as one did. Where other programs hold the cores, rayon's threads fall asleep between products and
+wait to be woken, and the team writes half as fast again.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
