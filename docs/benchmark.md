@@ -113,6 +113,16 @@ at the 64 rows an expert gets, other numbers, and only on a Mac), and the softma
 its own, which the compiler then vectorises without shuffling lanes (the softmax 6 % faster,
 attention 1 %).
 
+2026-12-25, `4d2b581`, which keeps to `--ram 2.8` with 20 experts a layer: one run of each, the Mac in
+use, with new prompts of the same kinds:
+
+| Prompt | Reading, tok/s | Writing, tok/s | Peak, GB |
+|---|---|---|---|
+| code, 96 tokens | | 8.3 | 2.47 |
+| chat, 96 tokens | | 14.5 | 2.39 |
+| translation, 52 tokens | | 12.3 | 2.39 |
+| 3145 tokens, then 32 | 56.2 | 9.0 | 2.58 |
+
 ## Reading a long prompt with Qwen3.6
 
 Qwen3.6-35B-A3B UD-Q3_K_M, `--ram 3.8`, a prompt of 2338 tokens. Its experts' gate and up are

@@ -91,8 +91,9 @@ Hechas en Qwen3-Coder y aplicables a las demás familias MoE: cálculo a la vez 
 leídos por adelantado, desalojo por frecuencia, varios tokens a la vez al copiar texto.
 Nuevas en el camino: un solo ejecutable sin Python, un límite de memoria que se respeta, Gemma 4, y
 claves de API que phoenix genera (`phoenix key`, 2026-12-25), se crean y se anulan con el servidor en
-marcha y sirven desde otro equipo o desde internet por un túnel. Quien no tiene clave ya no puede ocupar
-memoria: 64 conexiones con 16 MB cada una la suben 4 MB, donde antes 20 la subían 329.
+marcha y sirven desde otro equipo o desde internet por un túnel: [guía](api-keys.md). Quien no tiene
+clave ya no puede ocupar memoria: 64 conexiones con 16 MB cada una la suben 4 MB, donde antes 20 la
+subían 329.
 **Falta:** probarlas con un túnel de verdad; límites y consumo por clave.
 
 ## Lo que no se puede comprobar en este equipo

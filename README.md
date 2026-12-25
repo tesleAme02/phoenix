@@ -1,29 +1,44 @@
-# phoenix
+<p align="center">
+  <img src="docs/logo.svg" width="200" alt="">
+</p>
 
-Runs a 30-billion-parameter mixture-of-experts model in under 2.8 GB of memory, on the CPU.
-The dense weights stay in memory and the experts come from the disk as each token needs them,
-through a cache that computes what it holds while it reads what it lacks, and what comes next.
-When it repeats a passage, as in an edit of code, it checks many tokens in one step.
+<h1 align="center">phoenix</h1>
+
+<p align="center">
+  <b>Large language models in 4 GB of memory, on the CPU.</b><br>
+  One program, in Rust. It chats, and it serves OpenAI's and Anthropic's APIs with keys that you make.
+</p>
+
+<p align="center">
+  <a href="#start">Start</a> ·
+  <a href="docs/api-keys.md">API keys</a> ·
+  <a href="#the-server">Server</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="docs/roadmap.md">Roadmap</a>
+</p>
+
+phoenix runs a mixture-of-experts model of 30 billion parameters in under 2.8 GB of memory. The dense
+weights stay in memory and the experts come from the disk as each token needs them, through a cache
+that computes what it holds while it reads what it lacks, and what comes next. When it repeats a
+passage, as in an edit of code, it checks many tokens in one step.
+
+| Model | On the disk | Memory | Reads, tokens a second | Writes, tokens a second |
+|---|---|---|---|---|
+| Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 56 to 60 | 7 to 14 |
+| Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 57 to 61 | 7 |
+| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.8 GB | 129 | 16 to 18 |
+
+Measured on a Mac M1 with 8 GB, on the four fast cores of its CPU: [how, and when](docs/benchmark.md).
+The memory is the limit given to the whole program, and it keeps to it.
 
 It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
-[roadmap](docs/roadmap.md). It runs on the CPU and needs neither colibri nor Python.
+[roadmap](docs/roadmap.md), in Spanish. It needs neither colibri, nor Python, nor a graphics card.
 
-| Models | GGUF architecture | |
-|---|---|---|
-| Qwen3-Coder, Qwen3 with experts | `qwen3moe` | used and measured |
-| Qwen3 | `qwen3` | used: Qwen3-0.6B |
-| Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
-| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | used and measured: Qwen3.6-35B-A3B; text only |
-| Gemma 4 | `gemma4` | used and measured: gemma-4-E4B-it, in 3.8 GB; text only |
-
-Only the experts come from the disk, and the embedding when a model has an output of its own, as
-Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
-memory, in models without experts too.
-
-## Use
+## Start
 
 ```sh
-cargo build --release
+git clone https://github.com/tesleAme02/phoenix && cd phoenix
+cargo install --locked --path .   # with Rust 1.98 or later; it leaves phoenix in ~/.cargo/bin
 
 # once: pack the GGUF so that each expert is one read. The GGUF is not needed afterwards.
 phoenix import Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf model
@@ -34,8 +49,65 @@ phoenix serve model         # http://127.0.0.1:8000/v1
 ```
 
 `phoenix help` lists the options. `--ram 2.8` sets the memory for the whole program, in GB; without
-it, phoenix uses what is free. The model is a GGUF, in one file or in parts, with weights in any of
-ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats.
+it, phoenix uses what is free. The model is a GGUF that you download, in one file or in parts, with
+weights in any of ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats.
+
+## Models
+
+| Models | GGUF architecture | |
+|---|---|---|
+| Qwen3-Coder, Qwen3 with experts | `qwen3moe` | used and measured |
+| Qwen3 | `qwen3` | used: Qwen3-0.6B |
+| Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
+| Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | used and measured: Qwen3.6-35B-A3B; text only |
+| Gemma 4 | `gemma4` | used and measured: gemma-4-E4B-it; text only |
+
+Only the experts come from the disk, and the embedding when a model has an output of its own, as
+Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
+memory, in models without experts too.
+
+## The server
+
+| Path | |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI's, with tools and streaming |
+| `POST /v1/completions` | text as it is |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's, with tools and streaming |
+| `GET /v1/models`, `/health` | the model's name; whether the server works |
+
+It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
+next turn reads only what is new. Models that think do it when `enable_thinking`, `reasoning_effort` or
+Anthropic's `thinking` asks for it, and it comes apart from the answer. `response_format` is accepted
+and not enforced. Images, log probabilities and token penalties get an error that says so.
+
+### API keys
+
+Each program, machine or person can have a key of its own:
+
+```sh
+phoenix key new phone       # makes a key and shows it, only this once
+phoenix key list
+phoenix key revoke phone    # refused from its next request on
+```
+
+They use it as they would use OpenAI's or Anthropic's: that key, `http://127.0.0.1:8000/v1` as the
+address (for Anthropic's API, without `/v1`), and the model's name, which phoenix says when it starts.
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-phoenix-...")
+```
+
+From the first key on, every request needs one, from this machine too. **[The guide to the
+keys](docs/api-keys.md)** has examples to copy, how to use the server from
+[another machine](docs/api-keys.md#from-another-machine) or
+[from the internet](docs/api-keys.md#from-the-internet), and what each refusal means.
+
+### Behind colibri's server
+
+colibri can still run phoenix as its engine: `COLI_ENGINE=target/release/phoenix c/coli serve
+--model model`.
+
+## Where it runs
 
 | | |
 |---|---|
@@ -47,83 +119,22 @@ ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats
 x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older ones, build with
 `RUSTFLAGS="-Ctarget-cpu=x86-64-v2"`: it works, many times slower.
 
-### The server
-
-| Path | |
-|---|---|
-| `POST /v1/chat/completions` | OpenAI's, with tools and streaming |
-| `POST /v1/completions` | text as it is |
-| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's, with tools and streaming |
-| `GET /v1/models`, `/health` | |
-
-It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
-next turn reads only what is new. Models that think do it when `enable_thinking`, `reasoning_effort` or
-Anthropic's `thinking` asks for it, and it comes apart from the answer. `response_format` is accepted and not enforced. Images, log
-probabilities and token penalties get an error that says so.
-
-### Keys
-
-Other programs, machines and people use the server with a key of their own, as they would use
-OpenAI's or Anthropic's:
-
-```sh
-phoenix key new phone       # shows the key, once. On a Mac, `| pbcopy` copies it instead
-phoenix key list
-phoenix key revoke phone    # refused from its next request on
-```
-
-From the first key on, every request needs one, from this machine too: `Authorization: Bearer` or
-`x-api-key`. The server need not be restarted when they change. `~/.phoenix/keys` keeps their names and
-their SHA-256, which is of no use to who reads it. With all of them revoked nobody gets in: to serve
-without keys, delete the file and restart the server. `--api-key KEY` and `PHOENIX_API_KEY` add one of
-your choice, and the first of the two can be seen in the list of processes.
-
-OpenAI's clients want `http://127.0.0.1:8000/v1` as their address, and Anthropic's `http://127.0.0.1:8000`:
-
-```python
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-phoenix-...")
-```
-
-### From other machines
-
-phoenix listens to this machine only, and it does not encrypt.
-
-**On a network you trust**, `phoenix serve model --host 0.0.0.0` lets the others in, at
-`http://<this machine's address>:8000/v1`. Keys and conversations cross that network as they are.
-
-**From the internet**, leave it on this machine and put a tunnel that encrypts before it. Make a key
-first. With [Tailscale](https://tailscale.com/docs/features/tailscale-funnel):
-
-```sh
-phoenix serve model
-tailscale funnel 8000       # https://<machine>.<network>.ts.net/v1, for whoever has a key
-tailscale serve 8000        # or this: the same address, only for your own devices
-```
-
-It has been tried behind a stand-in that treats requests as Tailscale does, and not yet behind Tailscale
-itself, which decrypts on your machine and so sees neither keys nor conversations. Cloudflare's tunnels
-decrypt on theirs, and the quick ones, without an account, hold streamed answers back.
-
-Without keys, phoenix refuses what such a tunnel brings. It cannot tell what comes through one of bare
-TCP, as `ssh -R`, from this machine's own programs. A web page needs `--origin https://its.address`
-besides the key.
-
-### Behind colibri's server
-
-colibri can still run phoenix as its engine: `COLI_ENGINE=target/release/phoenix c/coli serve
---model model`.
-
 ## Speed
+
+- **Against colibri's C engine**, with Qwen3-Coder and as many experts in memory, it read a long prompt
+  3.4 times as fast and wrote 2.1 to 2.5 times as fast. It has become faster since.
+- **Against llama.cpp on the CPU**, with Gemma 4 and about the same memory, it reads a long prompt in 5 %
+  less time and writes 21 % faster after it. Of 60 programming tasks it solves 38, and llama.cpp 36.
 
 Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 
 ## Develop
 
 `cargo test` needs no model. `tools/make_fixture.py`, `tools/make_golden.sh`,
-`tools/make_chat_golden.py` and `tools/make_families.py` rebuild, from a colibri checkout, the test models, the C engine's scores
-and the server's prompts and tool calls that the tests compare with; `tests/families/gemma4.py`, from
-llama.cpp, a tiny Gemma 4 and what llama.cpp gives for it and for gemma-4-E4B-it. `tools/linux.sh` runs the tests on
-Linux in Docker, for ARM or x86. `cargo bench --bench kernels`
-and `cargo bench --bench disk -- <directory>` measure the parts.
+`tools/make_chat_golden.py` and `tools/make_families.py` rebuild, from a colibri checkout, the test
+models, the C engine's scores and the server's prompts and tool calls that the tests compare with;
+`tests/families/gemma4.py`, from llama.cpp, a tiny Gemma 4 and what llama.cpp gives for it and for
+gemma-4-E4B-it. `tools/linux.sh` runs the tests on Linux in Docker, for ARM or x86. `cargo bench --bench
+kernels` and `cargo bench --bench disk -- <directory>` measure the parts.
 
 Apache-2.0. See [NOTICE](NOTICE).
