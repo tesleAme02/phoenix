@@ -27,6 +27,25 @@ fn gemma_chunked_equals_stepwise() {
     assert_eq!(last, want, "a token at a time");
 }
 
+/// A token at a time, as in writing, with any number of threads: the same scores as the whole
+/// prompt. 300 tokens, with parts of 4, go round the local layers' rings, of 264 positions.
+#[test]
+fn gemma_one_row_with_any_number_of_threads() {
+    let d = family("gemma4", "threads");
+    let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+    for threads in [1, 3, 4] {
+        let load = |chunk| Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk, threads }).unwrap();
+        let want = go(&mut load(9), &PROMPT, 0);
+        let mut m = load(9);
+        let last = PROMPT.iter().enumerate().map(|(i, &id)| go(&mut m, &[id], i)).last().unwrap();
+        assert_eq!(last, want, "{threads} threads");
+        let want = go(&mut load(300), &ids, 0);
+        let mut m = load(4);
+        let last = ids.iter().enumerate().map(|(i, &id)| go(&mut m, &[id], i)).last().unwrap();
+        assert_eq!(last, want, "300 tokens, {threads} threads");
+    }
+}
+
 /// A part of 590 rows goes through the FFN in blocks of 256: the same as in parts of 7 or 100.
 #[test]
 fn gemma_blocks_of_rows_change_nothing() {

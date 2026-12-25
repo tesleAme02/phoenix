@@ -19,6 +19,7 @@ pub mod reply;
 pub mod sample;
 pub mod serve;
 pub mod sys;
+mod team;
 pub mod terminal;
 pub mod text;
 pub use error::{Error, Result};

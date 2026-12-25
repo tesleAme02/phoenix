@@ -8,6 +8,7 @@ use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
 use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
 use crate::sys::AlignedBuf;
+use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
@@ -120,6 +121,14 @@ impl<'a> Input<'a> {
         });
         Input { x, cols, a }
     }
+    /// Rows `first..first + y.len()` of w . the one row of x, on this thread: those of `mul`.
+    fn part(&self, w: &Weight, first: usize, y: &mut [f32]) {
+        match &self.a {
+            _ if w.kind.is_float() => k::floats_rows(y, self.x, w.data(), w.kind, first),
+            Some(a) => w.rows(y, a, first),
+            None => unreachable!("an input made for weights of floats only"),
+        }
+    }
     /// y = x . w, for every row of x
     fn mul(&self, w: &Weight) -> Vec<f32> {
         let mut y = vec![0.0; self.x.len() / self.cols * w.rows];
@@ -130,6 +139,27 @@ impl<'a> Input<'a> {
         }
         y
     }
+}
+
+/// A row's key and value in a layer, in f16 as the conversation keeps them.
+type RowKv = (Vec<f16>, Vec<f16>);
+
+/// The rows of each weight of `ws` . the one row of `input`, each weight's from its place in `into`:
+/// in parts of `k::GRAIN` rows that the team shares.
+fn products(m: &Member, input: &Input, ws: &[(&Weight, usize)], into: &Slots) {
+    let parts: Vec<usize> = ws.iter().map(|(w, _)| w.rows.div_ceil(k::GRAIN)).collect();
+    m.share(parts.iter().sum(), |mut t| {
+        let mut i = 0;
+        while t >= parts[i] {
+            t -= parts[i];
+            i += 1;
+        }
+        let ((w, at), first) = (ws[i], t * k::GRAIN);
+        let mut y = [0.0; k::GRAIN];
+        let y = &mut y[..k::GRAIN.min(w.rows - first)];
+        input.part(w, first, y);
+        into.put(at + first, y);
+    });
 }
 
 impl Gemma {
@@ -319,6 +349,20 @@ impl Gemma {
         };
         let (local_angles, global_angles) = (angles(true), angles(false));
 
+        if rows == 1 {
+            if stop() {
+                return Ok(None);
+            }
+            let (x, new) = self.one(c, x, &ple, outputs, pos, [&global_angles[0], &local_angles[0]]);
+            for (l, (key, value)) in new.into_iter().enumerate().filter_map(|(l, kv)| kv.map(|kv| (l, kv))) {
+                let kv = c.kv_heads * c.head_dim_of(l);
+                let (b, at) = place(self.ring, g.local[l], pos, kv);
+                self.layers[l].keys[b].halves_mut()[at..][..kv].copy_from_slice(&key);
+                self.layers[l].values[b].halves_mut()[at..][..kv].copy_from_slice(&value);
+            }
+            return Ok(Some(if outputs == 0 { Vec::new() } else { x }));
+        }
+
         // x's rows are the last of the part from here on, all but in the layers that keep no keys
         let (mut first, ring) = (0, self.ring);
         for l in 0..c.layers {
@@ -406,6 +450,133 @@ impl Gemma {
             }
         }
         Ok(Some(x))
+    }
+
+    /// `run`'s layers over one row at `pos`, as in writing, by a team of the pool's threads: each
+    /// takes parts of every product as it is free, and does on its own what is between products, which
+    /// is little, so that none waits for one doing it. The row's keys and values, in f16, are not
+    /// written in the conversation but given back, a layer that keeps them each; attention takes
+    /// them after the positions before. `angles`: the global layers', the local ones'. The same
+    /// bits as the layers over a part.
+    fn one(
+        &self,
+        c: &Config,
+        x: Vec<f32>,
+        ple: &[f32],
+        outputs: usize,
+        pos: usize,
+        angles: [&[(f32, f32)]; 2],
+    ) -> (Vec<f32>, Vec<Option<RowKv>>) {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        let (d, p, wide, ring) = (c.hidden, g.per_layer, self.wide, self.ring);
+        let widest = (0..c.layers).map(|l| c.head_dim_of(l)).max().unwrap_or(0);
+        let inner_rows = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        // what the members write in parts and read whole: queries, keys and values; what attention
+        // gives; the products as wide as x, the FFN's inside, the layer's own embedding
+        let qkv = Slots::new((c.heads + 2 * c.kv_heads) * widest);
+        let (att, wide_x, inner, e) = (Slots::new(c.heads * widest), Slots::new(d), Slots::new(inner_rows), Slots::new(p));
+        // the layers that keep no keys are left out if no scores are asked for
+        let layers = if outputs == 0 { g.own_kv } else { c.layers };
+        let mut done = team(|m| {
+            let mut x = x.clone();
+            let mut new: Vec<Option<RowKv>> = vec![None; c.layers];
+            // made once for the token and not for each layer: four threads making and dropping them
+            // layer after layer left the allocator holding 100 MB more
+            let (mut y, mut q, mut a) = (vec![0.0; d], vec![0.0; c.heads * widest], vec![0.0; c.heads * widest]);
+            let (mut v, mut t) = (vec![0.0; inner_rows], vec![0.0; p]);
+            for (l, layer) in self.layers.iter().enumerate().take(layers) {
+                let (hd, local) = (c.head_dim_of(l), g.local[l]);
+                let (angles, qn, kv) = (angles[local as usize], c.heads * hd, c.kv_heads * hd);
+                let heads = |m: &mut [f32], norm: &[f32]| {
+                    for h in m.chunks_exact_mut(hd) {
+                        k::rms_norm(h, norm, c.eps);
+                        k::rope(h, angles);
+                    }
+                };
+
+                let h = normed(&x, &layer.norm, c.eps);
+                let mut ws = vec![(&layer.q, 0)];
+                if let Some((wk, wv)) = &layer.kv {
+                    ws.push((wk, qn));
+                    ws.extend(wv.as_ref().map(|w| (w, qn + kv)));
+                }
+                let input = Input::new(&h, d, wide, &ws.iter().map(|(w, _)| *w).collect::<Vec<_>>());
+                products(m, &input, &ws, &qkv);
+                let q = &mut q[..qn];
+                qkv.get(0, q);
+                heads(q, &layer.q_norm);
+                if let Some((_, wv)) = &layer.kv {
+                    let (mut key, mut value) = (vec![0.0; kv], vec![0.0; kv]);
+                    qkv.get(qn, &mut key);
+                    // the keys' projection, before their norm and turn, if there are no values
+                    match wv {
+                        Some(_) => qkv.get(qn + kv, &mut value),
+                        None => value.copy_from_slice(&key),
+                    }
+                    heads(&mut key, &layer.k_norm);
+                    let ones = vec![1.0; hd];
+                    value.chunks_exact_mut(hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
+                    let half = |v: &[f32]| {
+                        let mut h = vec![f16::ZERO; v.len()];
+                        h.convert_from_f32_slice(v);
+                        h
+                    };
+                    new[l] = Some((half(&key), half(&value)));
+                }
+
+                // attention: a part a head of keys, over the positions before and the row's own
+                let src = c.kv_source(l);
+                let (keys, values) = new[src].as_ref().expect("the keys of this layer or one before");
+                let (share, lo) = (c.heads / c.kv_heads, if local { (pos + 1).saturating_sub(g.window) } else { 0 });
+                m.share(c.kv_heads, |h| {
+                    let part = h * hd..h * hd + hd;
+                    let mut ks = head(&self.layers[src].keys, ring, local, kv, part.clone(), lo..pos);
+                    let mut vs = head(&self.layers[src].values, ring, local, kv, part.clone(), lo..pos);
+                    ks.push(&keys[part.clone()]);
+                    vs.push(&values[part]);
+                    let mut out = vec![0.0; share * hd];
+                    out.chunks_mut(4 * hd)
+                        .zip(q[h * share * hd..][..share * hd].chunks(4 * hd))
+                        .for_each(|(o, q)| k::attend(o, q, &ks, &vs, hd, 1.0));
+                    att.put(h * share * hd, &out);
+                });
+                let a = &mut a[..qn];
+                att.get(0, a);
+                products(m, &Input::new(a, qn, wide, &[&layer.out]), &[(&layer.out, 0)], &wide_x);
+                wide_x.get(0, &mut y);
+                add(&mut x, &normed(&y, &layer.post_attention, c.eps));
+
+                // the FFN: each part of gate's outputs, of up's and their product at once
+                let f = normed(&x, &layer.ffn_norm, c.eps);
+                let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
+                m.share(layer.gate.rows.div_ceil(k::GRAIN), |t| {
+                    let first = t * k::GRAIN;
+                    let n = k::GRAIN.min(layer.gate.rows - first);
+                    let (mut g, mut u) = ([0.0; k::GRAIN], [0.0; k::GRAIN]);
+                    input.part(&layer.gate, first, &mut g[..n]);
+                    input.part(&layer.up, first, &mut u[..n]);
+                    k::gelu_mul(&mut g[..n], &u[..n]);
+                    inner.put(first, &g[..n]);
+                });
+                let v = &mut v[..layer.gate.rows];
+                inner.get(0, v);
+                products(m, &Input::new(v, layer.gate.rows, wide, &[&layer.down]), &[(&layer.down, 0)], &wide_x);
+                wide_x.get(0, &mut y);
+                add(&mut x, &normed(&y, &layer.post_ffw, c.eps));
+
+                // the layer's own embedding
+                products(m, &Input::new(&x, d, wide, &[&layer.inp_gate]), &[(&layer.inp_gate, 0)], &e);
+                e.get(0, &mut t);
+                k::gelu(&mut t);
+                t.iter_mut().zip(&ple[l * p..][..p]).for_each(|(t, w)| *t *= w);
+                products(m, &Input::new(&t, p, wide, &[&layer.proj]), &[(&layer.proj, 0)], &wide_x);
+                wide_x.get(0, &mut y);
+                add(&mut x, &normed(&y, &layer.post_norm, c.eps));
+                x.iter_mut().for_each(|v| *v *= layer.scale);
+            }
+            (x, new)
+        });
+        done.swap_remove(0)
     }
 
     /// Layer `l`'s queries `q`, of the `n` positions from `first`, over the keys and values that it

@@ -584,6 +584,13 @@ fn pairs<const R: usize, const C: usize>(y: &mut [&mut [f32]], x: &[f32], w: &[f
     }
 }
 
+/// y[r] = weight row `first + r` . x, for weights of floats and one row x, on this thread: what
+/// `matmul_floats` gives each.
+pub fn floats_rows(y: &mut [f32], x: &[f32], w: &[u8], kind: Kind, first: usize) {
+    let (bytes, n) = (kind.row_bytes(x.len()).filter(|_| kind.is_float()).expect("rows of floats"), y.len());
+    y.iter_mut().zip(w[first * bytes..][..n * bytes].chunks_exact(bytes)).for_each(|(y, w)| *y = dot_floats(kind, w, x));
+}
+
 /// `dot` of a weight row of floats, as its bytes, and x: the same products, added in the same order.
 fn dot_floats(kind: Kind, w: &[u8], x: &[f32]) -> f32 {
     match kind {
