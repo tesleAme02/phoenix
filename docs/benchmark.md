@@ -496,6 +496,53 @@ phoenix reads the prompt in 9 % less time than before and 4 % less than llama.cp
 same text. The peak footprint was 3.45 to 3.55 GB with either binary, from run to run. Attention
 stays as it was: it adds in f32 close to what the cores can do, where llama.cpp adds in f16.
 
+### Writing, again
+
+Timed phase by phase, the screen locked, a token of a short request took 61 ms at `38867c1`: the
+products of the feed-forward layers 39, the scores 6.6, the queries, keys and values 4.4, the
+attention's output 3.2, the embeddings for every layer 3.3 and 1.9 more before the layers, and
+attention 1.2. The big products read their weights at 51 to 57 GB/s; the small ones at about 35,
+as each spent tens of microseconds in handing its rows to the threads and waiting for the last.
+Four changes, each with the same text to the bit:
+
+1. F32 rows whose values are all BF16 ones are kept as BF16 when loaded: Gemma 4's inp_gate and
+   proj, 220 MB read a token, were trained in BF16, so they take half the memory and half the reads
+   for the same products, and Gemma 4 holds 110 MB less (`cf57deb`). The memory a model is said to
+   need still counts them as F32.
+2. The likeliest token in two passes, the highest score and then where it first is: 0.26 ms a token
+   became 0.05 (`f88d9bb`).
+3. The queries, keys and values go at once; each token's row of the table of embeddings for every
+   layer comes from the disk while the token is projected, where the four threads waited 0.7 ms for
+   it; and activations are rounded in blocks of 256 only for Q2_K and Q3_K, which alone take them
+   (`3e5b899`). The int8 activations of an input are made with it, no longer when a product first
+   wants them: two products that went at once could leave the thread that made them waiting for
+   itself.
+4. With one activation row, GELU goes in the product of gate and up, and the cap of the scores in the
+   output's, as each part of the outputs is made (`a87827e`).
+
+A short request and 300 tokens, each binary against the one before in turn:
+
+| Engine | ms a token | tok/s |
+|---|---|---|
+| phoenix `38867c1` | 61 | 16.3 to 16.4 |
+| 1, `cf57deb` | 60 | 16.7 |
+| 2 and 3, `3e5b899` | 56 to 57 | 17.6 to 17.8 |
+| 4, `a87827e` | 55.7 | 17.9 to 18.0 |
+
+The long prompt and 300 tokens, the three engines in turn after a minute's rest, 2026-12-24 at
+19:07, the screen locked:
+
+| Engine | Prompt, s | Reading, tok/s | Writing, tok/s | Peak |
+|---|---|---|---|---|
+| phoenix `bb1b030` | 21.49 21.00 20.91 21.77 | 114.2 | 15.0 to 15.1 | 3.46 to 3.48 GB |
+| phoenix `a87827e` | 18.72 18.48 19.59 18.41 | 129.3 | 16.3 to 16.4 | 3.33 to 3.34 GB |
+| llama.cpp | 19.76 19.92 19.94 19.91 | 122.2 | 13.3 to 13.6 | 3.27 GB |
+
+After the long prompt, phoenix writes 8.5 % faster than in the morning and 21 % faster than
+llama.cpp, holding 130 MB less, and the same text as before. Timed again, a token of the short
+request spends about 5 ms more than reading its weights at the kernel's speed would take: rayon
+hands out some 300 small products a token, each with tens of microseconds of waiting.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
