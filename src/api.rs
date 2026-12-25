@@ -27,6 +27,8 @@ const CONNECTIONS: usize = 64;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// The ends of a turn: small models sometimes spell them out instead of using their token.
 const TURN_ENDS: [&str; 2] = ["<|im_end|>", "<|im_start|>"];
+/// For a model that sees tools and may not call them: it would write its call as text.
+const NO_CALLS: &str = "The tools cannot be used now: answer with what you know.";
 /// Anthropic signs the thoughts, and its clients send them back signed.
 const SIGNATURE: &str = "phoenix";
 
@@ -140,6 +142,8 @@ enum Shape {
 struct Ask {
     shape: Shape,
     prompt: String,
+    /// The bytes at its end that the next one will not have.
+    once: usize,
     tools: Vec<Json>,
     max_tokens: usize,
     sampling: Sampling,
@@ -368,9 +372,10 @@ impl Server {
                 return Err(invalid(format!("Only `{key}` = {only} is supported."), key));
             }
         }
-        for key in ["logit_bias", "logprobs", "top_logprobs", "echo", "suffix", "audio"] {
-            let empty = |v: &Json| matches!(v, Json::Bool(false)) || v.as_i64() == Some(0) || v.as_object().is_some_and(Map::is_empty);
-            if get(key).is_some_and(|v| !empty(v)) {
+        for key in ["logit_bias", "logprobs", "top_logprobs", "echo", "suffix", "audio", "functions", "web_search_options"] {
+            let empty = |v: &Json| [json!(false), json!(0), json!([]), json!({})].contains(v);
+            // to ask for the web it is enough to say `{}`
+            if get(key).is_some_and(|v| !empty(v) || key == "web_search_options") {
                 return Err(unsupported(format!("`{key}` is not supported."), key));
             }
         }
@@ -415,6 +420,13 @@ impl Server {
         let tools = tools(body)?;
         let choice = tool_choice(get("tool_choice"), &tools)?;
         let many = get("parallel_tool_calls").is_none() || flag(get("parallel_tool_calls"), "parallel_tool_calls")?;
+        // it sees tools that it may not call: those offered, or those that it called before
+        let called = |m: &Json| m["tool_calls"].as_array().is_some_and(|c| !c.is_empty());
+        let closed = if tools.is_empty() {
+            get("messages").and_then(Json::as_array).is_some_and(|m| m.iter().any(called))
+        } else {
+            choice == Choice::None
+        };
         // off unless asked for, as in OpenAI's API
         let effort = match get("reasoning_effort").map(Json::as_str) {
             None => None,
@@ -430,36 +442,38 @@ impl Server {
         let own = get("enable_thinking").or_else(|| get("chat_template_kwargs")?.get("enable_thinking"));
         let asked = if own.is_some() { flag(own, "enable_thinking")? } else { effort.unwrap_or(budget.is_some()) };
         let think = asked && budget != Some(0);
-        let prompt = match shape {
+        let (prompt, open) = match shape {
             Shape::Text => match get("prompt") {
-                Some(Json::String(s)) if !s.is_empty() => s.clone(),
+                Some(Json::String(s)) if !s.is_empty() => (s.clone(), true),
                 _ => return Err(invalid("`prompt` must be a string, and not empty.", "prompt")),
             },
-            _ => self.prompt(get("messages"), &tools, schema.as_ref(), think)?,
+            _ => self.prompt(get("messages"), &tools, schema.as_ref(), closed, think)?,
         };
         let form = match (&choice, &schema) {
             (Choice::Must, _) => Form::Text { tools: &tools, calls: Calls::Must(None), many },
             (Choice::Only(name), _) => Form::Text { tools: &tools, calls: Calls::Must(Some(name)), many },
             (Choice::Free, Some(schema)) if !tools.is_empty() => Form::JsonOrCalls { schema, tools: &tools, many },
             (_, Some(schema)) => Form::Json(schema),
+            _ if closed => Form::Text { tools: &tools, calls: Calls::Never, many },
             _ if tools.is_empty() => Form::Free,
-            (Choice::Free, _) => Form::Text { tools: &tools, calls: Calls::May, many },
-            (Choice::None, _) => Form::Text { tools: &tools, calls: Calls::Never, many },
+            _ => Form::Text { tools: &tools, calls: Calls::May, many },
         };
         // only what is free to say anything may spell out the end of a turn
         if shape != Shape::Text && matches!(form, Form::Free | Form::Text { calls: Calls::May | Calls::Never, .. }) {
             stops.extend(TURN_ENDS.map(Into::into));
         }
-        let guide = if budget.is_none() && matches!(form, Form::Free) {
+        let guide = if open && budget.is_none() && matches!(form, Form::Free) {
             None
         } else {
             let dialect = self.template.as_ref().map_or(Dialect::Qwen, Template::dialect);
             let after = if shape == Shape::Text { "" } else { &prompt };
-            let guide = Guide::new(dialect, after, think, budget, form);
-            Some(guide.map_err(|e| invalid(format!("The schema cannot be followed: {e}."), "response_format"))?)
+            let guide = Guide::new(dialect, after, think, budget, form)
+                .map_err(|e| invalid(format!("The schema cannot be followed: {e}."), "response_format"))?;
+            Some(if open { guide } else { guide.never_empty() })
         };
         Ok(Ask {
             shape,
+            once: prompt.rfind(NO_CALLS).filter(|_| closed).map_or(0, |at| prompt.len() - at),
             prompt,
             max_tokens,
             tools: if choice == Choice::None { Vec::new() } else { tools },
@@ -477,7 +491,9 @@ impl Server {
         })
     }
 
-    fn prompt(&self, raw: Option<&Json>, tools: &[Json], schema: Option<&Json>, think: bool) -> Answer<String> {
+    /// What the model reads, and whether it goes on with what is already begun. `closed` if it sees
+    /// tools that it may not call.
+    fn prompt(&self, raw: Option<&Json>, tools: &[Json], schema: Option<&Json>, closed: bool, think: bool) -> Answer<(String, bool)> {
         let mut messages = messages(raw)?;
         if let Some(schema) = schema {
             // it could write nothing else, but it does better if it knows
@@ -501,8 +517,12 @@ impl Server {
             && last["content"].as_str().is_some_and(|c| !c.trim().is_empty());
         let template =
             self.template.as_ref().ok_or_else(|| invalid("This model has no chat template: use /v1/completions.", "messages"))?;
+        if closed && !open {
+            template.note(&mut messages, NO_CALLS);
+        }
         let tools = (!tools.is_empty()).then(|| Json::Array(tools.to_vec()));
-        template.render(&messages, tools.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))
+        let prompt = template.render(&messages, tools.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))?;
+        Ok((prompt, open))
     }
 
     fn generate(&self, http: &mut Http, ask: &Ask) -> Answer<()> {
@@ -540,8 +560,14 @@ impl Server {
             items: Vec::new(),
             events: 0,
         };
-        let request =
-            Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, sampling: ask.sampling, seed: ask.seed, guide: ask.guide.as_ref() };
+        let request = Request {
+            prompt: &ask.prompt,
+            once: ask.once,
+            max_tokens: ask.max_tokens,
+            sampling: ask.sampling,
+            seed: ask.seed,
+            guide: ask.guide.as_ref(),
+        };
         match engine.answer(&request, &mut live) {
             Ok(r) if r.control == Some(Control::Cancel) => Ok(()),
             // the client is not there to be told
@@ -980,7 +1006,11 @@ fn error_body(e: &ApiError, anthropic: bool) -> Json {
         _ => "invalid_request_error",
     };
     if anthropic {
-        return json!({"type": "error", "error": {"type": kind, "message": e.message}});
+        let mut error = json!({"type": kind, "message": e.message});
+        if let Some(code) = e.code {
+            error["details"] = json!({"error_code": code});
+        }
+        return json!({"type": "error", "error": error});
     }
     json!({"error": {"message": e.message, "type": kind, "param": e.param, "code": e.code}})
 }
@@ -1230,6 +1260,15 @@ fn from_responses(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
 
 /// A request for Anthropic's API as one for OpenAI's.
 fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
+    let sent = |key: &str| body.get(key).is_some_and(|v| !v.is_null() && *v != json!([]));
+    if sent("thread") {
+        // told with this code, Anthropic's library goes on without threads
+        let message = "This server keeps no threads: send the whole conversation, without `thread`.";
+        return Err(ApiError::new(400, message).code("thread_unsupported_request"));
+    }
+    if sent("mcp_servers") {
+        return Err(unsupported("`mcp_servers` is not supported: give their tools in `tools`, and call them yourself.", "mcp_servers"));
+    }
     let mut messages = Vec::new();
     let system = content(body.get("system").unwrap_or(&Json::Null), "system")?;
     if !system.is_empty() {

@@ -10,10 +10,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// ChatML, with the calls to tools written as the model writes them.
-const TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}{% for c in m.tool_calls or [] %}<tool_call>{{ c.function.name }} \
-{{ c.function.arguments | tojson }}</tool_call>{% endfor %}<|im_end|>\n{% endfor %}{% if tools %}{{ tools | tojson }}{% endif %}\
-{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+/// ChatML, with the tools first and the calls to them written as the model writes them.
+const TEMPLATE: &str = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}\
+{% for c in m.tool_calls or [] %}<tool_call>{{ c.function.name }} {{ c.function.arguments | tojson }}</tool_call>{% endfor %}<|im_end|>\n\
+{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
 fn settings() -> Settings {
     Settings { id: "tiny".into(), key: None, keys: None, hosts: vec!["my.lan".into()], origins: vec!["http://page.test".into()] }
@@ -24,10 +24,14 @@ fn start(name: &str, context: usize, settings: Settings) -> SocketAddr {
 }
 
 fn start_with(name: &str, context: usize, settings: Settings, template: &str) -> SocketAddr {
+    // one that never ends by itself: how long an answer takes is not left to chance
+    start_as(name, context, settings, template, json!({}))
+}
+
+fn start_as(name: &str, context: usize, settings: Settings, template: &str, generation: Value) -> SocketAddr {
     let dir = edited(name, |_| ());
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
-    // one that never ends by itself: how long an answer takes is not left to chance
-    std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
+    std::fs::write(dir.0.join("generation_config.json"), generation.to_string()).unwrap();
     let (mut engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
     engine.shelve(dir.0.join("shelf"), 1 << 30);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -172,6 +176,8 @@ fn bad_requests_say_what_is_wrong() {
         (json!({"top_p": 0}), "top_p"),
         (json!({"n": 2}), "n"),
         (json!({"logprobs": true}), "logprobs"),
+        (json!({"functions": [{"name": "f"}]}), "functions"),
+        (json!({"web_search_options": {}}), "web_search_options"),
         (json!({"stop": ["a", ""]}), "stop"),
         (json!({"stop": 5}), "stop"),
         (json!({"stop": ["a", 5]}), "stop"),
@@ -229,6 +235,12 @@ fn bad_requests_say_what_is_wrong() {
     assert_eq!((s, &e["error"]["code"]), (404, &json!("model_not_found")));
     let (s, e) = post(to, "/v1/messages", json!({"messages": hello()}));
     assert_eq!((s, &e["type"], &e["error"]["type"]), (400, &json!("error"), &json!("invalid_request_error")));
+    // its library sends only what is new, and all of it if it is told this way that nothing is kept
+    let continued = json!({"max_tokens": 2, "thread": {"type": "continue", "previous_message_id": "msg_1"}, "messages": hello()});
+    let (s, e) = post(to, "/v1/messages", continued);
+    assert_eq!((s, &e["error"]["details"]["error_code"]), (400, &json!("thread_unsupported_request")), "{e}");
+    let servers = json!({"max_tokens": 2, "mcp_servers": [{"type": "url", "name": "x", "url": "https://x.test"}], "messages": hello()});
+    assert_eq!(post(to, "/v1/messages", servers).0, 400);
     assert_eq!(post(to, "/v1/nothing", json!({})).0, 404);
     // it still works
     assert_eq!(post(to, "/v1/chat/completions", json!({"messages": hello(), "max_tokens": 2})).0, 200);
@@ -452,15 +464,59 @@ fn conversations_reach_the_template() {
     assert_eq!((a, &r["input_tokens"]), (o, &json!(o)));
     // word for word: all but the last token of it had been read
     assert_eq!(r["input_tokens_details"]["cached_tokens"], o - 1);
+    let usage = |b: &Value| {
+        let u = count("/v1/chat/completions", b.clone())["usage"].clone();
+        (u["prompt_tokens"].as_u64().unwrap(), u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap())
+    };
     let with = |choice: Value| {
         let mut b = openai.clone();
         b["tool_choice"] = choice;
-        count("/v1/chat/completions", b)["usage"]["prompt_tokens"].as_u64().unwrap()
+        usage(&b)
     };
     // what is asked of the calls does not change what the model reads, which it has read by then
-    for choice in [json!("none"), json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "f"}})] {
-        assert_eq!(with(choice.clone()), o, "{choice}");
+    for choice in [json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "f"}})] {
+        assert_eq!(with(choice.clone()).0, o, "{choice}");
     }
+    // unless there can be none: a model that wants to call has to be told, and is, at the end
+    let (told, held) = with(json!("none"));
+    let mut written = openai.clone();
+    let note = json!({"role": "system", "content": "The tools cannot be used now: answer with what you know."});
+    written["messages"].as_array_mut().unwrap().push(note);
+    assert_eq!(usage(&written), (told, told - 1));
+    assert!(held + 16 >= o, "{held} of {o}");
+    // the same if it called tools that are not offered any more
+    let few = |tools: &Value| usage(&json!({"max_tokens": 1, "messages": hello(), "tools": tools})).0;
+    let offer = few(&openai["tools"]) - few(&json!([]));
+    let mut gone = openai.clone();
+    gone["tools"] = json!([]);
+    assert_eq!(usage(&gone).0 + offer, told);
+    // but not in the middle of an answer
+    gone["messages"].as_array_mut().unwrap().push(json!({"role": "assistant", "content": "It"}));
+    assert!(usage(&gone).0 + offer < told);
+}
+
+/// With half of the tokens as ends, a model often has nothing to say: in a chat it says something.
+#[test]
+fn a_chat_is_never_silent() {
+    let to = start_as("api-silent", 600, settings(), TEMPLATE, json!({"eos_token_id": (0..300).collect::<Vec<u32>>()}));
+    let silent = |path: &str, of: &dyn Fn(&Value) -> Value, b: Value| {
+        let ask = |seed: i32| {
+            let mut b = b.clone();
+            b.as_object_mut()
+                .unwrap()
+                .extend(json!({"max_tokens": 9, "temperature": 2, "top_p": 1, "seed": seed}).as_object().unwrap().clone());
+            of(&post(to, path, b).1).as_str().unwrap_or_else(|| panic!("no text")).trim().is_empty()
+        };
+        (0..20).filter(|&seed| ask(seed)).count()
+    };
+    let content = |a: &Value| a["choices"][0]["message"]["content"].clone();
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]);
+    assert_eq!(silent("/v1/chat/completions", &content, json!({"messages": hello()})), 0);
+    assert_eq!(silent("/v1/chat/completions", &content, json!({"messages": hello(), "tools": tools, "tool_choice": "none"})), 0);
+    // what is already begun may be whole, and so may a text
+    let begun = json!([{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."}]);
+    assert!(silent("/v1/chat/completions", &content, json!({"messages": begun})) > 0);
+    assert!(silent("/v1/completions", &|a| a["choices"][0]["text"].clone(), json!({"prompt": "Hi"})) > 0);
 }
 
 /// The tiny model repeats itself: a template that opens the thoughts makes all it says one.

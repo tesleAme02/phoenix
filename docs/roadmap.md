@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 10.134.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 12.164.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -95,6 +95,21 @@ marcha y sirven desde otro equipo o desde internet por un túnel: [guía](api-ke
 clave ya no puede ocupar memoria: 64 conexiones con 16 MB cada una la suben 4 MB, donde antes 20 la
 subían 329.
 **Falta:** probarlas con un túnel de verdad; límites y consumo por clave.
+
+**Modelos propios para agentes y chatbots (2026-12-25):** [guía](agents.md), en inglés. Lo que envían
+esos programas, y que antes se rechazaba o se perdía:
+
+- Mensajes de sistema en cualquier sitio, `top_k`, `min_p`, penalizaciones y los parámetros de NVIDIA.
+- Lo que se pide se cumple siempre, no depende de que el modelo obedezca: JSON que sigue un esquema,
+  llamadas a herramientas que existen y con sus argumentos, y un tope para lo que piensa.
+- Varias conversaciones por turnos sin releerlas: las que esperan se guardan en disco (`--saved`).
+- La API Responses de OpenAI, que sus bibliotecas nuevas usan por defecto.
+
+Probado con las bibliotecas de OpenAI y de Anthropic para Python y con opencode, que con Qwen3.6 en
+3,5 GB y con Gemma 4 en 3,8 encontró un fallo en un programa, lo corrigió y lo ejecutó
+([medidas](benchmark.md#an-agent-for-code)).
+**Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
+necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 
 ## Lo que no se puede comprobar en este equipo
 

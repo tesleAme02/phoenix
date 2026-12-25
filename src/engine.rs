@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 pub struct Request<'a> {
     pub prompt: &'a str,
+    /// How many of its last bytes are for this answer only: the next prompt will not have them.
+    pub once: usize,
     pub max_tokens: usize,
     pub sampling: Sampling,
     /// The same one gives the same answer.
@@ -158,13 +160,15 @@ impl Engine {
         if n >= context {
             return Err(Failure::ContextExceeded { prompt: n, context });
         }
-        let split = self.shelf.as_mut().and_then(|s| s.turn(model, held, &ids, &self.text));
+        let once = self.text.encode(&r.prompt[r.prompt.len() - r.once..]).map_err(Failure::Engine)?.len();
+        let stays = n.saturating_sub(once).max(1);
+        let split = self.shelf.as_mut().and_then(|s| s.turn(model, held, &ids[..stays], &self.text));
         // at least one token has to be computed, to know what follows it
         held.truncate(model.rewind(common(held, &ids[..n - 1])));
         let known = held.len();
         sink.accept(n, known).map_err(Failure::Sink)?;
         // the next prompt is this one up to its end, where templates write past answers another way
-        let mark = if model.one_way() { n.saturating_sub(TAIL) } else { n };
+        let mark = if model.one_way() { stays.saturating_sub(TAIL) } else { n };
         let clock = model.clock();
         let mut scores = Vec::new();
         let mut control = None;

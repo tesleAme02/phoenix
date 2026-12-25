@@ -43,6 +43,8 @@ pub struct Guide {
     thinking: Thinking,
     /// The tokens that it may still think.
     left: Option<usize>,
+    /// Whether it has said what it has to before it ends.
+    said: bool,
 }
 
 impl Guide {
@@ -53,9 +55,9 @@ impl Guide {
         let mut g = Grammar::default();
         // where it starts, and where Gemma's thoughts may go on with a call
         let (start, call) = match answer {
-            Answer::Free => return Ok(Guide { form: None, dialect, thinking, left: budget }),
+            Answer::Free => return Ok(Guide { form: None, dialect, thinking, left: budget, said: true }),
             Answer::Json(schema) => (json(&mut g, schema)?, None),
-            Answer::Text { calls: Calls::Never, .. } => (text(&mut g, dialect, None), None),
+            Answer::Text { calls: Calls::Never, .. } => (text(&mut g, dialect, None, think), None),
             Answer::Text { tools, calls: Calls::May, many } => {
                 let c = Call::to(&mut g, dialect, tools);
                 let again = if many {
@@ -66,7 +68,7 @@ impl Guide {
                     END
                 };
                 let first = g.add(Symbol::Part(c.one), again);
-                (text(&mut g, dialect, Some((first, c.bare))), Some(first))
+                (text(&mut g, dialect, Some((first, c.bare)), think), Some(first))
             }
             Answer::Text { tools, calls: Calls::Must(name), many } => {
                 let only: Vec<Json> = tools.iter().filter(|t| name.is_none_or(|n| t["function"]["name"] == n)).cloned().collect();
@@ -95,19 +97,25 @@ impl Guide {
         } else {
             start
         };
-        Ok(Guide { form: Some(Walker::new(g, start)), dialect, thinking, left: budget })
+        Ok(Guide { form: Some(Walker::new(g, start)), dialect, thinking, left: budget, said: true })
     }
 
-    /// Whether any text will do.
+    /// It may not end before it says something that can be read, thoughts apart. When a tool answers
+    /// with a whole sentence, Gemma has nothing to add.
+    pub fn never_empty(self) -> Guide {
+        Guide { said: false, ..self }
+    }
+
+    /// Whether anything will do.
     pub fn is_free(&self) -> bool {
-        self.form.is_none()
+        self.said && self.form.is_none()
     }
     /// Whether a token of these bytes may be next.
     pub fn allows(&self, piece: &[u8]) -> bool {
         !piece.is_empty() && self.form.as_ref().is_none_or(|f| f.allows(piece))
     }
     pub fn may_end(&self) -> bool {
-        self.form.as_ref().is_none_or(Walker::may_end)
+        self.said && self.form.as_ref().is_none_or(Walker::may_end)
     }
     /// The answer is whole, and nothing can follow it.
     pub fn over(&self) -> bool {
@@ -118,10 +126,11 @@ impl Guide {
         if let Some(f) = &mut self.form {
             f.feed(piece);
         }
-        if let Some(left) = &mut self.left {
+        if self.left.is_some() || !self.said {
             let before = self.thinking.inside();
-            self.thinking.feed(&String::from_utf8_lossy(piece));
-            if before && self.thinking.inside() {
+            let (_, text) = self.thinking.feed(&String::from_utf8_lossy(piece));
+            self.said |= !text.trim().is_empty();
+            if let Some(left) = self.left.as_mut().filter(|_| before && self.thinking.inside()) {
                 *left = left.saturating_sub(1);
             }
         }
@@ -143,8 +152,12 @@ fn repeated(g: &mut Grammar, part: Place) -> Place {
 
 /// Text that may end anywhere, up to a call: what follows its mark, and what follows Qwen's when it
 /// leaves out the first. None if there may be no calls.
-fn text(g: &mut Grammar, dialect: Dialect, call: Option<(Place, Place)>) -> Place {
+fn text(g: &mut Grammar, dialect: Dialect, call: Option<(Place, Place)>, think: bool) -> Place {
     let mut marks = vec![Mark { text: dialect.call(), then: call.map(|c| c.0), first: false }];
+    if dialect == Dialect::Gemma && !think {
+        // after what a tool answered its template does not say that it may not think
+        marks.push(Mark { text: "<|channel>", then: None, first: false });
+    }
     if dialect == Dialect::Qwen {
         marks.push(Mark { text: "<function=", then: call.map(|c| c.1), first: true });
     }

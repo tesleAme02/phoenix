@@ -75,6 +75,17 @@ impl Template {
         self.dialect
     }
 
+    /// Tells the model something at the end of `messages`, where all that comes before stays as it was
+    /// read. The best place is a message of the system's own: at the end of what a tool answered,
+    /// Gemma takes it for part of the answer.
+    pub fn note(&self, messages: &mut Vec<Json>, note: &str) {
+        if self.places {
+            messages.push(json!({"role": "system", "content": note}));
+        } else if let Some(m) = messages.iter_mut().rev().find(|m| m["role"] != "assistant") {
+            m["content"] = format!("{}\n\n{note}", m["content"].as_str().unwrap_or_default()).into();
+        }
+    }
+
     /// `messages` as the template wants them (`api::messages` makes them so). With `open`, the last
     /// one is an answer to go on with. `think` is for the models that can do it or not.
     pub fn render(&self, messages: &[Json], tools: Option<&Json>, open: bool, think: bool) -> Result<String> {

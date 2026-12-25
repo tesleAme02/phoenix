@@ -692,3 +692,28 @@ That is the time to the first word, with the 16 to 38 tokens that are new. The a
 model that reads everything: the tests ask for the same scores to the bit in the four families. On disk
 a token takes 98 KB in Qwen3-Coder, 20 in Qwen3.6 and 16 in Gemma 4, and a conversation of the last two
 132 and 94 MB more.
+
+## An agent for code
+
+[opencode](https://opencode.ai) 2.4.5, set as in [the guide](agents.md#a-program-that-exists-already), with
+`--ctx 16384` and in a box without network. A program of four lines should print 5 and prints -1: it is
+asked to find the bug, fix the file and run it. 2026-12-25, the Mac with its screen locked:
+
+| Model | `--ram` | First request | Its first answer | The whole task | Peak, GB |
+|---|---|---|---|---|---|
+| Gemma 4 E4B | 3.8 | 4615 tokens | 69 s | 96 s, 8 requests | 3.30 |
+| Qwen3.6 | 3.5 | 5138 tokens | 113 s | 160 s, 5 requests | 3.45 |
+
+Both fixed it and ran it to see. Nearly all the time goes in reading opencode's instructions and the
+descriptions of its 12 tools, once: the requests that follow bring 13 to 95 new tokens and take 2 to 26 s,
+writing included. The same task twice more on the same server, with Gemma, each in a session of its own:
+41 and 42 s, as the beginning came back from the disk and one token of the 4615 was read.
+
+### What it costs to follow a schema
+
+110 tokens of a recipe as JSON, asked for in words and then with a schema too, in turns:
+
+| Model | In words, tok/s | With the schema |
+|---|---|---|
+| Qwen3-Coder, `--ram 2.8` | 9.3 9.5 | 9.2 9.4 |
+| Gemma 4 E4B, `--ram 3.6` | 13.0 13.6 | 13.7 13.9 |

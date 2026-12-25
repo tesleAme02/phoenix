@@ -129,7 +129,9 @@ This says which model it serves:
 curl http://127.0.0.1:8000/v1/models -H "Authorization: Bearer sk-phoenix-..."
 ```
 
-The `curl` requests on this page have been run as they are; the two libraries, not yet.
+The examples on this page have been run as they are, with version 3.76.1 of OpenAI's library and 2.25.0
+of Anthropic's. [Agents and chatbots](agents.md) has longer ones: a chatbot, an agent with tools and
+answers that follow a schema.
 
 Do not leave a key in code that you publish: without `api_key`, both libraries take it from the
 environment.

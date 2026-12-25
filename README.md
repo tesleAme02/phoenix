@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="#start">Start</a> ·
+  <a href="docs/agents.md">Agents and chatbots</a> ·
   <a href="docs/api-keys.md">API keys</a> ·
   <a href="#the-server">Server</a> ·
   <a href="#speed">Speed</a> ·
@@ -79,15 +80,24 @@ memory, in models without experts too.
 It answers one request at a time and eight more wait. The next turn of a conversation reads only what is
 new, also when several take turns: those that wait are kept on disk, up to 4 GB of them or a tenth of
 what is free (`--saved GB`, 0 for none), in private files that go away with the program. Models that
-think do it when `enable_thinking`, `reasoning_effort` or Anthropic's `thinking` asks for it, for
-`reasoning_budget` tokens at most (`budget_tokens` in Anthropic's), and it comes apart from the answer.
+think do it when `enable_thinking`, `reasoning_effort` (`reasoning.effort` in responses) or Anthropic's
+`thinking` asks for it, for `reasoning_budget` tokens at most (`budget_tokens` in Anthropic's), and it
+comes apart from the answer.
 
 What a program asks of an answer is kept, not only suggested to the model: with `response_format`
 (`text.format` in responses, `output_config.format` in Anthropic's) it can only write JSON that follows
 the schema, and with `tools` only calls to one of them, with the arguments that it takes; `tool_choice`
 makes it call, or not. Of a schema, it keeps the types, the fields and which are required, `enum`,
 `const`, `anyOf`, `$ref`, lengths and numbers of items; not patterns, formats or the range of a number.
-Images and log probabilities get an error that says so.
+Images, log probabilities and the tools that run at those companies, as their web search, get an error
+that says so.
+
+### Agents and chatbots
+
+What works with OpenAI's API or Anthropic's works with a model of yours, once it is told the address. Their
+libraries for Python have been tried, with tools, schemas and streaming, and
+[opencode](https://opencode.ai), an agent for code. **[The guide](docs/agents.md)** has a chatbot and an
+agent in a few lines each, how long a conversation may be with each model, and how not to make it wait.
 
 ### API keys
 

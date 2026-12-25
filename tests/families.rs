@@ -162,8 +162,9 @@ fn conversations_leave_nothing_behind() {
         let new = || Engine::new(load(&dir, 32), Text::load(&dir.0).unwrap().into());
         let ask = |e: &mut Engine, prompt: &str, patience| {
             let mut page = Page { patience, ..Default::default() };
-            let r =
-                e.answer(&Request { prompt, max_tokens: 20, sampling: Sampling::default(), seed: None, guide: None }, &mut page).unwrap();
+            let r = e
+                .answer(&Request { prompt, once: 0, max_tokens: 20, sampling: Sampling::default(), seed: None, guide: None }, &mut page)
+                .unwrap();
             (String::from_utf8_lossy(&page.text).into_owned(), r)
         };
         let mut e = new();
@@ -179,7 +180,8 @@ fn conversations_leave_nothing_behind() {
         }
         // what is known is not read again: 16 tokens of the prompt at most
         let mut page = Page::default();
-        e.answer(&Request { prompt: &first, max_tokens: 1, sampling: Sampling::default(), seed: None, guide: None }, &mut page).unwrap();
+        e.answer(&Request { prompt: &first, once: 0, max_tokens: 1, sampling: Sampling::default(), seed: None, guide: None }, &mut page)
+            .unwrap();
         assert!(page.steps <= 8, "{arch}: {} layers", page.steps);
     }
 }
@@ -205,9 +207,12 @@ impl Shelved {
     fn wrote(&self) -> bool {
         self.dir.0.join("shelf").exists()
     }
-    /// The answer has to be that of a new engine.
     fn ask(&mut self, prompt: &str) -> (String, Report) {
-        let request = Request { prompt, max_tokens: 12, sampling: Sampling::default(), seed: None, guide: None };
+        self.ask_once(prompt, 0)
+    }
+    /// The answer has to be that of a new engine.
+    fn ask_once(&mut self, prompt: &str, once: usize) -> (String, Report) {
+        let request = Request { prompt, once, max_tokens: 12, sampling: Sampling::default(), seed: None, guide: None };
         let (mut page, mut other) = (Page::default(), Page::default());
         let r = self.engine.answer(&request, &mut page).unwrap();
         Shelved::fresh(&self.dir).answer(&request, &mut other).unwrap();
@@ -247,6 +252,26 @@ fn conversations_come_back() {
         s.ask(&earlier);
         for talk in &talks {
             s.ask(talk);
+        }
+    }
+}
+
+/// What a prompt says for its own answer only, at its end, does not make the next one read again
+/// what came before, nor forgets that the conversation goes on.
+#[test]
+fn what_is_said_once() {
+    for arch in FAMILIES {
+        let mut s = Shelved::new(arch, "note", |_| 1 << 30);
+        let text = Text::load(&s.dir.0).unwrap();
+        let (mut talks, mut last) = ([words(190, 1), words(170, 2)], [0; 2]);
+        for turn in 0..5 {
+            for i in 0..2 {
+                let note = words(40, 90 + turn);
+                let (answer, r) = s.ask_once(&format!("{}{note}", talks[i]), note.len());
+                assert!((turn, i) < (2, 0) || r.held + 18 >= last[i], "{arch}, turn {turn} of {i}: {} of {}", r.held, last[i]);
+                last[i] = text.encode(&talks[i]).unwrap().len();
+                talks[i] += &format!("{answer}{}", words(12, turn));
+            }
         }
     }
 }

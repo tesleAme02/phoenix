@@ -347,7 +347,7 @@ fn calls_as_gemma_writes_them() {
     );
     assert_eq!(read(GEMMA, nested).1, [("get".into(), json!({"query": {"text": "a", "tags": ["b", "c"]}}))]);
     let may = calls(GEMMA, Calls::May, true);
-    check(&may, &["Hello", &format!("Sure.{one}"), "<|channel>thought\nhm<channel|>Hello"], &["<|tool_call>call:other{}<tool_call|>"]);
+    check(&may, &["Hello", &format!("Sure.{one}")], &["<|tool_call>call:other{}<tool_call|>"]);
     check(&calls(GEMMA, Calls::Never, true), &["Hello"], &[now]);
 }
 
@@ -397,6 +397,11 @@ fn thoughts_are_free_and_what_follows_is_not() {
     let answer = Answer::Text { tools: tools.as_array().unwrap(), calls: must, many: true };
     let g = Guide::new(GEMMA, "Hi", true, None, answer).unwrap();
     check(&g, &["<|channel>thought\nhm<|tool_call>call:now{}<tool_call|>"], &["<|channel>thought\nhm"]);
+    // and it may not think by itself, as it does at times once a tool has answered
+    for (think, calls) in [(true, Calls::May), (false, Calls::May), (false, Calls::Never)] {
+        let g = Guide::new(GEMMA, "Hi", think, None, Answer::Text { tools: tools.as_array().unwrap(), calls, many: true }).unwrap();
+        assert!(is(&g, "4 <| 5 <|chan") && is(&g, "<|channel>thought\nhm<channel|>4") == think, "{think}");
+    }
 }
 
 #[test]
@@ -565,4 +570,37 @@ fn anything_allowed_can_be_read() {
         }
     }
     assert!(ended > 700, "{ended}");
+}
+
+/// Who asks in a chat has to read something: the end waits for it, and neither blanks nor thoughts do.
+#[test]
+fn an_answer_that_is_never_empty() {
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]);
+    let may_end = |guide: Guide, written: &str| {
+        let ends = |size: usize| {
+            let mut g = guide.clone().never_empty();
+            written.as_bytes().chunks(size).for_each(|part| g.feed(part));
+            assert!(!g.is_free() || g.may_end());
+            g.may_end()
+        };
+        assert!(ends(1) == ends(1000), "{written:?}");
+        ends(1)
+    };
+    for (prompt, written, want) in [
+        ("Hi", "", false),
+        ("Hi", " \n", false),
+        ("Hi", "\n4", true),
+        ("Hi", "🦜", true),
+        ("Hi<think>\n", "It is 4.", false),
+        ("Hi<think>\n", "It is 4.</think>\n\n", false),
+        ("Hi<think>\n", "It is 4.</think>\n\n4", true),
+    ] {
+        let free = || Guide::new(QWEN, prompt, true, None, Answer::Free).unwrap();
+        assert!(free().is_free() && free().may_end());
+        assert_eq!(may_end(free(), written), want, "{prompt} {written:?}");
+    }
+    let text =
+        || Guide::new(QWEN, "", false, None, Answer::Text { tools: tools.as_array().unwrap(), calls: Calls::May, many: true }).unwrap();
+    assert!(!may_end(text(), "\n") && may_end(text(), "4") && !may_end(text(), "<tool_call>\n<function="));
+    assert!(may_end(text(), "<tool_call>\n<function=f>\n</function>\n</tool_call>"));
 }

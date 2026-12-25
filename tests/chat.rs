@@ -104,6 +104,23 @@ fn an_open_answer_is_gone_on_with() {
     assert_eq!(t.render(&messages, None, true, false).unwrap(), "<|im_start|>user\nCount<|im_end|>\n<|im_start|>assistant\n1, 2, ");
 }
 
+/// Where the template takes no system message but the first, it goes at the foot of the last one that
+/// is not the model's.
+#[test]
+fn a_note_at_the_end() {
+    let write = "{% for m in messages %}[{{ m.role }}: {{ m.content }}]{% endfor %}";
+    let first = "{% for m in messages %}{% if m.role != 'system' or loop.first %}[{{ m.role }}: {{ m.content }}]{% endif %}{% endfor %}";
+    let talk = |roles: &[&str]| roles.iter().map(|r| json!({"role": r, "content": "Hi"})).collect::<Vec<_>>();
+    let noted = |template: &str, roles: &[&str]| {
+        let (t, mut messages) = (Template::new(template.into()).unwrap(), talk(roles));
+        t.note(&mut messages, "Now.");
+        t.render(&messages, None, false, false).unwrap()
+    };
+    assert_eq!(noted(write, &["user", "tool"]), "[user: Hi][tool: Hi][system: Now.]");
+    assert_eq!(noted(first, &["system", "user", "tool"]), "[system: Hi][user: Hi][tool: Hi\n\nNow.]");
+    assert_eq!(noted(first, &["user", "assistant"]), "[user: Hi\n\nNow.][assistant: Hi]");
+}
+
 #[test]
 fn python_in_templates() {
     let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"a": [true, null, "it's", 1.5, {"k": "<v>"}]})], None, false, false);
