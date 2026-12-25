@@ -27,6 +27,7 @@ const USAGE: &str = "phoenix runs large mixture-of-experts models in little memo
   --threads N      (the fast cores)
   chat:   --system TEXT  --temp T (0.7)  --think on (for the models that can)
   serve:  --port N (8000)  --host ADDRESS (127.0.0.1)  --api-key KEY  --name MODEL
+          --saved GB: disk for the conversations that wait (4, or a tenth of what is free)
           --allow-host NAME, --origin URL: who else may use it; both can be repeated
   run:    --tokens N (64)";
 
@@ -171,7 +172,7 @@ fn chat() -> Result<()> {
 }
 
 fn serve_api() -> Result<()> {
-    let args = Args::read(&["host", "port", "api-key", "name", "allow-host", "origin"])?;
+    let args = Args::read(&["host", "port", "api-key", "name", "allow-host", "origin", "saved"])?;
     let (host, port) = (args.get("host").unwrap_or("127.0.0.1"), args.number("port", 8000u16)?);
     let key = args.get("api-key").map(str::to_string).or_else(|| std::env::var("PHOENIX_API_KEY").ok()).filter(|k| !k.is_empty());
     // before the model, which takes longer: a port in use should be said at once
@@ -179,7 +180,14 @@ fn serve_api() -> Result<()> {
     let keys = Keys::own();
     let made = keys.as_ref().map_or(Ok(None), Keys::list)?;
     let id = args.get("name").map_or_else(|| args.dir().map(api::model_id), |n| Ok(n.into()))?;
-    let (engine, template) = open(&args, 8192)?;
+    let own = sys::own_dir().filter(|d| d.parent().is_some_and(Path::is_dir));
+    let free = own.as_ref().and_then(|d| sys::free_space(d.parent()?)).unwrap_or(0);
+    let saved = (args.number("saved", (free as f64 / 1e10).min(4.0))? * 1e9) as u64;
+    let (mut engine, template) = open(&args, 8192)?;
+    if let Some(dir) = own.filter(|_| saved > 0) {
+        eprintln!("The conversations that wait are kept on disk, up to {:.1} GB (--saved GB)", saved as f64 / 1e9);
+        engine.shelve(dir, saved);
+    }
     let address = listener.local_addr()?;
     let mut hosts = args.all("allow-host");
     if !address.ip().is_loopback() {

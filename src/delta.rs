@@ -6,7 +6,6 @@ use crate::kernels::{Activations, dot, exp, rms_norm};
 use rayon::prelude::*;
 
 /// What a layer remembers of a conversation.
-#[derive(Clone)]
 pub struct State {
     /// [value head][key_dim][value_dim]
     memory: Vec<f32>,
@@ -26,6 +25,17 @@ pub struct Gates {
     pub taps: Vec<f32>,
 }
 
+impl Clone for State {
+    fn clone(&self) -> State {
+        State { memory: self.memory.clone(), recent: self.recent.clone() }
+    }
+    /// In the room that it has, which the one that is derived would not use.
+    fn clone_from(&mut self, from: &State) {
+        self.memory.clone_from(&from.memory);
+        self.recent.clone_from(&from.recent);
+    }
+}
+
 impl State {
     pub fn new(s: &Shape) -> State {
         State { memory: vec![0.0; s.value_heads * s.key_dim * s.value_dim], recent: vec![0.0; (s.conv - 1) * s.channels()] }
@@ -33,6 +43,10 @@ impl State {
     pub fn clear(&mut self) {
         self.memory.fill(0.0);
         self.recent.fill(0.0);
+    }
+    /// Its numbers, for a file.
+    pub fn parts(&mut self) -> [&mut [f32]; 2] {
+        [&mut self.memory, &mut self.recent]
     }
     pub fn bytes(s: &Shape) -> u64 {
         4 * (s.value_heads * s.key_dim * s.value_dim + (s.conv - 1) * s.channels()) as u64

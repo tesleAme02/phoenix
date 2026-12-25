@@ -104,10 +104,10 @@ pub fn read(file: &File, offset: u64, buf: &mut [u8], len: usize) -> Result<()> 
     let mut at = 0;
     while at < len {
         match read_at(file, &mut buf[at..end], offset + at as u64) {
-            Ok(0) => return Err(Error::Format("the model file is cut short".into())),
+            Ok(n) if at + n >= len => break,
+            Ok(n) if n < BLOCK => return Err(Error::Format("the file is cut short".into())),
             // a direct read goes on from a block boundary
-            Ok(n) if at + n < len => at = (at + n) / BLOCK * BLOCK,
-            Ok(_) => break,
+            Ok(n) => at = (at + n) / BLOCK * BLOCK,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }

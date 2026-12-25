@@ -156,7 +156,21 @@ struct Layer {
 struct Memory {
     /// None: halfway through a step, or never filled.
     at: Option<usize>,
-    kept: Option<(usize, Vec<State>)>,
+    /// Where the copy was made, if it is still good.
+    kept: Option<usize>,
+    /// Its room is used again, so that there are never more than two: the limit counts on it.
+    copy: Vec<State>,
+}
+
+/// How far back a conversation can go, which `Model::reach` tells.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place {
+    /// The tokens it has.
+    at: usize,
+    /// Where the copy is, for what cannot go back.
+    kept: Option<usize>,
+    /// The oldest position that Gemma's local layers have.
+    low: usize,
 }
 
 /// Where the embedding's rows are.
@@ -418,6 +432,101 @@ impl Model {
         })
     }
 
+    /// Whether it can go back to any place of a conversation.
+    pub fn goes_back(&self) -> bool {
+        !self.one_way() && self.gemma.is_none()
+    }
+
+    /// Of the conversation that it holds, of `len` tokens.
+    pub fn place(&self, len: usize) -> Place {
+        let (kept, low) = self.gemma.as_ref().map_or((self.memory.kept, 0), Gemma::place);
+        Place { at: len, kept, low }
+    }
+
+    /// Where `rewind(len)` would go in a conversation at `place`.
+    pub fn reach(&self, place: &Place, len: usize) -> usize {
+        let there = match &self.c.gemma {
+            Some(g) => len.saturating_sub(g.window - 1) >= place.low,
+            None => !self.one_way() || len == place.at,
+        };
+        if there { len } else { place.kept.filter(|&at| at <= len).unwrap_or(0) }
+    }
+
+    /// Runs `f` with the model's threads.
+    pub(crate) fn with_threads<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        self.pool.install(f)
+    }
+
+    /// Where a block of KV_STEP positions is in a conversation's file. What every token changes is
+    /// before them all.
+    fn block_at(&self, block: usize) -> u64 {
+        let bytes = |len| conversation_bytes(&self.c, len, self.chunk);
+        // as large as the pages of any system, for the disk to take the memory as it is
+        bytes(0).next_multiple_of(1 << 16) + block as u64 * (bytes(KV_STEP) - bytes(0))
+    }
+
+    /// The size of the file of a conversation of `len` tokens.
+    pub fn file_bytes(&self, len: usize) -> u64 {
+        self.block_at(len.div_ceil(KV_STEP))
+    }
+
+    /// The memory of the conversation, piece by piece, and where each goes in its file; without the
+    /// blocks before `from`.
+    fn pieces(&mut self, from: usize) -> Vec<(u64, &mut [u8])> {
+        let (base, step) = (self.block_at(0), self.block_at(1) - self.block_at(0));
+        let (mut states, mut blocks) = (Vec::new(), Vec::new());
+        for l in &mut self.layers {
+            match &mut l.mixer {
+                Mixer::Attention(a) => blocks.extend([&mut a.keys[..], &mut a.values[..]]),
+                Mixer::Delta(d) => states.extend(d.state.parts().map(sys::bytes_mut)),
+            }
+        }
+        if self.memory.kept.is_some() {
+            states.extend(self.memory.copy.iter_mut().flat_map(State::parts).map(sys::bytes_mut));
+        }
+        if let Some(g) = &mut self.gemma {
+            g.memory(&self.c, &mut states, &mut blocks);
+        }
+        let mut at = 0;
+        let mut place = |b: &[u8]| {
+            at += b.len() as u64;
+            at - b.len() as u64
+        };
+        let mut all: Vec<_> = states.into_iter().map(|b| (place(b), b)).collect();
+        let mut at = base;
+        for layer in blocks {
+            let size = layer.first().map_or(0, |b| b.len() as u64);
+            all.extend(layer.iter_mut().enumerate().skip(from).map(|(i, b)| (at + i as u64 * step, &mut b[..])));
+            at += size;
+        }
+        all
+    }
+
+    /// Writes the conversation to its file, but for the blocks before `from`, which are there.
+    pub fn save(&mut self, file: &File, from: usize) -> Result<()> {
+        let pool = self.pool.clone();
+        let pieces = self.pieces(from);
+        Ok(pool.install(|| pieces.into_par_iter().try_for_each(|(at, b)| sys::write_at(file, b, at)))?)
+    }
+
+    /// Takes up the first `len` tokens of the conversation that was at `place` when it was saved, or
+    /// what `rewind(len)` gives of them. The blocks before `from` are the same as those it holds.
+    pub fn restore(&mut self, file: &File, place: &Place, len: usize, from: usize) -> Result<()> {
+        self.memory.at = None;
+        self.reserve(len)?;
+        if let Some(g) = &mut self.gemma {
+            g.set_place(&self.c, (place.kept, place.low));
+        } else if place.kept.is_some() {
+            self.copy_states();
+        }
+        self.memory.kept = place.kept;
+        let pool = self.pool.clone();
+        let pieces = self.pieces(from);
+        pool.install(|| pieces.into_par_iter().try_for_each(|(at, b)| reader::read(file, at, b, b.len())))?;
+        self.memory.at = Some(place.at);
+        Ok(())
+    }
+
     /// Goes back to the first `len` tokens, or to as many of them as it can. How many those are.
     pub fn rewind(&mut self, len: usize) -> usize {
         if let Some(g) = &mut self.gemma {
@@ -428,17 +537,26 @@ impl Model {
         if !self.one_way() || self.memory.at == Some(len) {
             return len;
         }
-        if self.memory.kept.as_ref().is_some_and(|k| k.0 > len) {
-            self.memory.kept = None;
-        }
-        let kept = self.memory.kept.take();
-        match &kept {
-            Some((_, states)) => self.states().zip(states).for_each(|(s, k)| s.clone_from(k)),
+        self.memory.kept = self.memory.kept.filter(|&at| at <= len);
+        let copy = std::mem::take(&mut self.memory.copy);
+        match self.memory.kept {
+            Some(_) => self.states().zip(&copy).for_each(|(s, k)| s.clone_from(k)),
             None => self.states().for_each(State::clear),
         }
-        let at = kept.as_ref().map_or(0, |k| k.0);
-        self.memory = Memory { at: Some(at), kept };
+        self.memory.copy = copy;
+        let at = self.memory.kept.unwrap_or(0);
+        self.memory.at = Some(at);
         at
+    }
+
+    fn copy_states(&mut self) {
+        let mut copy = std::mem::take(&mut self.memory.copy);
+        if copy.is_empty() {
+            copy.extend(self.states().map(|s| s.clone()));
+        } else {
+            copy.iter_mut().zip(self.states()).for_each(|(k, s)| k.clone_from(s));
+        }
+        self.memory.copy = copy;
     }
 
     /// Keeps a copy of what it holds now, for `rewind`.
@@ -446,9 +564,9 @@ impl Model {
         if let (Some(g), Some(at)) = (&mut self.gemma, self.memory.at) {
             return g.keep(&self.c, at);
         }
-        if let Some(at) = self.memory.at.filter(|_| self.one_way()) {
-            let states = self.states().map(|s| s.clone()).collect();
-            self.memory.kept = Some((at, states));
+        if self.memory.at.is_some() && self.one_way() {
+            self.copy_states();
+            self.memory.kept = self.memory.at;
         }
     }
 
@@ -815,19 +933,14 @@ fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
 }
 
 /// What the program holds besides the weights, the conversation and the experts while it reads a
-/// prompt `rows` tokens at a time: the tokenizer, with what loading it leaves to the allocator, the
-/// server, and a chunk's buffers, with what the allocator keeps of them. Measured on macOS:
-/// tokenizers of 145 and 170 MB for Qwen3's 151,936 tokens and Qwen3.6's 248,320, chunks of 1024
-/// taking up to 211 MB in both models, whose hidden state is 2048 wide, and some 25 MB more serving.
-/// Gemma 4 takes the rows of its FFN, 10240 wide in E4B, a block of them at a time.
+/// prompt `rows` tokens at a time: the tokenizer, the server and a chunk's buffers. With what each
+/// model was measured to need, in the tests, and some 50 MB to spare.
 // shortcut: fitted to two models of 8 experts a token and to gemma-4-E4B-it; measure again a family of another shape
 fn scratch(c: &Config, rows: usize) -> u64 {
-    let text = 115_000_000 + 260 * c.vocab as u64;
-    // code, threads, the server, and what a chunk needs whatever its length
-    let rest = 64_000_000;
-    // gate and up, what their products are turned around in, and down's rows as int8
-    let block = c.gemma.as_ref().map_or(0, |_| 24 * (rows.clamp(1, gemma::BLOCK) * c.shared) as u64);
-    text + rest + 96 * (rows.max(1) * c.hidden) as u64 + block
+    let text = 64_000_000 + 360 * c.vocab as u64;
+    // Gemma 4 takes the rows of its FFN a block of them at a time
+    let a_row = c.hidden * if c.gemma.is_some() { 60 } else { 80 };
+    text + (rows.max(1) * a_row) as u64
 }
 
 fn dense_bytes(g: &Gguf) -> u64 {
@@ -914,9 +1027,15 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// What reading a 2338-token prompt in chunks of 1024 held besides the weights, the
-    /// conversation and the experts, at its peak on macOS (2026-12-23): the tokenizer, and the
-    /// chunk's buffers with what the allocator kept of them.
+    /// Enough for what was `needed`, and not so much more that the experts miss it.
+    fn assert_fits(c: &Config, rows: usize, needed: u64, spare: u64) {
+        let aside = scratch(c, rows);
+        assert!((needed..needed + spare).contains(&aside), "{:?} in parts of {rows}: {aside} for {needed}", c.arch);
+    }
+
+    /// What `serve` held besides the weights, the conversation and the experts, at its peak on
+    /// macOS (2026-12-25): two conversations in turns, prompts of 1100 to 2400 tokens read in parts
+    /// of 256 and 1024.
     #[test]
     fn scratch_holds_what_the_real_models_needed() {
         use crate::gguf::{Arch, Delta};
@@ -956,9 +1075,10 @@ mod tests {
             attention_every: 4,
             ..coder.clone()
         };
-        // Qwen3-Coder-30B-A3B: 145.1 MB and 211.2; Qwen3.6-35B-A3B: 170.5 and 207.4
-        for (c, needed) in [(coder, 356_300_000), (qwen36, 377_900_000)] {
-            assert!(scratch(&c, 1024) >= needed, "{:?}: {} < {needed}", c.arch, scratch(&c, 1024));
+        for (c, rows, needed) in
+            [(&coder, 256, 112_000_000), (&coder, 1024, 227_000_000), (&qwen36, 256, 150_000_000), (&qwen36, 1024, 271_000_000)]
+        {
+            assert_fits(c, rows, needed, 80_000_000);
         }
     }
 
@@ -989,14 +1109,14 @@ mod tests {
         }
     }
 
-    /// What gemma-4-E4B-it held besides its weights (2,992,418,816 bytes) and the conversation, at
-    /// its peak on macOS (2026-12-23): `run` with a prompt of 2431 tokens in parts of 256, 512 and
-    /// 1024, and `serve` with three turns up to 7384 tokens in parts of 1024.
+    /// The same for gemma-4-E4B-it, whose weights are 2,992,418,816 bytes: two turns of two
+    /// conversations up to 1451 tokens, and up to 2756 in parts of 1024. The 110 MB that it saves by
+    /// keeping F32 rows as BF16, which another file of the model may need, are counted.
     #[test]
     fn scratch_holds_what_gemma_needed() {
         let c = gemma_e4b();
-        for (rows, needed) in [(256, 351_900_000), (512, 354_500_000), (1024, 452_600_000)] {
-            assert!(scratch(&c, rows) >= needed, "in parts of {rows}: {} < {needed}", scratch(&c, rows));
+        for (rows, needed) in [(256, 131_000_000), (512, 177_000_000), (1024, 240_000_000)] {
+            assert_fits(&c, rows, needed, 80_000_000);
         }
         // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the
         // 20 local ones, rings of 512 + 1024 + 256 positions of 2 heads of 256, and a copy of 511

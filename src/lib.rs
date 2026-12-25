@@ -22,8 +22,12 @@ pub mod reply;
 pub mod sample;
 mod schema;
 pub mod serve;
+pub mod shelf;
 pub mod sys;
 mod team;
 pub mod terminal;
 pub mod text;
 pub use error::{Error, Result};
+
+#[global_allocator]
+static ALLOCATOR: sys::Allocator = sys::Allocator;

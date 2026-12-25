@@ -2,9 +2,9 @@
 //! recognizes it, its SHA-256: who reads the file cannot use it.
 
 use crate::serve::hex;
-use crate::{Error, Result};
+use crate::{Error, Result, sys};
 use std::fmt::Display;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,7 +35,7 @@ impl Keys {
 
     /// The user's own.
     pub fn own() -> Option<Keys> {
-        std::env::home_dir().filter(|h| h.is_absolute()).map(|h| Keys(h.join(".phoenix").join("keys")))
+        sys::own_dir().map(|d| Keys(d.join("keys")))
     }
 
     /// What it means that none is left.
@@ -96,20 +96,15 @@ impl Keys {
 
     // shortcut: of two changes at the same time one is lost; lock the file if programs come to make keys
     fn write(&self, keys: &[Key]) -> Result<()> {
-        let (mut dir, mut open) = (DirBuilder::new(), OpenOptions::new());
-        dir.recursive(true);
+        let mut open = OpenOptions::new();
         open.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            dir.mode(0o700);
-            open.mode(0o600);
-        }
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
         let text: String = keys.iter().map(|k| format!("{} {} {}\n", k.name, k.made, k.hash)).collect();
         // changed in one step, so that the server never reads half of it
         let new = self.0.with_extension("new");
         let write = || {
-            dir.create(self.0.parent().unwrap_or(&self.0))?;
+            sys::private_dir(self.0.parent().unwrap_or(&self.0))?;
             let mut file = open.open(&new)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;

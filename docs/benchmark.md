@@ -251,6 +251,30 @@ round of the pair at 3.5 had three runs in a row far slower than the rest, a pro
 and a token of up to 379 ms. It was run again, leaving out the one run during which the screen was
 locked, XProtect ran or Docker was on.
 
+### Again, giving back what is freed
+
+Two days and some thirty commits later the server passed its limit again: Qwen3.6 with `--ram 3.5`
+peaked at 3.55 to 3.59 GB after one prompt. macOS keeps the large buffers that a program frees, for the
+next ones, and counts them as the program's: here some 380 MB of them, empty. Now buffers over 1 MB are
+pages of their own, which go back to the system as they are freed. With what was then needed beside the
+weights, the conversation and the experts, serving two conversations in turns, prompts of 1100 to 2700
+tokens in parts of 1024 (2026-12-25), what is set aside was fitted again:
+
+| Model | Needed, MB | Set aside, before | Now |
+|---|---|---|---|
+| Qwen3-Coder-30B-A3B | 188 to 227 | 420 | 286 |
+| Qwen3.6-35B-A3B | 269 to 271 | 445 | 321 |
+| Gemma 4 E4B | 96 to 130, and 110 of rows that this file lets it halve | 562 | 316 |
+
+The rest goes to the experts, and Gemma 4 with a context of 8192 tokens starts from 3.54 GB instead of
+3.78. The same prompt of 1200 tokens and 64 more, before, now, now and before (`e5aa087`):
+
+| Model | `--ram` | Writing before, tok/s | Now | Peak before, GB | Now | Now, serving |
+|---|---|---|---|---|---|---|
+| Qwen3-Coder | 2.8 | 10.31 10.17 | 10.85 10.64 | 2.62 | 2.65 | 2.75 |
+| Qwen3.6 | 3.5 | 6.96 6.78 | 7.10 6.91 | 3.31 to 3.32 | 3.30 | 3.46 |
+| Gemma 4 E4B | 3.8 | 15.43 15.86 | 15.68 15.84 | 3.32 to 3.35 | 3.17 to 3.18 | 3.23 |
+
 ## Behind colibri's server
 
 `coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated
@@ -649,3 +673,22 @@ unlocked, two runs of each binary; the first token of the second turn:
 Both binaries wrote the same texts, byte for byte, in all four turns. After thinking, the turn reads
 again only the answer, which the template puts where the thoughts were. Serving peaked at 3.63 and
 3.64 GB.
+
+## Conversations in turns
+
+A program with several users, or an agent with helpers, goes from one conversation to another, and the
+model holds one. The others now wait on disk: when another prompt comes, what the model holds is written
+if its conversation had already gone on once, and when a prompt goes on with one that waits, it is read
+back. Two conversations in turns, the second turn of each, 2026-12-25; the first of them is lost, as
+nothing said yet that it would come back:
+
+| Model | Tokens | Read again | Brought back |
+|---|---|---|---|
+| Qwen3-Coder, `--ram 2.8` | 1135 | 22.6 s | 1.0 s |
+| Qwen3.6, `--ram 3.5` | 1132 | 24.1 s | 2.6 s |
+| Gemma 4 E4B, `--ram 3.55` | 1451 | 12.6 s | 0.3 s |
+
+That is the time to the first word, with the 16 to 38 tokens that are new. The answers are those of a
+model that reads everything: the tests ask for the same scores to the bit in the four families. On disk
+a token takes 98 KB in Qwen3-Coder, 20 in Qwen3.6 and 16 in Gemma 4, and a conversation of the last two
+132 and 94 MB more.

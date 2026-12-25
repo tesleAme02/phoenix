@@ -264,7 +264,7 @@ fn disk_error_fails_only_that_request() {
 
 #[test]
 fn load_failure_prints_load_fail() {
-    for (dir, ram, want) in [(Path::new("/nowhere").to_path_buf(), "1", "LOAD_FAIL kind=io "), (fixture(), "0.1", "LOAD_FAIL kind=nomem ")]
+    for (dir, ram, want) in [(Path::new("/nowhere").to_path_buf(), "1", "LOAD_FAIL kind=io "), (fixture(), "0.05", "LOAD_FAIL kind=nomem ")]
     {
         let (said, ok) = Engine::spawn(&dir, &[("RAM_GB", ram)]).close();
         assert!(said.starts_with(want) && said.lines().count() == 1, "{said}");

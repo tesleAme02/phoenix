@@ -7,7 +7,7 @@
 use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
 use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
-use crate::sys::AlignedBuf;
+use crate::sys::{AlignedBuf, bytes_mut};
 use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
 use half::f16;
@@ -257,6 +257,47 @@ impl Gemma {
         }
         kept.at = at;
         self.kept = Some(kept);
+    }
+
+    /// Where the copy that `keep` made is, and the oldest position in the rings.
+    pub(crate) fn place(&self) -> (Option<usize>, usize) {
+        (self.kept.as_ref().map(|k| k.at), self.low)
+    }
+
+    /// What `place` gave, for a conversation to be put here, and the room for its copy.
+    pub(crate) fn set_place(&mut self, c: &Config, (kept, low): (Option<usize>, usize)) {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        self.low = low;
+        let mut copy = self.kept.take().unwrap_or_default();
+        copy.layers.resize_with((0..g.own_kv).filter(|&i| g.local[i]).count(), Default::default);
+        self.kept = kept.map(|at| {
+            copy.at = at;
+            for (i, (keys, values)) in (0..g.own_kv).filter(|&i| g.local[i]).zip(&mut copy.layers) {
+                let len = at.min(g.window - 1) * c.kv_heads * c.head_dim_of(i);
+                for copy in [keys, values] {
+                    copy.resize(len, f16::ZERO);
+                }
+            }
+            copy
+        });
+    }
+
+    /// The memory of the conversation: that of the rings and their copy, and the blocks of the
+    /// global layers.
+    pub(crate) fn memory<'a>(&'a mut self, c: &Config, rings: &mut Vec<&'a mut [u8]>, blocks: &mut Vec<&'a mut [AlignedBuf]>) {
+        let g = c.gemma.as_ref().expect("a Gemma");
+        for (i, layer) in self.layers.iter_mut().enumerate().take(g.own_kv) {
+            for bufs in [&mut layer.keys, &mut layer.values] {
+                if g.local[i] {
+                    rings.extend(bufs.iter_mut().map(|b| &mut b[..]));
+                } else {
+                    blocks.push(bufs);
+                }
+            }
+        }
+        for (keys, values) in self.kept.iter_mut().flat_map(|k| &mut k.layers) {
+            rings.extend([bytes_mut(keys), bytes_mut(values)]);
+        }
     }
 
     /// Goes back to the first `len` positions if the rings still hold the window before them; to

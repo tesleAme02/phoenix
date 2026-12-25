@@ -28,7 +28,8 @@ fn start_with(name: &str, context: usize, settings: Settings, template: &str) ->
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
     // one that never ends by itself: how long an answer takes is not left to chance
     std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
-    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
+    let (mut engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
+    engine.shelve(dir.0.join("shelf"), 1 << 30);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = Arc::new(Server::new(engine, template, settings));
@@ -733,4 +734,22 @@ fn thoughts_with_a_limit() {
     let (thoughts, text, _) =
         ask(json!({"reasoning_budget": 5, "response_format": {"type": "json_schema", "json_schema": {"schema": {"enum": ["yes"]}}}}));
     assert_eq!((thoughts.is_empty(), text.as_str()), (false, "\"yes\""));
+}
+
+/// Two people, or two agents, that take turns: what each one said is read once.
+#[test]
+fn conversations_take_turns() {
+    let to = start("api-turns", 4096, settings());
+    let mut talks = ["Tell me of the sea. ", "What is a hill? "].map(|q| vec![json!({"role": "user", "content": q.repeat(40)})]);
+    for turn in 0..4 {
+        for talk in &mut talks {
+            let (s, a) = post(to, "/v1/chat/completions", json!({"messages": talk, "max_tokens": 8, "temperature": 0}));
+            assert_eq!(s, 200, "{a}");
+            let count = |v: &Value| v.as_u64().unwrap();
+            let (all, held) = (count(&a["usage"]["prompt_tokens"]), count(&a["usage"]["prompt_tokens_details"]["cached_tokens"]));
+            // nobody knew that the first one would come back
+            assert!(turn < 2 || all - held < 150, "turn {turn}: {held} of {all}");
+            talk.extend([a["choices"][0]["message"].clone(), json!({"role": "user", "content": "Go on."})]);
+        }
+    }
 }

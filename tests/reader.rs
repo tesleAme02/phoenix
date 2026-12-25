@@ -64,3 +64,22 @@ fn cancel_takes_back_what_has_not_started() {
     all.sort();
     assert!(all.into_iter().eq(0..100));
 }
+
+/// Nothing but the end of the file leaves a block half read: to ask for the rest again and again
+/// would never end.
+#[test]
+fn a_file_cut_inside_a_block() {
+    let path = std::env::temp_dir().join(format!("phoenix-{}-cut", std::process::id()));
+    std::fs::write(&path, vec![7; 5000]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let (ended, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 3 * 4096];
+        let read = |len, buf: &mut [u8]| phoenix::reader::read(&file, 0, buf, len).map_err(|e| e.to_string());
+        let _ = ended.send((read(5000, &mut buf), buf[4999], read(5001, &mut buf), read(12000, &mut buf)));
+    });
+    let cut = Err("the file is cut short".to_string());
+    let got = wait.recv_timeout(std::time::Duration::from_secs(5)).expect("it goes on reading");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(got, (Ok(()), 7, cut.clone(), cut));
+}

@@ -1,5 +1,5 @@
 //! A tiny model of each family, against what colibri's C engine gives for it, or llama.cpp for Gemma 4.
-use phoenix::engine::{Control, Engine, Request, Sink};
+use phoenix::engine::{Control, Engine, Report, Request, Sink};
 use phoenix::import::import;
 use phoenix::model::{Model, Options};
 use phoenix::sample::{Sampling, likeliest};
@@ -105,9 +105,11 @@ fn going_back() {
         m.keep();
         go(&mut m, &text[40..], 40);
         // where it is, it costs nothing
-        assert_eq!(m.rewind(60), 60);
+        assert_eq!((m.reach(&m.place(60), 60), m.rewind(60)), (60, 60));
         // between the copy and here
+        let reach = m.reach(&m.place(60), 50);
         let at = m.rewind(50);
+        assert_eq!(at, reach);
         assert_eq!(at, if one_way { 40 } else { 50 });
         let whole = [&text[..at], &other].concat();
         assert_eq!(go(&mut m, &other, at), fresh(&whole), "{arch} from {at}");
@@ -123,7 +125,9 @@ fn going_back() {
         assert_eq!(at, if one_way { 40 } else { whole.len() });
         assert_eq!(go(&mut m, &text[40..45], at), fresh(&[&whole[..at], &text[40..45]].concat()));
         // before the copy: from the start
+        let reach = m.reach(&m.place(at + 5), 10);
         let at = m.rewind(10);
+        assert_eq!(at, reach);
         assert_eq!(at, if one_way { 0 } else { 10 });
         assert_eq!(go(&mut m, &text[at..30], at), fresh(&text[..30]));
     }
@@ -180,10 +184,140 @@ fn conversations_leave_nothing_behind() {
     }
 }
 
+/// An engine that keeps on disk what others displace, in a directory that is not there yet.
+struct Shelved {
+    dir: Dir,
+    engine: Engine,
+}
+
+impl Shelved {
+    fn new(arch: &str, test: &str, most: impl Fn(&Model) -> u64) -> Shelved {
+        let dir = imported(arch, test);
+        let mut engine = Shelved::fresh(&dir);
+        let most = most(&engine.model);
+        engine.shelve(dir.0.join("shelf"), most);
+        Shelved { dir, engine }
+    }
+    fn fresh(dir: &Dir) -> Engine {
+        let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2 };
+        Engine::new(Model::load(&dir.0, &options).unwrap(), Text::load(&dir.0).unwrap().into())
+    }
+    fn wrote(&self) -> bool {
+        self.dir.0.join("shelf").exists()
+    }
+    /// The answer has to be that of a new engine.
+    fn ask(&mut self, prompt: &str) -> (String, Report) {
+        let request = Request { prompt, max_tokens: 12, sampling: Sampling::default(), seed: None, guide: None };
+        let (mut page, mut other) = (Page::default(), Page::default());
+        let r = self.engine.answer(&request, &mut page).unwrap();
+        Shelved::fresh(&self.dir).answer(&request, &mut other).unwrap();
+        assert_eq!(page.text, other.text, "{} of {} tokens were held", r.held, r.prompt);
+        (String::from_utf8_lossy(&page.text).into_owned(), r)
+    }
+}
+
+/// Another text for each `which`, always the same.
+fn words(n: usize, which: usize) -> String {
+    let word = |i: usize| ((i * 64 + which + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+    (0..n).map(|i| ["Hi", " there", ",", " all", " of", " you", ". "][word(i) as usize % 7]).collect()
+}
+
+/// Three that take turns. That they would come back cannot be known until the first one does: by
+/// then it is lost, and so is the second.
+#[test]
+fn conversations_come_back() {
+    for arch in FAMILIES {
+        let mut s = Shelved::new(arch, "shelf", |_| 1 << 30);
+        let (mut talks, mut last) = ([words(190, 1), words(170, 2), words(180, 3)], [0; 3]);
+        for turn in 0..5 {
+            for i in 0..3 {
+                let (answer, r) = s.ask(&talks[i]);
+                match (turn, i) {
+                    (0, _) | (1, 0..=1) => assert!(r.held < 16, "{arch}: {}", r.held),
+                    // all that it read the last time, but for its end
+                    _ => assert!(r.held + 16 >= last[i], "{arch}, turn {turn} of {i}: {} of {}", r.held, last[i]),
+                }
+                last[i] = r.prompt;
+                // as it was written, and as templates write the answers before
+                talks[i] += &if turn % 2 == 0 { format!("{answer}{}", words(12, turn)) } else { words(15, turn + 4) };
+            }
+        }
+        // back to an earlier turn, and then on from there
+        let earlier = talks[1][..talks[1].len() - 60].to_string();
+        s.ask(&earlier);
+        for talk in &talks {
+            s.ask(talk);
+        }
+    }
+}
+
+/// The same instructions and tools before each task.
+#[test]
+fn beginnings_are_kept_too() {
+    for (arch, mark) in FAMILIES.into_iter().flat_map(|arch| [(arch, "<|endoftext|>"), (arch, "")]) {
+        let mut s = Shelved::new(arch, "beginning", |_| 1 << 30);
+        let start = words(200, 5) + mark;
+        let mut read = |i: usize| {
+            // another conversation in between
+            s.ask(&words(160, 11 + i));
+            s.ask(&format!("{start}{}", words(10 + i, i))).1.held
+        };
+        assert!(read(1) < 16 && read(2) < 16);
+        for i in 3..6 {
+            let held = read(i);
+            assert!(held > 380, "{arch}: {held} tokens were held");
+        }
+    }
+}
+
+/// A disk wears out: what nobody comes back for is not written.
+#[test]
+fn prompts_that_come_once_write_nothing() {
+    for arch in FAMILIES {
+        let mut s = Shelved::new(arch, "once", |_| 1 << 30);
+        for i in 0..6 {
+            s.ask(&words(170 + i, i));
+        }
+        assert!(!s.wrote(), "{arch}");
+    }
+}
+
+#[test]
+fn a_shelf_has_an_end() {
+    for arch in FAMILIES {
+        // one conversation at a time
+        let mut s = Shelved::new(arch, "end", |m| m.file_bytes(700) + 1);
+        for turn in 0..3 {
+            for i in 1..4 {
+                s.ask(&(words(180, i) + &words(8 * turn, i + 3)));
+                assert!(s.engine.shelved() <= s.engine.model.file_bytes(700) + 1);
+            }
+        }
+        assert!(s.wrote(), "{arch}");
+        // none
+        let mut s = Shelved::new(arch, "none", |m| m.file_bytes(10));
+        for turn in 0..3 {
+            for i in 1..3 {
+                s.ask(&(words(180, i) + &words(8 * turn, i + 3)));
+            }
+        }
+        assert!(!s.wrote(), "{arch}");
+        // a place that is no directory
+        let mut s = Shelved::new(arch, "broken", |_| 1 << 30);
+        std::fs::write(s.dir.0.join("shelf"), "").unwrap();
+        for turn in 0..3 {
+            for i in 1..3 {
+                s.ask(&(words(180, i) + &words(8 * turn, i + 3)));
+            }
+        }
+        assert_eq!(s.engine.shelved(), 0);
+    }
+}
+
 #[test]
 fn a_dense_model_needs_all_of_itself() {
     let dir = imported("qwen3", "ram");
-    let e = Model::load(&dir.0, &Options { ram: 100 << 20, context: 600, chunk: 32, threads: 1 }).err().unwrap();
+    let e = Model::load(&dir.0, &Options { ram: 50 << 20, context: 600, chunk: 32, threads: 1 }).err().unwrap();
     assert!(e.to_string().contains("this model needs"), "{e}");
 }
 

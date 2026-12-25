@@ -4,10 +4,12 @@ use crate::draft::Draft;
 use crate::guide::Guide;
 use crate::model::Model;
 use crate::sample::{Sampler, Sampling};
+use crate::shelf::{Shelf, TAIL, common};
 use crate::text::Text;
 use crate::{Error, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,8 +78,6 @@ pub struct Report {
     pub clock: u64,
 }
 
-/// Tokens at the end of a prompt that the next one may write otherwise.
-const TAIL: usize = 16;
 /// Tokens to try before looking at them all: what the model wants most almost always fits.
 const TRIES: usize = 8;
 
@@ -87,6 +87,7 @@ pub struct Engine {
     sampler: Sampler,
     /// The tokens whose keys and values the model holds.
     held: Vec<u32>,
+    shelf: Option<Shelf>,
 }
 
 enum Step {
@@ -117,7 +118,7 @@ fn step(model: &mut Model, ids: &[u32], pos: usize, each: bool, sink: &mut dyn S
 
 /// The next token, out of those that `guide` allows: a pick that does not fit is put aside, and the
 /// rest are as likely as they were. None if nothing fits.
-fn pick(sampler: &mut Sampler, scores: &mut [f32], s: &Sampling, guide: Option<&Guide>, text: &Text) -> Option<u32> {
+fn pick(model: &Model, sampler: &mut Sampler, scores: &mut [f32], s: &Sampling, guide: Option<&Guide>, text: &Text) -> Option<u32> {
     let Some(guide) = guide.filter(|g| !g.is_free()) else { return Some(sampler.pick(scores, s)) };
     let fits = |id: u32| if text.stops().contains(&id) { guide.may_end() } else { !text.is_special(id) && guide.allows(text.piece(id)) };
     for _ in 0..TRIES {
@@ -127,14 +128,24 @@ fn pick(sampler: &mut Sampler, scores: &mut [f32], s: &Sampling, guide: Option<&
         }
         scores[id as usize] = f32::NEG_INFINITY;
     }
-    scores.par_iter_mut().enumerate().filter(|(id, _)| !fits(*id as u32)).for_each(|(_, x)| *x = f32::NEG_INFINITY);
+    model.with_threads(|| scores.par_iter_mut().enumerate().filter(|(id, _)| !fits(*id as u32)).for_each(|(_, x)| *x = f32::NEG_INFINITY));
     let id = sampler.pick(scores, s);
     (scores[id as usize] != f32::NEG_INFINITY).then_some(id)
 }
 
 impl Engine {
     pub fn new(model: Model, text: Arc<Text>) -> Engine {
-        Engine { model, text, sampler: Sampler::default(), held: Vec::new() }
+        Engine { model, text, sampler: Sampler::default(), held: Vec::new(), shelf: None }
+    }
+
+    /// Keeps the conversations that others displace in files of `dir`, of `most` bytes in all.
+    pub fn shelve(&mut self, dir: PathBuf, most: u64) {
+        self.shelf = Some(Shelf::new(dir, most));
+    }
+
+    /// The bytes of those files.
+    pub fn shelved(&self) -> u64 {
+        self.shelf.as_ref().map_or(0, |s| s.bytes(&self.model))
     }
 
     pub fn answer(&mut self, r: &Request, sink: &mut dyn Sink) -> std::result::Result<Report, Failure> {
@@ -147,9 +158,9 @@ impl Engine {
         if n >= context {
             return Err(Failure::ContextExceeded { prompt: n, context });
         }
+        let split = self.shelf.as_mut().and_then(|s| s.turn(model, held, &ids, &self.text));
         // at least one token has to be computed, to know what follows it
-        let same = held.iter().zip(&ids[..n - 1]).take_while(|(a, b)| a == b).count();
-        held.truncate(model.rewind(same));
+        held.truncate(model.rewind(common(held, &ids[..n - 1])));
         let known = held.len();
         sink.accept(n, known).map_err(Failure::Sink)?;
         // the next prompt is this one up to its end, where templates write past answers another way
@@ -159,10 +170,14 @@ impl Engine {
         let mut control = None;
         while held.len() < n && control.is_none() {
             // a part at a time, so that a prompt cancelled half way keeps what it read
-            let part = held.len()..(held.len() + model.chunk()).min(if held.len() < mark { mark } else { n });
+            let end = [split.unwrap_or(n), mark, n].into_iter().filter(|&end| end > held.len()).min().unwrap_or(n);
+            let part = held.len()..(held.len() + model.chunk()).min(end);
             let r = step(model, &ids[part.clone()], part.start, false, sink);
             if let Ok(Step::Scores(_)) = r {
                 held.extend(&ids[part]);
+                if let Some(shelf) = self.shelf.as_mut().filter(|_| split == Some(held.len())) {
+                    shelf.keep(model, held, true, None);
+                }
                 if held.len() == mark {
                     model.keep();
                 }
@@ -202,7 +217,7 @@ impl Engine {
                     }
                 }
             }
-            let next = due.pop_front().or_else(|| pick(sampler, scores_now, &r.sampling, guide.as_ref(), &self.text));
+            let next = due.pop_front().or_else(|| pick(model, sampler, scores_now, &r.sampling, guide.as_ref(), &self.text));
             let Some(next) = next.filter(|id| !self.text.stops().contains(id)) else { break };
             let piece = self.text.piece(next);
             if let Err(e) = sink.piece(piece) {

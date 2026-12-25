@@ -26,7 +26,7 @@ passage, as in an edit of code, it checks many tokens in one step.
 |---|---|---|---|---|
 | Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 56 to 60 | 7 to 14 |
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 57 to 61 | 7 |
-| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.8 GB | 129 | 16 to 18 |
+| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 129 | 16 to 18 |
 
 Measured on a Mac M1 with 8 GB, on the four fast cores of its CPU: [how, and when](docs/benchmark.md).
 The memory is the limit given to the whole program, and it keeps to it.
@@ -75,10 +75,11 @@ memory, in models without experts too.
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic's, with tools and streaming |
 | `GET /v1/models`, `/health` | the model's name; whether the server works |
 
-It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
-next turn reads only what is new. Models that think do it when `enable_thinking`, `reasoning_effort` or
-Anthropic's `thinking` asks for it, for `reasoning_budget` tokens at most (`budget_tokens` in
-Anthropic's), and it comes apart from the answer.
+It answers one request at a time and eight more wait. The next turn of a conversation reads only what is
+new, also when several take turns: those that wait are kept on disk, up to 4 GB of them or a tenth of
+what is free (`--saved GB`, 0 for none), in private files that go away with the program. Models that
+think do it when `enable_thinking`, `reasoning_effort` or Anthropic's `thinking` asks for it, for
+`reasoning_budget` tokens at most (`budget_tokens` in Anthropic's), and it comes apart from the answer.
 
 What a program asks of an answer is kept, not only suggested to the model: with `response_format`
 (`output_config.format` in Anthropic's) it can only write JSON that follows the schema, and with

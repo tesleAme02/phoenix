@@ -3,15 +3,16 @@
 #![allow(unsafe_code)]
 
 use half::f16;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::ERROR_HANDLE_EOF,
-    Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, GetDiskFreeSpaceExW},
+    Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, GetDiskFreeSpaceExW},
     System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler},
     System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree},
     System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
@@ -37,21 +38,8 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     pub fn new(len: usize) -> io::Result<AlignedBuf> {
         assert!(len > 0);
-        #[cfg(windows)]
-        // SAFETY: new pages touch no existing memory.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        // SAFETY: a new anonymous mapping touches no existing memory.
-        #[cfg(unix)]
-        let p =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-        #[cfg(windows)]
-        let failed = p.is_null();
-        #[cfg(unix)]
-        let failed = p == libc::MAP_FAILED;
-        if failed {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(AlignedBuf { ptr: std::ptr::NonNull::new(p.cast()).expect("mmap gave null"), len })
+        let ptr = std::ptr::NonNull::new(pages(len)).ok_or_else(io::Error::last_os_error)?;
+        Ok(AlignedBuf { ptr, len })
     }
 
     pub fn halves(&self) -> &[f16] {
@@ -68,15 +56,80 @@ impl AlignedBuf {
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         // SAFETY: the pages that `new` took, given back once.
+        unsafe { give_back(self.ptr.as_ptr(), self.len) };
+    }
+}
+
+/// Zeroed pages for `len` bytes, or null if there is no room.
+fn pages(len: usize) -> *mut u8 {
+    #[cfg(windows)]
+    // SAFETY: new pages touch no existing memory.
+    return unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast();
+    #[cfg(unix)]
+    {
+        let (null, access) = (std::ptr::null_mut(), libc::PROT_READ | libc::PROT_WRITE);
+        // SAFETY: a new anonymous mapping touches no existing memory.
+        let p = unsafe { libc::mmap(null, len, access, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+        if p == libc::MAP_FAILED { null.cast() } else { p.cast() }
+    }
+}
+
+/// # Safety
+/// `ptr` came from `pages(len)`, and nobody uses it any more.
+unsafe fn give_back(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller's word.
+    unsafe {
         #[cfg(unix)]
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len)
-        };
+        libc::munmap(ptr.cast(), len);
         #[cfg(windows)]
+        {
+            let _ = len;
+            VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// The program's allocator: the system's, but large buffers go back as soon as they are freed.
+/// macOS keeps hundreds of MB of them for later, which count as used, and the experts want them.
+pub struct Allocator;
+
+/// The largest that the system's allocator is asked for: what it keeps of these is little.
+const SMALL: usize = 1 << 20;
+
+fn small(l: &Layout) -> bool {
+    l.size() <= SMALL || l.align() > 4096
+}
+
+// SAFETY: each layout always goes to the same of two allocators, and pages are of those who asked
+// for them until they are given back.
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: the caller's word, passed on.
+        if small(&l) { unsafe { System.alloc(l) } } else { pages(l.size()) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         // SAFETY: as above.
+        if small(&l) { unsafe { System.alloc_zeroed(l) } } else { pages(l.size()) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, l: Layout) {
+        // SAFETY: as above.
+        unsafe { if small(&l) { System.dealloc(ptr, l) } else { give_back(ptr, l.size()) } }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller gives a size that is good for the alignment.
+        let new = unsafe { Layout::from_size_align_unchecked(size, l.align()) };
+        // SAFETY: the caller's word, and the two buffers are different ones.
         unsafe {
-            VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE)
-        };
+            if small(&l) && small(&new) {
+                return System.realloc(ptr, l, size);
+            }
+            let to = self.alloc(new);
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(ptr, to, l.size().min(size));
+                self.dealloc(ptr, l);
+            }
+            to
+        }
     }
 }
 
@@ -111,13 +164,18 @@ pub fn open_direct(path: &Path) -> io::Result<File> {
 
 #[cfg(target_os = "macos")]
 pub fn open_direct(path: &Path) -> io::Result<File> {
-    use std::os::fd::AsRawFd;
     let f = File::open(path)?;
-    // SAFETY: plain fcntl on an open descriptor.
-    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+    if !uncached(&f) {
         eprintln!("phoenix: {} cannot be read directly: the system's file cache will use memory too", path.display());
     }
     Ok(f)
+}
+
+#[cfg(target_os = "macos")]
+fn uncached(f: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: plain fcntl on an open descriptor.
+    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) != -1 }
 }
 
 #[cfg(windows)]
@@ -136,6 +194,67 @@ pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => Ok(0),
         r => r,
     }
+}
+
+/// Writes all of `buf` at a place of the file.
+pub fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::write_all_at(file, buf, offset);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            done += std::os::windows::fs::FileExt::seek_write(file, &buf[done..], offset + done as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// Where phoenix keeps what is this user's.
+pub fn own_dir() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".phoenix"))
+}
+
+/// A directory that only this user can look into.
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    dir.recursive(true).create(path)
+}
+
+/// A new file in `dir` that nobody else can open. The system takes it away when it is closed,
+/// however the program ends.
+pub fn nameless(dir: &Path, number: u64) -> io::Result<File> {
+    private_dir(dir)?;
+    let path = dir.join(format!("conversation-{}-{number}", std::process::id()));
+    let mut open = File::options();
+    open.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = open.mode(0o600).open(&path)?;
+        std::fs::remove_file(path)?;
+        // the system's cache is memory that the experts could use
+        #[cfg(target_os = "macos")]
+        uncached(&file);
+        Ok(file)
+    }
+}
+
+/// Numbers whose bytes can be any.
+pub trait Number: Copy {}
+impl Number for f32 {}
+impl Number for f16 {}
+
+pub fn bytes_mut<T: Number>(x: &mut [T]) -> &mut [u8] {
+    // SAFETY: the same memory, alive as long; bytes need no alignment, and any of them make a number.
+    unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast(), size_of_val(x)) }
 }
 
 /// The memory this process uses now, and the most it has used so far, in bytes.
