@@ -2,7 +2,7 @@
 
 use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
 use crate::http::{ApiError, Http, Refused};
-use crate::key::same;
+use crate::key::{Keys, same};
 use crate::model::Model;
 use crate::prompt::{Template, python_json};
 use crate::reply::{Call, Dialect, Stops, Thinking, ToolText, Utf8};
@@ -33,7 +33,10 @@ type Answer<T> = std::result::Result<T, ApiError>;
 pub struct Settings {
     /// The name clients give the model.
     pub id: String,
+    /// Given when the server was started.
     pub key: Option<String>,
+    /// Those that `phoenix key` makes: from the first one on, nobody gets in without a key.
+    pub keys: Option<Keys>,
     /// Names other than this machine's own that a request may be sent to; "*" is any.
     pub hosts: Vec<String>,
     /// Web pages that may use the server; "*" is any.
@@ -175,7 +178,7 @@ impl Server {
     }
 
     fn connection(&self, stream: TcpStream) {
-        let (mut http, r) = match Http::read(stream) {
+        let (mut http, r) = match Http::read(stream, |http| self.admit(http)) {
             Err(Refused::Gone) => return,
             Err(Refused::Because(http, e)) => (*http, Err(e)),
             Ok(mut http) => {
@@ -203,8 +206,30 @@ impl Server {
         http.close();
     }
 
-    fn handle(&self, http: &mut Http) -> Answer<()> {
-        self.check_host(http)?;
+    /// Whether it brings a good key. None if nobody is asked for one.
+    fn key(&self, http: &Http) -> Option<bool> {
+        // read each time: a key works as soon as it is made, and no longer once it is revoked
+        let made = self.settings.keys.as_ref().and_then(|k| {
+            k.list().unwrap_or_else(|e| {
+                eprintln!("phoenix: nobody gets in with the keys of {e}");
+                Some(Vec::new())
+            })
+        });
+        let own = self.settings.key.as_ref();
+        if own.is_none() && made.is_none() {
+            return None;
+        }
+        let good = |k: &str| own.is_some_and(|own| same(k, own)) || made.iter().flatten().any(|m| m.is(k));
+        let bearer = http.header("authorization").and_then(|a| a.strip_prefix("Bearer "));
+        Some([bearer, http.header("x-api-key")].into_iter().flatten().any(good))
+    }
+
+    /// What the headers decide: who may ask, and from where.
+    fn admit(&self, http: &mut Http) -> Answer<()> {
+        let key = self.key(http);
+        if key.is_none() {
+            self.check_host(http)?;
+        }
         let any = self.settings.origins.iter().any(|o| o == "*");
         let origin = http.header("origin").map(str::to_string);
         let known = origin.as_ref().is_some_and(|o| any || self.settings.origins.contains(o));
@@ -214,37 +239,40 @@ impl Server {
                  Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version\r\nAccess-Control-Max-Age: 600\r\n"
             );
         }
+        match http.method.as_str() {
+            "OPTIONS" => return Ok(()),
+            "GET" | "POST" => {}
+            _ => return Err(ApiError::new(405, "Only GET and POST.")),
+        }
+        // a page can post here without asking, and CORS only keeps it from reading the answer
+        if let Some(o) = origin.filter(|o| http.method == "POST" && !known && o.split_once("//").map(|o| o.1) != http.header("host")) {
+            return Err(
+                ApiError::new(403, format!("Origin {o} is not allowed. Start the server with --origin {o} to allow it.")).code("forbidden")
+            );
+        }
+        if key == Some(false) && (http.method != "GET" || http.path != "/health") {
+            return Err(ApiError::new(401, "Invalid or missing API key.").code("invalid_api_key"));
+        }
+        Ok(())
+    }
+
+    /// One that was admitted.
+    fn handle(&self, http: &mut Http) -> Answer<()> {
         let sent = |r: std::io::Result<()>| r.map_err(|_| ApiError::new(500, "the client hung up"));
         let (method, path) = (http.method.clone(), http.path.clone());
         if method == "OPTIONS" {
             return sent(http.head(204, "text/plain", Some(b"")));
         }
-        if method != "GET" && method != "POST" {
-            return Err(ApiError::new(405, "Only GET and POST."));
-        }
-        // a page can post here without asking, and CORS only keeps it from reading the answer
-        if let Some(o) = origin.filter(|o| method == "POST" && !known && o.split_once("//").map(|o| o.1) != http.header("host")) {
-            return Err(
-                ApiError::new(403, format!("Origin {o} is not allowed. Start the server with --origin {o} to allow it.")).code("forbidden")
-            );
-        }
-        let authorized = self.settings.key.as_ref().is_none_or(|key| {
-            let bearer = http.header("authorization").and_then(|a| a.strip_prefix("Bearer "));
-            [bearer, http.header("x-api-key")].into_iter().flatten().any(|k| same(k, key))
-        });
         if method == "GET" && path == "/health" {
             let down = self.engine.is_poisoned();
             let mut body = json!({"status": if down { "engine_down" } else { "ok" }});
-            if authorized {
+            if self.key(http) != Some(false) {
                 let w = self.line.lock();
                 body["active"] = (w.busy as u32).into();
                 body["queued"] = w.tickets.len().into();
                 body["context_tokens"] = self.context.into();
             }
             return sent(http.json(if down { 503 } else { 200 }, &body));
-        }
-        if !authorized {
-            return Err(ApiError::new(401, "Invalid or missing API key.").code("invalid_api_key"));
         }
         if method == "GET" {
             let entry = json!({"id": self.settings.id, "object": "model", "created": self.created, "owned_by": "phoenix", "input_modalities": ["text"],
@@ -285,7 +313,7 @@ impl Server {
     }
 
     /// A page can make its own name point to this machine and then talk to it as its own site: the
-    /// name it was called by gives it away.
+    /// name it was called by gives it away. It has no key: who brings one is not asked for the name.
     fn check_host(&self, http: &Http) -> Answer<()> {
         let host = http.header("host").unwrap_or_default().to_ascii_lowercase();
         let name = match host.strip_prefix('[') {
@@ -297,8 +325,9 @@ impl Server {
         {
             return Ok(());
         }
-        Err(ApiError::new(403, format!("Host {name} is not allowed. Start the server with --allow-host {name} to allow it."))
-            .code("forbidden"))
+        let message =
+            format!("Host {name} is only allowed with a key (phoenix key new NAME), or if the server starts with --allow-host {name}.");
+        Err(ApiError::new(403, message).code("forbidden"))
     }
 
     fn ask(&self, shape: Shape, body: &Map<String, Json>) -> Answer<Ask> {

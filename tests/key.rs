@@ -4,16 +4,9 @@ use common::*;
 use phoenix::key::Keys;
 use std::fs;
 
-/// An empty directory for a user's own, removed when dropped.
-fn home(name: &str) -> Edited {
-    let dir = std::env::temp_dir().join(format!("phoenix-{}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    Edited(dir)
-}
-
 #[test]
 fn a_key_is_known_until_it_is_revoked() {
-    let home = home("key-life");
+    let home = empty("key-life");
     let file = home.0.join(".phoenix").join("keys");
     let keys = Keys::at(file.clone());
     assert!(keys.list().unwrap().is_none());
@@ -39,7 +32,7 @@ fn a_key_is_known_until_it_is_revoked() {
 
 #[test]
 fn what_is_refused_changes_nothing() {
-    let home = home("key-refused");
+    let home = empty("key-refused");
     let file = home.0.join("keys");
     let keys = Keys::at(file.clone());
     keys.make("phone").unwrap();
@@ -65,7 +58,7 @@ fn what_is_refused_changes_nothing() {
 #[test]
 fn only_the_user_reads_the_file() {
     use std::os::unix::fs::PermissionsExt;
-    let home = home("key-mode");
+    let home = empty("key-mode");
     let dir = home.0.join(".phoenix");
     let keys = Keys::at(dir.join("keys"));
     let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;

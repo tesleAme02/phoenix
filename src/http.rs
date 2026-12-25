@@ -80,7 +80,9 @@ fn read_some(stream: &mut TcpStream, into: &mut Vec<u8>, most: usize, deadline: 
 }
 
 impl Http {
-    pub fn read(mut stream: TcpStream) -> Result<Http, Refused> {
+    /// `admit` judges it by its headers. Of what it refuses nothing more is read: the rest would be
+    /// memory that anybody can make the server use.
+    pub fn read(mut stream: TcpStream, admit: impl FnOnce(&mut Http) -> Result<(), ApiError>) -> Result<Http, Refused> {
         let deadline = Instant::now() + PATIENCE;
         stream.set_write_timeout(Some(PATIENCE))?;
         let _ = stream.set_nodelay(true);
@@ -110,6 +112,9 @@ impl Http {
         http.path = parsed.path.unwrap_or_default().split('?').next().unwrap_or_default().into();
         http.headers =
             parsed.headers.iter().map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
+        if let Err(e) = admit(&mut http) {
+            return Err(Refused::Because(Box::new(http), e));
+        }
         // two readings of where a request ends are how one is hidden in another
         if http.header("transfer-encoding").is_some() {
             refuse!(400, "Transfer-Encoding is not supported: send a Content-Length.");
@@ -123,6 +128,9 @@ impl Http {
         drop(lengths);
         if length > MAX_BODY {
             refuse!(413, format!("The request's body is over {} MiB.", MAX_BODY >> 20));
+        }
+        if http.method != "POST" {
+            return Ok(http);
         }
         if http.header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) && body.len() < length {
             http.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -197,8 +205,11 @@ impl Http {
     pub fn close(mut self) {
         let deadline = Instant::now() + Duration::from_secs(2);
         if self.stream.shutdown(Shutdown::Write).is_ok() {
-            let mut sink = Vec::new();
-            while sink.len() < MAX_BODY && read_some(&mut self.stream, &mut sink, usize::MAX, deadline).is_ok() {}
+            let (mut sink, mut left) = (Vec::new(), MAX_BODY);
+            while left > 0 && read_some(&mut self.stream, &mut sink, left, deadline).is_ok() {
+                left -= sink.len();
+                sink.clear();
+            }
         }
     }
 }

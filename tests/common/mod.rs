@@ -27,6 +27,13 @@ pub fn edited(name: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Edited {
     Edited(dir)
 }
 
+/// An empty directory, removed when dropped.
+pub fn empty(name: &str) -> Edited {
+    let dir = std::env::temp_dir().join(format!("phoenix-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    Edited(dir)
+}
+
 /// The position just after the first `key` in the file.
 pub fn after(b: &[u8], key: &str) -> usize {
     b.windows(key.len()).position(|w| w == key.as_bytes()).unwrap() + key.len()

@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 use phoenix::api::{Server, Settings, load};
+use phoenix::key::Keys;
 use phoenix::model::Options;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -15,7 +16,7 @@ const TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.co
 {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
 fn settings() -> Settings {
-    Settings { id: "tiny".into(), key: None, hosts: vec!["my.lan".into()], origins: vec!["http://page.test".into()] }
+    Settings { id: "tiny".into(), key: None, keys: None, hosts: vec!["my.lan".into()], origins: vec!["http://page.test".into()] }
 }
 
 fn start(name: &str, context: usize, settings: Settings) -> SocketAddr {
@@ -236,10 +237,9 @@ fn who_may_use_it() {
     assert_eq!(status(&models("Authorization: Bearer secreT\r\n")), 401);
     assert_eq!(status(&models("Authorization: Bearer secret\r\n")), 200);
     assert_eq!(status(&models("x-api-key: secret\r\n")), 200);
-    // a name that someone else's page made point here
-    assert_eq!(status(&models("Host: evil.test\r\nx-api-key: secret\r\n")), 403);
-    assert_eq!(status(&models("Host: my.lan:8000\r\nx-api-key: secret\r\n")), 200);
-    assert_eq!(status(&models("Host: [::1]:8000\r\nx-api-key: secret\r\n")), 200);
+    // whatever name it was called by: another machine's address for this one, or a tunnel's
+    assert_eq!(status(&models("Host: tunnel.test\r\nx-api-key: secret\r\n")), 200);
+    assert_eq!(status(&models("Host: tunnel.test\r\nx-api-key: secreT\r\n")), 401);
     let health = send(to, &raw("GET", "/health", "", ""));
     assert_eq!(body(&health), json!({"status": "ok"}));
 
@@ -251,6 +251,76 @@ fn who_may_use_it() {
     assert!(status(&known) == 200 && known.contains("Access-Control-Allow-Origin: http://page.test\r\n"));
     let ask = send(to, &raw("OPTIONS", "/v1/completions", "Origin: http://page.test\r\n", ""));
     assert!(status(&ask) == 204 && ask.contains("Access-Control-Allow-Headers"));
+}
+
+/// A page can make its own name point here, and its reader's browser then talks to this machine.
+#[test]
+fn without_keys_only_known_names() {
+    let to = start("api-names", 100, settings());
+    let called = |host: &str| status(&send(to, &raw("GET", "/v1/models", &format!("Host: {host}\r\n"), "")));
+    assert_eq!(["evil.test", "evil.test:8000", "192.168.1.20:8000"].map(called), [403; 3]);
+    assert_eq!(["localhost", "127.0.0.1:8000", "[::1]:8000", "my.lan:8000"].map(called), [200; 4]);
+}
+
+#[test]
+fn keys_are_made_and_revoked_while_it_serves() {
+    let home = empty("api-keys-home");
+    let file = home.0.join("keys");
+    let keys = Keys::at(file.clone());
+    let to = start("api-keys", 100, Settings { keys: Some(Keys::at(file.clone())), ..settings() });
+    let models = |headers: &str| status(&send(to, &raw("GET", "/v1/models", headers, "")));
+    assert_eq!((models(""), models("Host: tunnel.test\r\n")), (200, 403));
+
+    let (phone, tablet) = (keys.make("phone").unwrap(), keys.make("tablet").unwrap());
+    let with =
+        |key: &str| [format!("Authorization: Bearer {key}\r\n"), format!("Host: tunnel.test\r\nx-api-key: {key}\r\n")].map(|h| models(&h));
+    assert_eq!((with(&phone), with(&tablet), with("phone")), ([200; 2], [200; 2], [401; 2]));
+    // a key is what is missing, and not leave for that name
+    assert_eq!((models(""), models("Host: tunnel.test\r\n")), (401, 401));
+
+    keys.revoke("phone").unwrap();
+    assert_eq!((with(&phone), with(&tablet)), ([401; 2], [200; 2]));
+    // with none left, or a list that cannot be read, nobody gets in
+    let good = std::fs::read(&file).unwrap();
+    keys.revoke("tablet").unwrap();
+    assert_eq!((with(&tablet), models("")), ([401; 2], 401));
+    std::fs::write(&file, [&good[..], b"damaged\n"].concat()).unwrap();
+    assert_eq!((with(&tablet), models("")), ([401; 2], 401));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(models(""), 200);
+}
+
+#[test]
+fn the_key_it_was_started_with_always_works() {
+    let home = empty("api-both-home");
+    let keys = Keys::at(home.0.join("keys"));
+    let to = start("api-both", 100, Settings { key: Some("secret".into()), keys: Some(Keys::at(home.0.join("keys"))), ..settings() });
+    let with = |key: &str| status(&send(to, &raw("GET", "/v1/models", &format!("x-api-key: {key}\r\n"), "")));
+    assert_eq!((with("secret"), with("other")), (200, 401));
+    let phone = keys.make("phone").unwrap();
+    assert_eq!((with("secret"), with(&phone), with("other")), (200, 200, 401));
+    keys.revoke("phone").unwrap();
+    assert_eq!((with("secret"), with(&phone)), (200, 401));
+}
+
+/// What they send would be memory that anybody can make the server use.
+#[test]
+fn nothing_more_is_read_from_who_has_no_key() {
+    let to = start("api-early", 100, Settings { key: Some("secret".into()), ..settings() });
+    for (line, more, want) in [
+        ("POST /v1/chat/completions", "", "401"),
+        ("POST /v1/chat/completions", "Expect: 100-continue\r\n", "401"),
+        ("GET /health", "", "200"),
+        ("OPTIONS /v1/chat/completions", "", "204"),
+    ] {
+        let mut s = TcpStream::connect(to).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // and the body never comes
+        s.write_all(format!("{line} HTTP/1.1\r\nHost: localhost\r\n{more}Content-Length: 1000\r\n\r\n").as_bytes()).unwrap();
+        let mut answer = [0; 12];
+        s.read_exact(&mut answer).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(&answer[9..], want.as_bytes(), "{line}");
+    }
 }
 
 #[test]

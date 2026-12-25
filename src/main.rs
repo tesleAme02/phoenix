@@ -182,7 +182,7 @@ fn serve_api() -> Result<()> {
         eprintln!("Anyone who reaches {address} can use this server: --api-key KEY asks for a key.");
     }
     eprintln!("The model {id} is served at http://{address}/v1");
-    let settings = api::Settings { id, key, hosts, origins: args.all("origin") };
+    let settings = api::Settings { id, key, keys: None, hosts, origins: args.all("origin") };
     Arc::new(api::Server::new(engine, template, settings)).run(listener)
 }
 
