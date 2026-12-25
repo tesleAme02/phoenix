@@ -41,7 +41,8 @@ impl Keys {
     /// What it means that none is left.
     pub fn closed(&self) -> String {
         format!(
-            "There are no keys left: nobody can use the server until phoenix key new NAME makes one, or {} is deleted.",
+            "There are no keys left: nobody can use the server until phoenix key new NAME makes one. \
+             To serve without keys, delete {} and start it again.",
             self.0.display()
         )
     }

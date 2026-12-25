@@ -3,9 +3,9 @@ mod common;
 use common::*;
 use phoenix::key::Keys;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 
 #[test]
 fn a_key_is_known_until_it_is_revoked() {
@@ -111,39 +111,73 @@ fn the_command_makes_lists_and_revokes() {
     }
 }
 
-struct Server(Child);
+/// `phoenix serve` on the fixture, ended when dropped.
+struct Server {
+    child: Child,
+    at: String,
+    /// What it said until it served.
+    said: String,
+    /// Open while it runs: it cannot go on without its stderr.
+    _more: Lines<BufReader<ChildStderr>>,
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn serve(home: &Edited) -> Command {
+    phoenix(home, &["serve", fixture().to_str().unwrap(), "--port", "0", "--ram", "1"])
+}
+
+impl Server {
+    fn start(home: &Edited) -> Server {
+        let mut child = serve(home).stderr(Stdio::piped()).spawn().unwrap();
+        let mut more = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut said = String::new();
+        let at = loop {
+            let line = more.next().expect("it ended").unwrap();
+            if let Some((_, at)) = line.split_once("served at http://") {
+                break at.strip_suffix("/v1").unwrap().to_string();
+            }
+            said += &(line + "\n");
+        };
+        Server { child, at, said, _more: more }
+    }
+    fn models(&self, headers: &str) -> String {
+        let mut s = TcpStream::connect(&self.at).unwrap();
+        s.write_all(format!("GET /v1/models HTTP/1.1\r\nHost: {}\r\n{headers}\r\n", self.at).as_bytes()).unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer[9..12].to_string()
     }
 }
 
 #[test]
 fn from_the_command_to_the_server() {
     let home = empty("key-serve");
-    let model = fixture();
-    let serve = ["serve", model.to_str().unwrap(), "--port", "0", "--ram", "1"];
     let run = |args: &[&str]| String::from_utf8(phoenix(&home, args).output().unwrap().stdout).unwrap().trim_end().to_string();
+    let tunnel = "X-Forwarded-For: 203.0.113.9\r\n";
+
+    let server = Server::start(&home);
+    assert_eq!([server.models(""), server.models(tunnel)], ["200", "403"]);
     let key = run(&["key", "new", "phone"]);
-
-    let mut server = Server(phoenix(&home, &serve).stderr(Stdio::piped()).spawn().unwrap());
-    let mut said = BufReader::new(server.0.stderr.take().unwrap()).lines();
-    let at = said.find_map(|l| Some(l.unwrap().split_once("served at http://")?.1.strip_suffix("/v1")?.to_string())).unwrap();
-    let models = |header: String| {
-        let mut s = TcpStream::connect(&at).unwrap();
-        s.write_all(format!("GET /v1/models HTTP/1.1\r\nHost: tunnel.test\r\n{header}\r\n").as_bytes()).unwrap();
-        let mut answer = String::new();
-        s.read_to_string(&mut answer).unwrap();
-        answer[9..12].to_string()
-    };
-    let with = |key: &str| models(format!("Authorization: Bearer {key}\r\n"));
-    assert_eq!((models(String::new()), with(&key)), ("401".into(), "200".into()));
+    let with = format!("Authorization: Bearer {key}\r\n{tunnel}");
+    assert_eq!([server.models(""), server.models(&with)], ["401", "200"]);
     run(&["key", "revoke", "phone"]);
-    assert_eq!((models(String::new()), with(&key)), ("401".into(), "401".into()));
+    assert_eq!([server.models(""), server.models(&with)], ["401", "401"]);
+    drop(server);
 
-    // said at the start, and not at the first request
+    // who starts it sees whether it asks for keys
+    assert!(Server::start(&home).said.contains("nobody can use the server"));
+    run(&["key", "new", "tablet"]);
+    let said = Server::start(&home).said.clone();
+    assert!(said.contains("asks for a key: 1 "), "{said}");
+
+    // and that they cannot be read
     fs::write(home.0.join(".phoenix").join("keys"), "phone\n").unwrap();
-    let o = phoenix(&home, &serve).output().unwrap();
+    let o = serve(&home).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("line 1 is damaged"));
 }

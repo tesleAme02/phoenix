@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-24.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-25.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -17,7 +17,7 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 9.846.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 10.134.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -89,7 +89,11 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
 
 Hechas en Qwen3-Coder y aplicables a las demás familias MoE: cálculo a la vez que lectura, expertos
 leídos por adelantado, desalojo por frecuencia, varios tokens a la vez al copiar texto.
-Nuevas en el camino: un solo ejecutable sin Python, un límite de memoria que se respeta, y Gemma 4.
+Nuevas en el camino: un solo ejecutable sin Python, un límite de memoria que se respeta, Gemma 4, y
+claves de API que phoenix genera (`phoenix key`, 2026-12-25), se crean y se anulan con el servidor en
+marcha y sirven desde otro equipo o desde internet por un túnel. Quien no tiene clave ya no puede ocupar
+memoria: 64 conexiones con 16 MB cada una la suben 4 MB, donde antes 20 la subían 329.
+**Falta:** probarlas con un túnel de verdad; límites y consumo por clave.
 
 ## Lo que no se puede comprobar en este equipo
 

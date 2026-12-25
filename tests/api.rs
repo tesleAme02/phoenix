@@ -260,6 +260,9 @@ fn without_keys_only_known_names() {
     let called = |host: &str| status(&send(to, &raw("GET", "/v1/models", &format!("Host: {host}\r\n"), "")));
     assert_eq!(["evil.test", "evil.test:8000", "192.168.1.20:8000"].map(called), [403; 3]);
     assert_eq!(["localhost", "127.0.0.1:8000", "[::1]:8000", "my.lan:8000"].map(called), [200; 4]);
+    // what a tunnel brings does not come from this machine, whatever name it says
+    let brought = |host: &str| called(&format!("{host}\r\nX-Forwarded-For: 203.0.113.9"));
+    assert_eq!(["localhost", "127.0.0.1:8000", "[::1]", "my.lan"].map(brought), [403, 403, 403, 200]);
 }
 
 #[test]
@@ -286,8 +289,19 @@ fn keys_are_made_and_revoked_while_it_serves() {
     assert_eq!((with(&tablet), models("")), ([401; 2], 401));
     std::fs::write(&file, [&good[..], b"damaged\n"].concat()).unwrap();
     assert_eq!((with(&tablet), models("")), ([401; 2], 401));
+    // and a file that is lost does not open the server to everybody
     std::fs::remove_file(&file).unwrap();
-    assert_eq!(models(""), 200);
+    assert_eq!((with(&tablet), models("")), ([401; 2], 401));
+}
+
+#[test]
+fn a_server_that_starts_with_keys_goes_on_asking_for_them() {
+    let home = empty("api-lost-home");
+    let file = home.0.join("keys");
+    Keys::at(file.clone()).make("phone").unwrap();
+    let to = start("api-lost", 100, Settings { keys: Some(Keys::at(file.clone())), ..settings() });
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(status(&send(to, &raw("GET", "/v1/models", "", ""))), 401);
 }
 
 #[test]

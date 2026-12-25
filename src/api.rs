@@ -11,8 +11,8 @@ use crate::{Error, Result};
 use serde_json::{Map, Value as Json, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,6 +52,8 @@ pub struct Server {
     created: u64,
     line: Line,
     connections: AtomicUsize,
+    /// There have been keys: it goes on asking for one, even if their file is lost.
+    asks: AtomicBool,
 }
 
 /// The requests that wait for the engine, in the order they came.
@@ -148,7 +150,8 @@ impl Server {
         let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let (text, context) = (engine.text.clone(), engine.model.context());
         let (line, connections) = Default::default();
-        Server { settings, engine: Mutex::new(engine), text, template, context, created, line, connections }
+        let asks = settings.keys.as_ref().is_some_and(|k| !matches!(k.list(), Ok(None))).into();
+        Server { settings, engine: Mutex::new(engine), text, template, context, created, line, connections, asks }
     }
 
     pub fn run(self: Arc<Self>, listener: TcpListener) -> Result<()> {
@@ -215,8 +218,11 @@ impl Server {
                 Some(Vec::new())
             })
         });
+        if made.is_some() {
+            self.asks.store(true, Ordering::Relaxed);
+        }
         let own = self.settings.key.as_ref();
-        if own.is_none() && made.is_none() {
+        if own.is_none() && !self.asks.load(Ordering::Relaxed) {
             return None;
         }
         let good = |k: &str| own.is_some_and(|own| same(k, own)) || made.iter().flatten().any(|m| m.is(k));
@@ -320,9 +326,9 @@ impl Server {
             Some(v6) => v6.split(']').next().unwrap_or_default(),
             None => host.rsplit_once(':').map_or(&host[..], |h| h.0),
         };
-        if matches!(name, "" | "localhost" | "127.0.0.1" | "::1")
-            || self.settings.hosts.iter().any(|h| h == "*" || h.eq_ignore_ascii_case(name))
-        {
+        let own = matches!(name, "" | "localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        // what a tunnel brings does not come from this machine, whatever name it says
+        if own && http.header("x-forwarded-for").is_none() || self.settings.hosts.iter().any(|h| h == "*" || h.eq_ignore_ascii_case(name)) {
             return Ok(());
         }
         let message =

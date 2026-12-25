@@ -61,7 +61,52 @@ next turn reads only what is new. Models that think do it when `enable_thinking`
 Anthropic's `thinking` asks for it, and it comes apart from the answer. `response_format` is accepted and not enforced. Images, log
 probabilities and token penalties get an error that says so.
 
-It listens to this machine only. `--host 0.0.0.0` opens it to the network; add `--api-key`.
+### Keys
+
+Other programs, machines and people use the server with a key of their own, as they would use
+OpenAI's or Anthropic's:
+
+```sh
+phoenix key new phone       # shows the key, once. On a Mac, `| pbcopy` copies it instead
+phoenix key list
+phoenix key revoke phone    # refused from its next request on
+```
+
+From the first key on, every request needs one, from this machine too: `Authorization: Bearer` or
+`x-api-key`. The server need not be restarted when they change. `~/.phoenix/keys` keeps their names and
+their SHA-256, which is of no use to who reads it. With all of them revoked nobody gets in: to serve
+without keys, delete the file and restart the server. `--api-key KEY` and `PHOENIX_API_KEY` add one of
+your choice, and the first of the two can be seen in the list of processes.
+
+OpenAI's clients want `http://127.0.0.1:8000/v1` as their address, and Anthropic's `http://127.0.0.1:8000`:
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-phoenix-...")
+```
+
+### From other machines
+
+phoenix listens to this machine only, and it does not encrypt.
+
+**On a network you trust**, `phoenix serve model --host 0.0.0.0` lets the others in, at
+`http://<this machine's address>:8000/v1`. Keys and conversations cross that network as they are.
+
+**From the internet**, leave it on this machine and put a tunnel that encrypts before it. Make a key
+first. With [Tailscale](https://tailscale.com/docs/features/tailscale-funnel):
+
+```sh
+phoenix serve model
+tailscale funnel 8000       # https://<machine>.<network>.ts.net/v1, for whoever has a key
+tailscale serve 8000        # or this: the same address, only for your own devices
+```
+
+It has been tried behind a stand-in that treats requests as Tailscale does, and not yet behind Tailscale
+itself, which decrypts on your machine and so sees neither keys nor conversations. Cloudflare's tunnels
+decrypt on theirs, and the quick ones, without an account, hold streamed answers back.
+
+Without keys, phoenix refuses what such a tunnel brings. It cannot tell what comes through one of bare
+TCP, as `ssh -R`, from this machine's own programs. A web page needs `--origin https://its.address`
+besides the key.
 
 ### Behind colibri's server
 

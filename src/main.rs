@@ -182,10 +182,13 @@ fn serve_api() -> Result<()> {
     let (engine, template) = open(&args, 8192)?;
     let address = listener.local_addr()?;
     let mut hosts = args.all("allow-host");
-    hosts.push(host.into());
+    if !address.ip().is_loopback() {
+        hosts.push(host.into());
+    }
     match (&keys, made) {
         _ if key.is_some() => {}
         (Some(keys), Some(made)) if made.is_empty() => eprintln!("{}", keys.closed()),
+        (_, Some(made)) => eprintln!("It asks for a key: {} can open it (phoenix key list).", made.len()),
         (_, None) if !address.ip().is_loopback() => {
             eprintln!("Anyone who reaches {address} can use this server. After phoenix key new NAME, only who has a key.");
         }
