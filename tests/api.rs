@@ -20,8 +20,12 @@ fn settings() -> Settings {
 }
 
 fn start(name: &str, context: usize, settings: Settings) -> SocketAddr {
+    start_with(name, context, settings, TEMPLATE)
+}
+
+fn start_with(name: &str, context: usize, settings: Settings, template: &str) -> SocketAddr {
     let dir = edited(name, |_| ());
-    std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": TEMPLATE}).to_string()).unwrap();
+    std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
     // one that never ends by itself: how long an answer takes is not left to chance
     std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
     let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
@@ -103,14 +107,16 @@ fn the_same_answer_whole_and_in_pieces() {
     assert_eq!(joined, text);
     let n = events.len();
     assert_eq!(events[n - 1].1, Value::Null);
-    assert_eq!((&events[n - 2].1["usage"], &events[n - 2].1["choices"]), (&whole["usage"], &json!([])));
+    assert_eq!((&events[n - 2].1["usage"]["total_tokens"], &events[n - 2].1["choices"]), (&whole["usage"]["total_tokens"], &json!([])));
     assert_eq!(choice(&events[n - 3])["finish_reason"], "length");
 
     // Anthropic's, of the same conversation
     let ask = json!({"messages": hello(), "max_tokens": 12, "temperature": 0});
     let (s, a) = post(to, "/v1/messages", ask.clone());
     assert_eq!((s, &a["content"], &a["stop_reason"]), (200, &json!([{"type": "text", "text": text}]), &json!("max_tokens")));
-    assert_eq!(a["usage"], json!({"input_tokens": whole["usage"]["prompt_tokens"], "output_tokens": 12}));
+    // what it had read before is told apart
+    let read = |u: &Value| u["input_tokens"].as_u64().unwrap() + u["cache_read_input_tokens"].as_u64().unwrap();
+    assert_eq!((read(&a["usage"]), &a["usage"]["output_tokens"]), (whole["usage"]["prompt_tokens"].as_u64().unwrap(), &json!(12)));
     let events = stream(to, "/v1/messages", ask.clone());
     let names: Vec<&str> = events.iter().map(|e| &e.0[..]).filter(|n| *n != "content_block_delta").collect();
     assert_eq!(names, ["message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop"]);
@@ -475,4 +481,109 @@ fn gemma_thoughts_go_apart() {
     assert!(!thoughts.is_empty());
     let events = stream(to, "/v1/chat/completions", ask(true));
     assert_eq!(events.iter().filter_map(|e| e.1["choices"][0]["delta"]["reasoning_content"].as_str()).collect::<String>(), thoughts);
+}
+
+/// Qwen3.5's template refuses a system message that is not the first, and Qwen3.6's leaves it out.
+#[test]
+fn system_messages_wherever_they_come() {
+    let turn = "<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n";
+    let refuses = format!(
+        "{{% for m in messages %}}{{% if m.role == 'system' and not loop.first %}}{{{{ raise_exception('System message must be at the beginning.') }}}}{{% endif %}}{turn}{{% endfor %}}"
+    );
+    let drops = format!("{{% for m in messages %}}{{% if m.role != 'system' or loop.first %}}{turn}{{% endif %}}{{% endfor %}}");
+    let conversation = json!([{"role": "system", "content": "Be brief."}, {"role": "system", "content": "The web says: 42."},
+        {"role": "user", "content": "Go"}, {"role": "assistant", "content": "Yes"}, {"role": "developer", "content": "Now in Spanish."}, {"role": "user", "content": "On"}]);
+    let joined = json!([{"role": "system", "content": "Be brief.\n\nThe web says: 42.\n\nNow in Spanish."},
+        {"role": "user", "content": "Go"}, {"role": "assistant", "content": "Yes"}, {"role": "user", "content": "On"}]);
+    let ask = |to, messages: &Value| {
+        let (s, a) = post(to, "/v1/chat/completions", json!({"messages": messages, "max_tokens": 8, "temperature": 0}));
+        assert_eq!(s, 200, "{a}");
+        (a["usage"]["prompt_tokens"].clone(), a["choices"][0]["message"]["content"].clone())
+    };
+    for (name, template) in [("api-refuses", refuses), ("api-drops", drops)] {
+        let to = start_with(name, 600, settings(), &template);
+        assert_eq!(ask(to, &conversation), ask(to, &joined), "{name}");
+    }
+    // one that writes them where they are is left to it
+    let to = start("api-places", 600, settings());
+    assert_ne!(ask(to, &conversation), ask(to, &joined));
+}
+
+#[test]
+fn a_known_page_may_send_its_headers() {
+    let to = start("api-headers", 100, settings());
+    let ask = |origin: &str| {
+        let headers = format!(
+            "Origin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type,x-stainless-os\r\n"
+        );
+        send(to, &raw("OPTIONS", "/v1/chat/completions", &headers, ""))
+    };
+    assert!(ask("http://page.test").contains("Access-Control-Allow-Headers: authorization,content-type,x-stainless-os\r\n"));
+    assert!(!ask("http://evil.test").contains("Access-Control"));
+}
+
+#[test]
+fn sampled_as_asked() {
+    let to = start("api-sampling", 600, settings());
+    let ask = |more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 30, "temperature": 0});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, a) = post(to, "/v1/chat/completions", b);
+        assert_eq!(s, 200, "{more}: {a}");
+        a["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+    };
+    let best = ask(json!({}));
+    assert_ne!(ask(json!({"temperature": 2, "top_p": 1, "seed": 3})), best);
+    assert_eq!(ask(json!({"temperature": 2, "top_p": 1, "seed": 3, "top_k": 1})), best);
+    assert_eq!(ask(json!({"temperature": 2, "top_p": 1, "seed": 3, "min_p": 1})), best);
+    // it writes the same few tokens over and over, unless they cost more each time
+    let kinds = |text: &str| text.split_inclusive('>').collect::<std::collections::HashSet<_>>().len();
+    let (once, each) = (ask(json!({"presence_penalty": 2})), ask(json!({"frequency_penalty": 2})));
+    assert!(kinds(&best) < kinds(&once) && kinds(&best) < kinds(&each), "{} {} {}", kinds(&best), kinds(&once), kinds(&each));
+    // what they send when they want none
+    assert_eq!(ask(json!({"top_k": -1, "min_p": 0, "presence_penalty": 0, "frequency_penalty": 0.0})), best);
+    for (more, param) in [
+        (json!({"top_k": "few"}), "top_k"),
+        (json!({"min_p": 2}), "min_p"),
+        (json!({"presence_penalty": 3}), "presence_penalty"),
+        (json!({"frequency_penalty": "a lot"}), "frequency_penalty"),
+    ] {
+        let mut b = json!({"messages": hello()});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, e) = post(to, "/v1/chat/completions", b);
+        assert_eq!((s, e["error"]["param"].as_str()), (400, Some(param)), "{e}");
+    }
+}
+
+#[test]
+fn what_was_read_before_is_told() {
+    let to = start("api-cached", 600, settings());
+    let ask = json!({"messages": [{"role": "user", "content": "Hi there, this goes on for a while. ".repeat(6)}], "max_tokens": 4, "temperature": 0});
+    let first = post(to, "/v1/chat/completions", ask.clone()).1["usage"].clone();
+    assert_eq!(first["prompt_tokens_details"]["cached_tokens"], 0);
+    let (all, again) = (first["prompt_tokens"].as_u64().unwrap(), post(to, "/v1/chat/completions", ask.clone()).1["usage"].clone());
+    // all but the last, which says what follows
+    assert_eq!((again["prompt_tokens"].as_u64(), again["prompt_tokens_details"]["cached_tokens"].as_u64()), (Some(all), Some(all - 1)));
+    let a = post(to, "/v1/messages", ask.clone()).1["usage"].clone();
+    assert_eq!((&a["input_tokens"], a["cache_read_input_tokens"].as_u64()), (&json!(1), Some(all - 1)));
+    let events = stream(to, "/v1/messages", ask);
+    assert_eq!(events[0].1["message"]["usage"]["cache_read_input_tokens"].as_u64(), Some(all - 1));
+}
+
+#[test]
+fn what_else_anthropic_clients_send() {
+    let to = start("api-anthropic", 600, settings());
+    let count = |b: Value| post(to, "/v1/messages/count_tokens", b);
+    // a system message in the middle, as its newest clients write them
+    let middle = |role: &str| {
+        json!({"messages": [{"role": "user", "content": "Go"}, {"role": "assistant", "content": "Yes"},
+        {"role": role, "content": [{"type": "text", "text": "Now in Spanish."}]}, {"role": "user", "content": "On"}]})
+    };
+    let (s, a) = count(middle("system"));
+    assert_eq!(s, 200, "{a}");
+    assert_eq!(count(middle("robot")).0, 400);
+    // the tools that run at Anthropic, or that its models know by name, are not here
+    let (s, e) = count(json!({"messages": hello(), "tools": [{"type": "web_search_20260101", "name": "web_search"}]}));
+    assert!(s == 400 && e["error"]["message"].as_str().unwrap().contains("web_search"), "{e}");
+    assert_eq!(count(json!({"messages": hello(), "tools": [{"type": "custom", "name": "f", "input_schema": {"type": "object"}}]})).0, 200);
 }

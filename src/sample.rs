@@ -2,6 +2,28 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+/// Which of the likely tokens may be next.
+#[derive(Clone, Copy, Debug)]
+pub struct Sampling {
+    /// 0 is always the likeliest.
+    pub temperature: f32,
+    /// The likeliest that add up to this, the one that crosses it included.
+    pub top_p: f32,
+    /// No more than these of them. 0 is as many as there are.
+    pub top_k: usize,
+    /// None this many times less likely than the likeliest.
+    pub min_p: f32,
+    /// What the tokens that are written already lose: once, and for each time.
+    pub presence: f32,
+    pub frequency: f32,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence: 0.0, frequency: 0.0 }
+    }
+}
+
 pub struct Sampler {
     state: u64,
 }
@@ -26,30 +48,34 @@ impl Sampler {
         ((z ^ z >> 31) >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// Temperature 0 is the likeliest token. Otherwise one of the likeliest that add up to
-    /// `top_p`, the one that crosses it included.
-    pub fn pick(&mut self, logits: &[f32], temperature: f32, top_p: f32) -> u32 {
+    /// The next token, of those that `s` leaves. The penalties are not its business.
+    pub fn pick(&mut self, logits: &[f32], s: &Sampling) -> u32 {
         let best = likeliest(logits);
         let top = logits.get(best as usize).copied().unwrap_or(f32::NAN);
-        if temperature <= 0.0 || !top.is_finite() {
+        if s.temperature <= 0.0 || !top.is_finite() {
             return best;
         }
-        let p = |x: f32| if x.is_nan() { 0.0 } else { ((x - top) / temperature).exp() as f64 };
+        // the likeliest has 1
+        let p = |x: f32| if x.is_nan() { 0.0 } else { ((x - top) / s.temperature).exp() as f64 };
         let mut all: Vec<(f64, u32)> = logits.iter().enumerate().map(|(i, &x)| (p(x), i as u32)).collect();
         let total: f64 = all.iter().map(|a| a.0).sum();
         let mut kept = total;
-        if top_p < 1.0 {
-            let cut = top_p as f64 * total;
+        let most = if s.top_k == 0 { all.len() } else { s.top_k.min(all.len()) };
+        if s.top_p < 1.0 || s.min_p > 0.0 || most < all.len() {
+            let cut = s.top_p as f64 * total;
             // sorted only as far as the cut: the vocabulary is long and the cut near
             let (mut n, mut sorted) = (0, 0);
             kept = 0.0;
-            while kept < cut && n < all.len() {
+            while kept < cut && n < most {
                 if n == sorted {
                     let more = (sorted.max(32) * 2).min(all.len() - sorted);
                     let order = |a: &(f64, u32), b: &(f64, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
                     all[sorted..].select_nth_unstable_by(more - 1, order);
                     all[sorted..sorted + more].sort_unstable_by(order);
                     sorted += more;
+                }
+                if all[n].0 < s.min_p as f64 {
+                    break;
                 }
                 kept += all[n].0;
                 n += 1;

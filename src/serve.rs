@@ -3,6 +3,7 @@
 
 use crate::engine::{Control, Engine, Failure, Request, Sink};
 use crate::protocol::{self, Command, Submit};
+use crate::sample::Sampling;
 use crate::{Error, Result, sys};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -111,7 +112,7 @@ struct Frames<'a, W> {
 }
 
 impl<W: Write + Send> Sink for Frames<'_, W> {
-    fn accept(&mut self, prompt_tokens: usize) -> Result<()> {
+    fn accept(&mut self, prompt_tokens: usize, _held: usize) -> Result<()> {
         self.wire.say(format_args!("ACCEPT {} {prompt_tokens}", self.id))
     }
     fn piece(&mut self, bytes: &[u8]) -> Result<()> {
@@ -127,7 +128,8 @@ impl<W: Write + Send> Sink for Frames<'_, W> {
 /// One request, whose own errors are its answer. An error here is the server's end of the pipe gone.
 fn answer<W: Write + Send>(engine: &mut Engine, s: &Submit, wire: &mut Wire<W>) -> Result<()> {
     let id = &s.id;
-    let request = Request { prompt: &s.prompt, max_tokens: s.max_tokens, temperature: s.temperature, top_p: s.top_p, seed: None };
+    let sampling = Sampling { temperature: s.temperature, top_p: s.top_p, ..Default::default() };
+    let request = Request { prompt: &s.prompt, max_tokens: s.max_tokens, sampling, seed: None };
     let r = match engine.answer(&request, &mut Frames { wire, id }) {
         Ok(r) => r,
         Err(Failure::Sink(e)) => return Err(e),

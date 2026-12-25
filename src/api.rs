@@ -6,6 +6,7 @@ use crate::key::{Keys, same};
 use crate::model::Model;
 use crate::prompt::{Template, python_json};
 use crate::reply::{Call, Dialect, Stops, Thinking, ToolText, Utf8};
+use crate::sample::Sampling;
 use crate::text::Text;
 use crate::{Error, Result};
 use serde_json::{Map, Value as Json, json};
@@ -135,8 +136,7 @@ struct Ask {
     prompt: String,
     tools: Vec<Json>,
     max_tokens: usize,
-    temperature: f32,
-    top_p: f32,
+    sampling: Sampling,
     seed: Option<u64>,
     stops: Vec<String>,
     stream: bool,
@@ -240,9 +240,12 @@ impl Server {
         let origin = http.header("origin").map(str::to_string);
         let known = origin.as_ref().is_some_and(|o| any || self.settings.origins.contains(o));
         if let Some(o) = origin.as_ref().filter(|_| known) {
+            // the official libraries send many of their own, which change
+            let headers =
+                http.header("access-control-request-headers").unwrap_or("Authorization, Content-Type, x-api-key, anthropic-version");
             http.extra = format!(
                 "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                 Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version\r\nAccess-Control-Max-Age: 600\r\n"
+                 Access-Control-Allow-Headers: {headers}\r\nAccess-Control-Max-Age: 600\r\n"
             );
         }
         match http.method.as_str() {
@@ -343,12 +346,7 @@ impl Server {
                 return Err(invalid(format!("Only `{key}` = {only} is supported."), key));
             }
         }
-        for key in ["frequency_penalty", "presence_penalty"] {
-            if get(key).is_some_and(|v| v.as_f64() != Some(0.0)) {
-                return Err(unsupported("Token penalties are not supported.", key));
-            }
-        }
-        for key in ["logit_bias", "logprobs", "top_logprobs", "echo", "suffix", "top_k", "audio"] {
+        for key in ["logit_bias", "logprobs", "top_logprobs", "echo", "suffix", "audio"] {
             let empty = |v: &Json| matches!(v, Json::Bool(false)) || v.as_i64() == Some(0) || v.as_object().is_some_and(Map::is_empty);
             if get(key).is_some_and(|v| !empty(v)) {
                 return Err(unsupported(format!("`{key}` is not supported."), key));
@@ -357,6 +355,16 @@ impl Server {
         let number = |key: &str, default: f64, ok: fn(f64) -> bool, range: &str| match get(key) {
             None => Ok(default),
             Some(v) => v.as_f64().filter(|v| ok(*v)).ok_or_else(|| invalid(format!("`{key}` must be {range}."), key)),
+        };
+        let penalty = |key: &str| number(key, 0.0, |v| (-2.0..=2.0).contains(&v), "between -2 and 2").map(|v| v as f32);
+        let sampling = Sampling {
+            temperature: number("temperature", 0.7, |v| (0.0..=2.0).contains(&v), "between 0 and 2")? as f32,
+            top_p: number("top_p", 0.9, |v| v > 0.0 && v <= 1.0, "over 0 and at most 1")? as f32,
+            // -1 is how some say that any will do
+            top_k: number("top_k", 0.0, |v| v >= -1.0 && v.fract() == 0.0, "a whole number, or 0 for any")? as usize,
+            min_p: number("min_p", 0.0, |v| (0.0..=1.0).contains(&v), "between 0 and 1")? as f32,
+            presence: penalty("presence_penalty")?,
+            frequency: penalty("frequency_penalty")?,
         };
         let flag = |v: Option<&Json>, key: &str| match v {
             None | Some(Json::Null) => Ok(false),
@@ -410,8 +418,7 @@ impl Server {
             prompt,
             max_tokens,
             tools: if choice == Choice::None { Vec::new() } else { tools },
-            temperature: number("temperature", 0.7, |v| (0.0..=2.0).contains(&v), "between 0 and 2")? as f32,
-            top_p: number("top_p", 0.9, |v| v > 0.0 && v <= 1.0, "over 0 and at most 1")? as f32,
+            sampling,
             seed: match get("seed") {
                 None => None,
                 Some(v) => Some(v.as_i64().map(|v| v as u64).or(v.as_u64()).ok_or_else(|| invalid("`seed` must be an integer.", "seed"))?),
@@ -480,8 +487,7 @@ impl Server {
             block: None,
             blocks: 0,
         };
-        let request =
-            Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed };
+        let request = Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, sampling: ask.sampling, seed: ask.seed };
         match engine.answer(&request, &mut live) {
             Ok(r) if r.control == Some(Control::Cancel) => Ok(()),
             // the client is not there to be told
@@ -641,7 +647,8 @@ impl Live<'_> {
     }
 
     fn finish_openai(mut self, r: &Report, calls: &[Call], finish: &str) -> Result<()> {
-        let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.made, "total_tokens": r.prompt + r.made});
+        let usage = json!({"prompt_tokens": r.prompt, "completion_tokens": r.made, "total_tokens": r.prompt + r.made,
+                           "prompt_tokens_details": {"cached_tokens": r.held}});
         let calls: Vec<Json> = calls
             .iter()
             .map(|c| json!({"id": unique("call_"), "type": "function", "function": {"name": c.name, "arguments": python_json(&Json::Object(c.arguments.clone()))}}))
@@ -689,7 +696,7 @@ impl Live<'_> {
             _ if matched.is_some() => "stop_sequence",
             _ => "end_turn",
         };
-        let usage = json!({"input_tokens": r.prompt, "output_tokens": r.made});
+        let usage = anthropic_usage(r.prompt, r.held, r.made);
         if self.ask.stream {
             if self.blocks == 0 && self.block.is_none() && calls.is_empty() {
                 // clients expect a block, if an empty one
@@ -723,7 +730,7 @@ impl Live<'_> {
 }
 
 impl Sink for Live<'_> {
-    fn accept(&mut self, prompt_tokens: usize) -> Result<()> {
+    fn accept(&mut self, prompt_tokens: usize, held: usize) -> Result<()> {
         if !self.ask.stream {
             return Ok(());
         }
@@ -733,7 +740,7 @@ impl Sink for Live<'_> {
             Shape::Text => Ok(()),
             Shape::Anthropic => {
                 let message = json!({"id": self.id, "type": "message", "role": "assistant", "model": self.model, "content": [], "stop_reason": null,
-                                     "stop_sequence": null, "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}});
+                                     "stop_sequence": null, "usage": anthropic_usage(prompt_tokens, held, 0)});
                 self.event("message_start", &json!({"type": "message_start", "message": message}))
             }
         }
@@ -761,6 +768,11 @@ impl Sink for Live<'_> {
         }
         Ok(None)
     }
+}
+
+/// Anthropic counts apart what did not have to be read, and its clients add it up.
+fn anthropic_usage(prompt: usize, held: usize, made: usize) -> Json {
+    json!({"input_tokens": prompt - held, "cache_read_input_tokens": held, "output_tokens": made})
 }
 
 fn error_body(e: &ApiError, anthropic: bool) -> Json {
@@ -919,8 +931,8 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
     let raw = body.get("messages").and_then(Json::as_array).ok_or_else(|| invalid("`messages` must be an array.", "messages"))?;
     for (i, m) in raw.iter().enumerate() {
         let at = format!("messages.{i}");
-        let role = m["role"].as_str().filter(|r| ["user", "assistant"].contains(r));
-        let role = role.ok_or_else(|| invalid("A message is from the user or the assistant; `system` goes apart.", &at))?;
+        let role = m["role"].as_str().filter(|r| ["user", "assistant", "system"].contains(r));
+        let role = role.ok_or_else(|| invalid("A message's role is user, assistant or system.", &at))?;
         let Some(blocks) = m["content"].as_array() else {
             messages.push(json!({"role": role, "content": content(&m["content"], &at)?}));
             continue;
@@ -957,6 +969,10 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
     body.insert("messages".into(), messages.into());
     if let Some(tools) = body.get("tools").filter(|t| !t.is_null()) {
         let tools = tools.as_array().ok_or_else(|| invalid("`tools` must be an array.", "tools"))?;
+        // those that run at Anthropic, or that its models know without a schema
+        if let Some(kind) = tools.iter().filter_map(|t| t["type"].as_str()).find(|k| *k != "custom") {
+            return Err(unsupported(format!("The tool `{kind}` is Anthropic's own: give one with an `input_schema`."), "tools"));
+        }
         let one = |t: &Json| {
             let mut f = json!({"name": t["name"], "description": t["description"], "parameters": t["input_schema"]});
             if t["strict"] == true {

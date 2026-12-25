@@ -3,6 +3,7 @@
 use crate::engine::{Control, Engine, Failure, Request, Sink};
 use crate::prompt::Template;
 use crate::reply::Thinking;
+use crate::sample::Sampling;
 use crate::{Error, Result, sys};
 use serde_json::{Value as Json, json};
 use std::io::{BufRead, Write};
@@ -15,7 +16,7 @@ struct Screen<'a> {
 }
 
 impl Sink for Screen<'_> {
-    fn accept(&mut self, prompt_tokens: usize) -> Result<()> {
+    fn accept(&mut self, prompt_tokens: usize, _held: usize) -> Result<()> {
         if prompt_tokens > LONG {
             eprintln!("(a conversation of {prompt_tokens} tokens: what is new is read first)");
         }
@@ -61,7 +62,8 @@ pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temp
         let prompt = template.render(&messages, None, false, think)?;
         let mut answer = Vec::new();
         println!();
-        let request = Request { prompt: &prompt, max_tokens: usize::MAX, temperature, top_p: 0.9, seed: None };
+        let sampling = Sampling { temperature, top_p: 0.9, ..Default::default() };
+        let request = Request { prompt: &prompt, max_tokens: usize::MAX, sampling, seed: None };
         match engine.answer(&request, &mut Screen { answer: &mut answer }) {
             Ok(r) => {
                 let rate = r.made as f64 / r.time.as_secs_f64().max(1e-9);

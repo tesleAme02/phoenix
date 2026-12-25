@@ -78,7 +78,7 @@ memory, in models without experts too.
 It answers one request at a time, eight more wait, and it keeps the last conversation, so that its
 next turn reads only what is new. Models that think do it when `enable_thinking`, `reasoning_effort` or
 Anthropic's `thinking` asks for it, and it comes apart from the answer. `response_format` is accepted
-and not enforced. Images, log probabilities and token penalties get an error that says so.
+and not enforced. Images and log probabilities get an error that says so.
 
 ### API keys
 

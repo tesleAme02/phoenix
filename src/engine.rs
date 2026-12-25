@@ -2,17 +2,17 @@
 
 use crate::draft::Draft;
 use crate::model::Model;
-use crate::sample::Sampler;
+use crate::sample::{Sampler, Sampling};
 use crate::text::Text;
 use crate::{Error, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct Request<'a> {
     pub prompt: &'a str,
     pub max_tokens: usize,
-    pub temperature: f32,
-    pub top_p: f32,
+    pub sampling: Sampling,
     /// The same one gives the same answer.
     pub seed: Option<u64>,
 }
@@ -27,8 +27,8 @@ pub enum Control {
 
 /// Where an answer goes. Its errors end the request: nobody is listening.
 pub trait Sink: Send {
-    /// The prompt fits, and is going to be read.
-    fn accept(&mut self, _prompt_tokens: usize) -> Result<()> {
+    /// The prompt fits and is going to be read, all but the tokens that the engine still holds.
+    fn accept(&mut self, _prompt_tokens: usize, _held: usize) -> Result<()> {
         Ok(())
     }
     /// The bytes of a token. A character may end in the next one.
@@ -56,6 +56,8 @@ pub enum Failure {
 #[derive(Clone, Copy, Debug)]
 pub struct Report {
     pub prompt: usize,
+    /// The tokens of the prompt that did not have to be read.
+    pub held: usize,
     pub made: usize,
     /// It ended because of `max_tokens` or the context.
     pub limited: bool,
@@ -122,11 +124,11 @@ impl Engine {
         if n >= context {
             return Err(Failure::ContextExceeded { prompt: n, context });
         }
-        sink.accept(n).map_err(Failure::Sink)?;
-
         // at least one token has to be computed, to know what follows it
         let same = held.iter().zip(&ids[..n - 1]).take_while(|(a, b)| a == b).count();
         held.truncate(model.rewind(same));
+        let known = held.len();
+        sink.accept(n, known).map_err(Failure::Sink)?;
         // the next prompt is this one up to its end, where templates write past answers another way
         let mark = if model.one_way() { n.saturating_sub(TAIL) } else { n };
         let clock = model.clock();
@@ -158,8 +160,14 @@ impl Engine {
         let sampler = seeded.as_mut().unwrap_or(&mut self.sampler);
         let mut draft = Draft::new(std::mem::take(held));
         let mut failed = None;
+        // how many times each token was written
+        let mut written: HashMap<u32, f32> = HashMap::new();
         while control.is_none() {
-            let next = sampler.pick(&scores[draft.row() * vocab..][..vocab], r.temperature, r.top_p);
+            let scores_now = &mut scores[draft.row() * vocab..][..vocab];
+            for (&id, times) in &written {
+                scores_now[id as usize] -= r.sampling.presence + r.sampling.frequency * times;
+            }
+            let next = sampler.pick(scores_now, &r.sampling);
             if self.text.stops().contains(&next) {
                 break;
             }
@@ -168,6 +176,9 @@ impl Engine {
                 break;
             }
             made += 1;
+            if (r.sampling.presence, r.sampling.frequency) != (0.0, 0.0) {
+                *written.entry(next).or_default() += 1.0;
+            }
             if made == most {
                 limited = true;
                 break;
@@ -199,6 +210,7 @@ impl Engine {
         let now = model.stats();
         Ok(Report {
             prompt: n,
+            held: known,
             made,
             limited,
             control,

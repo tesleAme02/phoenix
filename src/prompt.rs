@@ -5,7 +5,7 @@ use crate::reply::Dialect;
 use crate::{Error, Result};
 use minijinja::value::{Kwargs, Value, ValueKind};
 use minijinja::{Environment, ErrorKind};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use std::path::Path;
 
 pub struct Template {
@@ -13,6 +13,9 @@ pub struct Template {
     dialect: Dialect,
     /// What the template writes first, where it asks for it: the tokenizer does not add it.
     bos: Option<String>,
+    /// It writes a system message wherever it is. Qwen3.5's refuses one that is not the first, and
+    /// Qwen3.6's leaves it out.
+    places: bool,
 }
 
 impl Template {
@@ -58,7 +61,13 @@ impl Template {
         });
         let source_text = source.clone();
         env.add_template_owned("chat", source).map_err(|e| Error::Format(format!("the model's chat template: {e:#}")))?;
-        Ok(Template { env, dialect: Dialect::of(&source_text), bos: None })
+        let mut template = Template { env, dialect: Dialect::of(&source_text), bos: None, places: true };
+        let roles = ["system", "system", "user", "assistant", "system", "user"];
+        let talk: Vec<Json> = roles.iter().enumerate().map(|(i, r)| json!({"role": r, "content": format!("({i})")})).collect();
+        let written = template.render(&talk, None, false, false).unwrap_or_default();
+        let at: Vec<_> = (0..roles.len()).map(|i| written.find(&format!("({i})"))).collect();
+        template.places = at.is_sorted() && at.iter().all(Option::is_some);
+        Ok(template)
     }
 
     /// How the model writes its thoughts and calls.
@@ -70,7 +79,15 @@ impl Template {
     /// one is an answer to go on with. `think` is for the models that can do it or not.
     pub fn render(&self, messages: &[Json], tools: Option<&Json>, open: bool, think: bool) -> Result<String> {
         let mut with = serde_json::Map::new();
-        with.insert("messages".into(), messages.into());
+        let system = |m: &&Json| m["role"] == "system";
+        if self.places || !messages.iter().skip(1).any(|m| system(&m)) {
+            with.insert("messages".into(), messages.into());
+        } else {
+            // all of them in the first, where the template takes them
+            let text: Vec<&str> = messages.iter().filter(system).filter_map(|m| m["content"].as_str()).collect();
+            let first = json!({"role": "system", "content": text.join("\n\n")});
+            with.insert("messages".into(), std::iter::once(&first).chain(messages.iter().filter(|m| !system(m))).cloned().collect());
+        }
         with.insert("add_generation_prompt".into(), (!open).into());
         with.insert("enable_thinking".into(), think.into());
         if let Some(bos) = &self.bos {
