@@ -2,6 +2,7 @@
 
 use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
 use crate::http::{ApiError, Http, Refused};
+use crate::key::same;
 use crate::model::Model;
 use crate::prompt::{Template, python_json};
 use crate::reply::{Call, Dialect, Stops, Thinking, ToolText, Utf8};
@@ -114,11 +115,6 @@ fn invalid(message: impl Into<String>, param: &str) -> ApiError {
 
 fn unsupported(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::new(400, message).param(param).code("unsupported_parameter")
-}
-
-/// Compared whole, so that the time it takes tells nothing of where it differs.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
 }
 
 #[derive(Clone, Copy, PartialEq)]

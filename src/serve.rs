@@ -171,7 +171,7 @@ fn experts_in_memory<W: Write>(engine: &Engine, wire: &mut Wire<W>) -> Result<()
     wire.say(format_args!("EMAP {} {} {}", c.layers, c.experts, hex(&map)))
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 

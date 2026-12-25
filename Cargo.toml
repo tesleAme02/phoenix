@@ -8,6 +8,7 @@ description = "Runs 30B mixture-of-experts models in 4 GB of RAM"
 publish = false
 
 [dependencies]
+getrandom = "0.3"
 half = "2.7"
 httparse = "1.10.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "json", "macros", "preserve_order", "adjacent_loop_items", "std_collections"] }

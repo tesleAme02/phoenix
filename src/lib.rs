@@ -11,6 +11,7 @@ pub mod gguf;
 pub mod http;
 pub mod import;
 pub mod kernels;
+pub mod key;
 pub mod model;
 pub mod prompt;
 pub mod protocol;
