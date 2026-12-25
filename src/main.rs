@@ -2,6 +2,7 @@ use phoenix::api;
 use phoenix::draft::Draft;
 use phoenix::engine::Engine;
 use phoenix::gguf::Gguf;
+use phoenix::key::Keys;
 use phoenix::model::{Model, Options, SYSTEM};
 use phoenix::sample::likeliest;
 use phoenix::text::Text;
@@ -10,13 +11,14 @@ use std::io::{BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "phoenix runs large mixture-of-experts models in little memory.
 
   phoenix import <model.gguf> [directory]   prepare a downloaded model
   phoenix chat <directory>                  talk with it
   phoenix serve <directory>                 an OpenAI- and Anthropic-compatible server
+  phoenix key new <name>                    a key for who uses it; also: key list, key revoke <name>
   phoenix doctor [directory]                check this machine, and the model
   phoenix run <directory> --prompt <file>   continue a text and report the speed
 
@@ -95,6 +97,7 @@ fn main() {
         "import" => import(),
         "chat" => chat(),
         "serve" => serve_api(),
+        "key" => key(),
         "doctor" => check(),
         "run" => run(),
         "help" | "--help" | "-h" => {
@@ -173,17 +176,61 @@ fn serve_api() -> Result<()> {
     let key = args.get("api-key").map(str::to_string).or_else(|| std::env::var("PHOENIX_API_KEY").ok()).filter(|k| !k.is_empty());
     // before the model, which takes longer: a port in use should be said at once
     let listener = TcpListener::bind((host, port)).map_err(|e| std::io::Error::new(e.kind(), format!("{host}:{port}: {e}")))?;
+    let keys = Keys::own();
+    let made = keys.as_ref().map_or(Ok(None), Keys::list)?;
     let id = args.get("name").map_or_else(|| args.dir().map(api::model_id), |n| Ok(n.into()))?;
     let (engine, template) = open(&args, 8192)?;
     let address = listener.local_addr()?;
     let mut hosts = args.all("allow-host");
     hosts.push(host.into());
-    if !address.ip().is_loopback() && key.is_none() {
-        eprintln!("Anyone who reaches {address} can use this server: --api-key KEY asks for a key.");
+    match (&keys, made) {
+        _ if key.is_some() => {}
+        (Some(keys), Some(made)) if made.is_empty() => eprintln!("{}", keys.closed()),
+        (_, None) if !address.ip().is_loopback() => {
+            eprintln!("Anyone who reaches {address} can use this server. After phoenix key new NAME, only who has a key.");
+        }
+        _ => {}
     }
     eprintln!("The model {id} is served at http://{address}/v1");
-    let settings = api::Settings { id, key, keys: None, hosts, origins: args.all("origin") };
+    let settings = api::Settings { id, key, keys, hosts, origins: args.all("origin") };
     Arc::new(api::Server::new(engine, template, settings)).run(listener)
+}
+
+fn key() -> Result<()> {
+    let args = Args::read(&[])?;
+    let keys = Keys::own().ok_or_else(|| Error::Unsupported("this user has no home directory to keep keys in".into()))?;
+    match args.plain.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["new", name] => {
+            // alone in the output, so that it can be piped somewhere
+            println!("{}", keys.make(name)?);
+            eprintln!("Keep it now: it is not shown again. From now on, phoenix serve asks everybody for a key.");
+        }
+        ["list"] => {
+            let made = keys.list()?.unwrap_or_default();
+            if made.is_empty() {
+                eprintln!("There are none: phoenix key new NAME makes one.");
+            }
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let width = made.iter().map(|k| k.name.chars().count()).max().unwrap_or(0);
+            for k in made {
+                let age = match now.saturating_sub(k.made) / 86400 {
+                    0 => "less than a day ago".into(),
+                    1 => "1 day ago".into(),
+                    days => format!("{days} days ago"),
+                };
+                println!("{:width$}  {age}", k.name);
+            }
+        }
+        ["revoke", name] => {
+            let left = keys.revoke(name)?;
+            eprintln!("{name} can no longer be used.");
+            if left == 0 {
+                eprintln!("{}", keys.closed());
+            }
+        }
+        _ => return Err(usage()),
+    }
+    Ok(())
 }
 
 fn check() -> Result<()> {

@@ -38,6 +38,14 @@ impl Keys {
         std::env::home_dir().filter(|h| h.is_absolute()).map(|h| Keys(h.join(".phoenix").join("keys")))
     }
 
+    /// What it means that none is left.
+    pub fn closed(&self) -> String {
+        format!(
+            "There are no keys left: nobody can use the server until phoenix key new NAME makes one, or {} is deleted.",
+            self.0.display()
+        )
+    }
+
     fn wrong(&self, why: impl Display) -> Error {
         Error::Format(format!("{}: {why}", self.0.display()))
     }
