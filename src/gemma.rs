@@ -372,9 +372,25 @@ impl Gemma {
             for (b, x) in x.chunks_mut(BLOCK * d).enumerate() {
                 let f = normed(x, &layer.ffn_norm, c.eps);
                 let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
-                let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
-                inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
-                drop(up);
+                let ints = !layer.gate.kind.is_float() && !layer.up.kind.is_float();
+                let inner = match &input.a {
+                    // one row, as in writing: each part of gate's outputs, of up's and their product
+                    // at once, with no pass over them and no wait between them
+                    Some(a) if f.len() == d && ints => {
+                        let mut inner = vec![0.0; layer.gate.rows];
+                        layer.gate.matvec_then(&mut inner, a, |first, g| {
+                            let mut u = [0.0; k::GRAIN];
+                            layer.up.rows(&mut u[..g.len()], a, first);
+                            k::gelu_mul(g, &u[..g.len()]);
+                        });
+                        inner
+                    }
+                    _ => {
+                        let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
+                        inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
+                        inner
+                    }
+                };
                 let y = Input::new(&inner, layer.gate.rows, wide, &[&layer.down]).mul(&layer.down);
                 drop(inner);
                 add(x, &normed(&y, &layer.post_ffw, c.eps));

@@ -18,7 +18,7 @@ use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 
 /// Whole weight rows a thread takes at a time.
-const GRAIN: usize = 32;
+pub const GRAIN: usize = 32;
 
 /// The weights as floats. `src` is a whole row, or several of whole blocks of 256.
 pub fn dequantize(kind: Kind, src: &[u8], out: &mut [f32]) -> Result<()> {
@@ -502,7 +502,7 @@ pub fn eight_row(kind: Kind, w: &[u8], rows: usize, r: usize, out: &mut [u8]) {
 }
 
 /// `rows` of weights that `eights` reordered, which it does only where the NEON kernels take them.
-fn rows_eights(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind, first: usize) {
+pub fn rows_eights(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind, first: usize) {
     let n = from.len();
     assert!(from.end <= a.rows() && n > 0 && out.len() % (8 * n) == 0 && first % 8 == 0 && by_32(kind));
     let rb = kind.row_bytes(a.cols).expect("rows of whole blocks");

@@ -79,6 +79,22 @@ impl Weight {
             false => k::matmul(y, a, self.data(), self.kind),
         }
     }
+    /// y[r] = row `first + r` . activation row 0, for as many rows as y holds, on this thread.
+    pub(crate) fn rows(&self, y: &mut [f32], a: &Activations, first: usize) {
+        match self.eights {
+            true => k::rows_eights(y, a, 0..1, self.data(), self.kind, first),
+            false => k::rows(y, a, 0..1, self.data(), self.kind, first),
+        }
+    }
+    /// `matmul` of one activation row, and `then` of each part of the outputs, with the row of the
+    /// first, as soon as it is made and on the same thread: what follows takes no pass of its own.
+    pub(crate) fn matvec_then(&self, y: &mut [f32], a: &Activations, then: impl Fn(usize, &mut [f32]) + Sync) {
+        assert_eq!((a.rows(), y.len()), (1, self.rows));
+        y.par_chunks_mut(k::GRAIN).enumerate().for_each(|(i, y)| {
+            self.rows(y, a, i * k::GRAIN);
+            then(i * k::GRAIN, y);
+        });
+    }
     /// Row `r` as it is in the file, in `buf` if it has to be put back together.
     fn row<'a>(&'a self, r: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
         let row = self.bytes / self.rows;
@@ -524,6 +540,7 @@ impl Model {
     fn logits(&self, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
         let (d, softcap) = (self.c.hidden, self.c.gemma.as_ref().map_or(0.0, |g| g.softcap));
         let x = normed(&x.split_off(x.len() - rows * d), &self.norm, self.c.eps);
+        let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
         let mut scores = match self.gemma.is_some() && self.output.kind.is_float() {
             true => {
                 let mut y = vec![0.0; rows * self.output.rows];
@@ -533,11 +550,17 @@ impl Model {
             false => {
                 let mut a = Activations::default();
                 a.set(&x, d);
+                if rows == 1 && softcap > 0.0 {
+                    // one row, as in writing: each part of the scores capped as soon as it is made
+                    let mut y = vec![0.0; self.output.rows];
+                    self.output.matvec_then(&mut y, &a, |_, y| cap(y));
+                    return y;
+                }
                 self.output.mul(&a)
             }
         };
         if softcap > 0.0 {
-            scores.par_iter_mut().with_min_len(4096).for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
+            scores.par_chunks_mut(4096).for_each(cap);
         }
         scores
     }
@@ -853,6 +876,29 @@ mod tests {
         let mut other = values.clone();
         other[100] = f32::from_bits(other[100].to_bits() | 1);
         assert_eq!(f32_weight(&other, rows).narrowed().unwrap().kind, Kind::F32);
+    }
+
+    #[test]
+    fn one_row_with_what_follows_each_part() {
+        // `matvec_then` gives `matmul`'s outputs to the bit, and each part to `then` once, where it is
+        let gguf = Gguf::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")).unwrap();
+        let (vocab, d) = (gguf.config().vocab, gguf.config().hidden);
+        let l = Loader { gguf: &gguf, file: sys::open_direct(gguf.path()).unwrap() };
+        let w = l.weight("token_embd.weight", vocab, d).unwrap();
+        let mut a = Activations::default();
+        a.set(&(0..d).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(), d);
+        let (mut want, mut got) = (vec![0.0; vocab], vec![0.0; vocab]);
+        w.matmul(&mut want, &a);
+        let seen = std::sync::Mutex::new(vec![0; vocab]);
+        w.matvec_then(&mut got, &a, |first, y| {
+            let mut seen = seen.lock().unwrap();
+            for (r, y) in y.iter_mut().enumerate() {
+                seen[first + r] += 1;
+                *y *= 2.0;
+            }
+        });
+        assert!(want.iter().zip(&got).all(|(w, g)| (2.0 * w).to_bits() == g.to_bits()));
+        assert!(seen.into_inner().unwrap().iter().all(|&n| n == 1));
     }
 
     #[test]
