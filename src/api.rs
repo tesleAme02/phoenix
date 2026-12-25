@@ -1,6 +1,7 @@
 //! The server that programs talk to: OpenAI's chat and text completions, and Anthropic's messages.
 
 use crate::engine::{Control, Engine, Failure, Report, Request, Sink};
+use crate::guide::{Answer as Form, Calls, Guide};
 use crate::http::{ApiError, Http, Refused};
 use crate::key::{Keys, same};
 use crate::model::Model;
@@ -27,7 +28,6 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const TURN_ENDS: [&str; 2] = ["<|im_end|>", "<|im_start|>"];
 /// Anthropic signs the thoughts, and its clients send them back signed.
 const SIGNATURE: &str = "phoenix";
-const MUST_CALL: &str = "You must call one of the functions. Do not answer directly.";
 
 type Answer<T> = std::result::Result<T, ApiError>;
 
@@ -138,6 +138,8 @@ struct Ask {
     max_tokens: usize,
     sampling: Sampling,
     seed: Option<u64>,
+    /// What the answer has to be.
+    guide: Option<Guide>,
     stops: Vec<String>,
     stream: bool,
     usage: bool,
@@ -389,29 +391,52 @@ impl Server {
         if stops.len() != asked || asked > if shape == Shape::Anthropic { 64 } else { 4 } || stops.iter().any(String::is_empty) {
             return Err(invalid("`stop` must be a string or up to 4 of them, none empty.", "stop"));
         }
-        let format = get("response_format").map(|f| f["type"].as_str().unwrap_or_default());
-        if !matches!(format, None | Some("text" | "json_object" | "json_schema")) {
-            return Err(invalid("`response_format.type` must be text, json_object or json_schema.", "response_format"));
-        }
+        let schema = get("response_format").map_or(Ok(None), schema)?;
         let tools = tools(body)?;
         let choice = tool_choice(get("tool_choice"), &tools)?;
+        let many = get("parallel_tool_calls").is_none() || flag(get("parallel_tool_calls"), "parallel_tool_calls")?;
         // off unless asked for, as in OpenAI's API
         let effort = match get("reasoning_effort").map(Json::as_str) {
             None => None,
             Some(Some(e @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh"))) => Some(e != "none"),
             _ => return Err(invalid("`reasoning_effort` must be none, minimal, low, medium, high or xhigh.", "reasoning_effort")),
         };
+        // NVIDIA's name for it, and Qwen's
+        let mut budget = None;
+        for key in ["reasoning_budget", "thinking_budget"] {
+            let n = number(key, -1.0, |v| v >= -1.0 && v.fract() == 0.0, "a number of tokens, or -1 for any")?;
+            budget = if n < 0.0 { budget } else { Some(n as usize) };
+        }
         let own = get("enable_thinking").or_else(|| get("chat_template_kwargs")?.get("enable_thinking"));
-        let think = if own.is_some() { flag(own, "enable_thinking")? } else { effort.unwrap_or(false) };
+        let asked = if own.is_some() { flag(own, "enable_thinking")? } else { effort.unwrap_or(budget.is_some()) };
+        let think = asked && budget != Some(0);
         let prompt = match shape {
             Shape::Text => match get("prompt") {
                 Some(Json::String(s)) if !s.is_empty() => s.clone(),
                 _ => return Err(invalid("`prompt` must be a string, and not empty.", "prompt")),
             },
-            _ => {
-                stops.extend(TURN_ENDS.map(Into::into));
-                self.prompt(get("messages"), &tools, &choice, think)?
-            }
+            _ => self.prompt(get("messages"), &tools, schema.as_ref(), think)?,
+        };
+        let form = match (&choice, &schema) {
+            (Choice::Must, _) => Form::Text { tools: &tools, calls: Calls::Must(None), many },
+            (Choice::Only(name), _) => Form::Text { tools: &tools, calls: Calls::Must(Some(name)), many },
+            (Choice::Free, Some(schema)) if !tools.is_empty() => Form::JsonOrCalls { schema, tools: &tools, many },
+            (_, Some(schema)) => Form::Json(schema),
+            _ if tools.is_empty() => Form::Free,
+            (Choice::Free, _) => Form::Text { tools: &tools, calls: Calls::May, many },
+            (Choice::None, _) => Form::Text { tools: &tools, calls: Calls::Never, many },
+        };
+        // only what is free to say anything may spell out the end of a turn
+        if shape != Shape::Text && matches!(form, Form::Free | Form::Text { calls: Calls::May | Calls::Never, .. }) {
+            stops.extend(TURN_ENDS.map(Into::into));
+        }
+        let guide = if budget.is_none() && matches!(form, Form::Free) {
+            None
+        } else {
+            let dialect = self.template.as_ref().map_or(Dialect::Qwen, Template::dialect);
+            let after = if shape == Shape::Text { "" } else { &prompt };
+            let guide = Guide::new(dialect, after, think, budget, form);
+            Some(guide.map_err(|e| invalid(format!("The schema cannot be followed: {e}."), "response_format"))?)
         };
         Ok(Ask {
             shape,
@@ -423,6 +448,7 @@ impl Server {
                 None => None,
                 Some(v) => Some(v.as_i64().map(|v| v as u64).or(v.as_u64()).ok_or_else(|| invalid("`seed` must be an integer.", "seed"))?),
             },
+            guide,
             stops,
             stream: flag(get("stream"), "stream")?,
             think,
@@ -430,19 +456,21 @@ impl Server {
         })
     }
 
-    fn prompt(&self, raw: Option<&Json>, tools: &[Json], choice: &Choice, think: bool) -> Answer<String> {
+    fn prompt(&self, raw: Option<&Json>, tools: &[Json], schema: Option<&Json>, think: bool) -> Answer<String> {
         let mut messages = messages(raw)?;
-        let offered: Vec<Json> = match choice {
-            Choice::None => Vec::new(),
-            Choice::Free | Choice::Must => tools.to_vec(),
-            Choice::Only(name) => tools.iter().filter(|t| t["function"]["name"] == name.as_str()).cloned().collect(),
-        };
-        if matches!(choice, Choice::Must | Choice::Only(_)) {
+        if let Some(schema) = schema {
+            // it could write nothing else, but it does better if it knows
+            let when = if tools.is_empty() { "Answer" } else { "Unless you call a function, answer" };
+            let how = if *schema == any_object() {
+                format!("{when} with a JSON object, and nothing else.")
+            } else {
+                format!("{when} with JSON that follows this schema, and nothing else:\n{}", python_json(schema))
+            };
             if messages[0]["role"] == "system" {
                 let system = messages[0]["content"].as_str().unwrap_or_default();
-                messages[0]["content"] = format!("{system}\n\n{MUST_CALL}").into();
+                messages[0]["content"] = format!("{system}\n\n{how}").into();
             } else {
-                messages.insert(0, json!({"role": "system", "content": MUST_CALL}));
+                messages.insert(0, json!({"role": "system", "content": how}));
             }
         }
         let last = &messages[messages.len() - 1];
@@ -452,8 +480,8 @@ impl Server {
             && last["content"].as_str().is_some_and(|c| !c.trim().is_empty());
         let template =
             self.template.as_ref().ok_or_else(|| invalid("This model has no chat template: use /v1/completions.", "messages"))?;
-        let offered = (!offered.is_empty()).then(|| Json::Array(offered));
-        template.render(&messages, offered.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))
+        let tools = (!tools.is_empty()).then(|| Json::Array(tools.to_vec()));
+        template.render(&messages, tools.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))
     }
 
     fn generate(&self, http: &mut Http, ask: &Ask) -> Answer<()> {
@@ -487,7 +515,8 @@ impl Server {
             block: None,
             blocks: 0,
         };
-        let request = Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, sampling: ask.sampling, seed: ask.seed };
+        let request =
+            Request { prompt: &ask.prompt, max_tokens: ask.max_tokens, sampling: ask.sampling, seed: ask.seed, guide: ask.guide.as_ref() };
         match engine.answer(&request, &mut live) {
             Ok(r) if r.control == Some(Control::Cancel) => Ok(()),
             // the client is not there to be told
@@ -897,6 +926,22 @@ fn tools(body: &Map<String, Json>) -> Answer<Vec<Json>> {
     Ok(whole.collect())
 }
 
+fn any_object() -> Json {
+    json!({"type": "object"})
+}
+
+/// The schema of a `response_format`, or None if any text will do.
+fn schema(format: &Json) -> Answer<Option<Json>> {
+    // OpenAI's place for it, and that of others
+    let schema = format["json_schema"].get("schema").or_else(|| format.get("schema")).filter(|s| !s.is_null());
+    match format["type"].as_str() {
+        Some("text") => Ok(None),
+        Some("json_object" | "json_schema") if schema.is_none_or(Json::is_object) => Ok(Some(schema.cloned().unwrap_or_else(any_object))),
+        Some("json_object" | "json_schema") => Err(invalid("A `schema` must be an object.", "response_format")),
+        _ => Err(invalid("`response_format.type` must be text, json_object or json_schema.", "response_format")),
+    }
+}
+
 #[derive(PartialEq)]
 enum Choice {
     Free,
@@ -991,14 +1036,23 @@ fn from_anthropic(mut body: Map<String, Json>) -> Answer<Map<String, Json>> {
             Some("tool") => json!({"type": "function", "function": {"name": c["name"]}}),
             _ => return Err(invalid("`tool_choice.type` must be auto, any, none or tool.", "tool_choice.type")),
         };
+        if c["disable_parallel_tool_use"] == true {
+            body.insert("parallel_tool_calls".into(), false.into());
+        }
         body.insert("tool_choice".into(), choice);
+    }
+    if let Some(format) = body.get("output_config").and_then(|c| c.get("format")).filter(|f| !f.is_null()).cloned() {
+        body.insert("response_format".into(), format);
     }
     if let Some(t) = body.remove("thinking").filter(|t| !t.is_null()) {
         let think = match t["type"].as_str() {
-            Some("enabled" | "adaptive") => true,
+            Some("enabled" | "adaptive" | "between_tools") => true,
             Some("disabled") => false,
-            _ => return Err(invalid("`thinking.type` must be enabled, disabled or adaptive.", "thinking.type")),
+            _ => return Err(invalid("`thinking.type` must be enabled, disabled, adaptive or between_tools.", "thinking.type")),
         };
+        if let Some(n) = t.get("budget_tokens").filter(|n| !n.is_null()) {
+            body.insert("reasoning_budget".into(), n.clone());
+        }
         body.insert("enable_thinking".into(), think.into());
     }
     if let Some(stop) = body.remove("stop_sequences") {

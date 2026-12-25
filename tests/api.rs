@@ -182,6 +182,11 @@ fn bad_requests_say_what_is_wrong() {
         (json!({"tool_choice": "required"}), "tool_choice"),
         (json!({"tools": [tool], "tool_choice": {"function": {"name": "g"}}}), "tool_choice"),
         (json!({"response_format": {"type": "xml"}}), "response_format"),
+        (json!({"response_format": {"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/none"}}}}), "response_format"),
+        (json!({"response_format": {"type": "json_schema", "json_schema": {"schema": 5}}}), "response_format"),
+        (json!({"parallel_tool_calls": "no"}), "parallel_tool_calls"),
+        (json!({"reasoning_budget": "a lot"}), "reasoning_budget"),
+        (json!({"thinking_budget": -2}), "thinking_budget"),
         (json!({"messages": [{"role": "user", "content": "long ".repeat(200)}]}), "messages"),
     ] {
         let mut b = json!({"messages": hello()});
@@ -415,8 +420,10 @@ fn conversations_reach_the_template() {
         b["tool_choice"] = choice;
         count("/v1/chat/completions", b)["usage"]["prompt_tokens"].as_u64().unwrap()
     };
-    assert!(with("none".into()) < o && with("required".into()) > o && with("auto".into()) == o);
-    assert_eq!(with("required".into()), with(json!({"type": "function", "function": {"name": "f"}})));
+    // what is asked of the calls does not change what the model reads, which it has read by then
+    for choice in [json!("none"), json!("auto"), json!("required"), json!({"type": "function", "function": {"name": "f"}})] {
+        assert_eq!(with(choice.clone()), o, "{choice}");
+    }
 }
 
 /// The tiny model repeats itself: a template that opens the thoughts makes all it says one.
@@ -586,4 +593,144 @@ fn what_else_anthropic_clients_send() {
     let (s, e) = count(json!({"messages": hello(), "tools": [{"type": "web_search_20260101", "name": "web_search"}]}));
     assert!(s == 400 && e["error"]["message"].as_str().unwrap().contains("web_search"), "{e}");
     assert_eq!(count(json!({"messages": hello(), "tools": [{"type": "custom", "name": "f", "input_schema": {"type": "object"}}]})).0, 200);
+}
+
+/// The tiny model says anything at all: what it is made to write is what was asked for.
+#[test]
+fn json_that_follows_a_schema() {
+    let to = start("api-json", 4096, settings());
+    let schema = json!({"type": "object", "required": ["ok", "n", "kind"], "properties": {"ok": {"type": "boolean"}, "n": {"type": "integer"},
+        "kind": {"enum": ["a", "b"]}, "tags": {"type": "array", "items": {"type": "string", "maxLength": 3}, "maxItems": 2}}});
+    let good = |text: &str| {
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert!(v["ok"].is_boolean() && v["n"].is_i64() && ["a", "b"].contains(&v["kind"].as_str().unwrap()), "{text}");
+    };
+    let ask = |seed: i32, more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 900, "temperature": 2, "top_p": 1, "seed": seed});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    let format = json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "strict": true, "schema": schema}}});
+    for seed in 0..12 {
+        let c = post(to, "/v1/chat/completions", ask(seed, format.clone())).1["choices"][0].clone();
+        assert_eq!(c["finish_reason"], "stop", "{c}");
+        good(c["message"]["content"].as_str().unwrap());
+        let a = post(to, "/v1/messages", ask(seed, json!({"output_config": {"format": {"type": "json_schema", "schema": schema}}}))).1;
+        assert_eq!((&a["content"][0]["text"], &a["stop_reason"]), (&c["message"]["content"], &json!("end_turn")));
+        // at temperature 0 too, where it would say the same few things for ever
+        let events = stream(to, "/v1/chat/completions", {
+            let mut b = ask(seed, format.clone());
+            b["temperature"] = 0.into();
+            b["frequency_penalty"] = 1.into();
+            b
+        });
+        good(&events.iter().filter_map(|e| e.1["choices"][0]["delta"]["content"].as_str()).collect::<String>());
+        // any object, which is as long as it wants: it is one if it ends
+        let c = post(to, "/v1/chat/completions", ask(seed, json!({"response_format": {"type": "json_object"}}))).1["choices"][0].clone();
+        let text = c["message"]["content"].as_str().unwrap();
+        assert!(
+            text.starts_with('{') && (c["finish_reason"] == "length" || serde_json::from_str::<Value>(text).unwrap().is_object()),
+            "{text}"
+        );
+    }
+    // the model is told, or it would find itself writing what it does not mean
+    let read = |more: Value| post(to, "/v1/chat/completions", ask(1, more)).1["usage"]["prompt_tokens"].as_u64().unwrap();
+    let (none, any, all) = (read(json!({})), read(json!({"response_format": {"type": "json_object"}})), read(format));
+    assert!(none < any && any < all);
+    assert_eq!(read(json!({"response_format": {"type": "text"}})), none);
+}
+
+#[test]
+fn calls_that_can_be_made() {
+    let to = start("api-calls", 4096, settings());
+    let tools = json!([
+        {"type": "function", "function": {"name": "light", "parameters": {"type": "object", "required": ["on"], "properties": {"on": {"type": "boolean"}, "level": {"type": "integer"}}}}},
+        {"type": "function", "function": {"name": "now", "parameters": {"type": "object", "properties": {}}}}]);
+    let ask = |seed: i32, choice: Value, more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 1200, "temperature": 2, "top_p": 1, "seed": seed, "tools": tools, "tool_choice": choice});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, a) = post(to, "/v1/chat/completions", b);
+        assert_eq!(s, 200, "{a}");
+        a["choices"][0].clone()
+    };
+    let one = json!({"parallel_tool_calls": false});
+    let mut names = std::collections::HashSet::new();
+    for seed in 0..20 {
+        let c = ask(seed, "required".into(), one.clone());
+        let calls = c["message"]["tool_calls"].as_array().unwrap_or_else(|| panic!("{c}"));
+        assert_eq!((calls.len(), &c["finish_reason"], &c["message"]["content"]), (1, &json!("tool_calls"), &Value::Null));
+        let f = &calls[0]["function"];
+        let arguments: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+        assert!(f["name"] == "now" && arguments == json!({}) || f["name"] == "light" && arguments["on"].is_boolean(), "{f}");
+        names.insert(f["name"].as_str().unwrap().to_string());
+        // the one it is told to
+        let c = ask(seed, json!({"type": "function", "function": {"name": "light"}}), one.clone());
+        assert_eq!(c["message"]["tool_calls"][0]["function"]["name"], "light");
+        // none, whatever it says
+        let c = ask(seed, "none".into(), json!({"max_tokens": 60}));
+        assert!(c["message"].get("tool_calls").is_none() && !c["message"]["content"].as_str().unwrap().contains("<tool_call>"));
+    }
+    assert_eq!(names.len(), 2);
+    let anthropic = json!({"messages": hello(), "max_tokens": 1200, "temperature": 2, "top_p": 1, "seed": 4,
+        "tools": [{"name": "light", "input_schema": tools[0]["function"]["parameters"]}], "tool_choice": {"type": "any", "disable_parallel_tool_use": true}});
+    let a = post(to, "/v1/messages", anthropic).1;
+    assert_eq!(
+        (a["content"].as_array().unwrap().len(), &a["stop_reason"], &a["content"][0]["name"]),
+        (1, &json!("tool_use"), &json!("light"))
+    );
+    assert!(a["content"][0]["input"]["on"].is_boolean());
+    // a call, or what the answer has to be
+    for seed in 0..6 {
+        let c = ask(
+            seed,
+            "auto".into(),
+            json!({"parallel_tool_calls": false, "response_format": {"type": "json_schema", "json_schema": {"schema": {"enum": [{"done": true}]}}}}),
+        );
+        assert!(c["message"]["tool_calls"].is_array() || c["message"]["content"] == "{\"done\": true}", "{c}");
+    }
+}
+
+/// How the thoughts end is up to the model, up to what it is given.
+#[test]
+fn thoughts_with_a_limit() {
+    let template = "{{ messages[0].content }}{% if enable_thinking %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}";
+    let to = start_with("api-budget", 600, settings(), template);
+    let ask = |more: Value| {
+        let mut b = json!({"messages": hello(), "max_tokens": 60, "temperature": 0});
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (s, a) = post(to, "/v1/chat/completions", b);
+        assert_eq!(s, 200, "{a}");
+        let m = a["choices"][0]["message"].clone();
+        let text = |k: &str| m[k].as_str().unwrap_or_default().to_string();
+        (text("reasoning_content"), text("content"), a["usage"].clone())
+    };
+    let free = ask(json!({"enable_thinking": true}));
+    assert!(free.0.len() > 40 && free.1.is_empty(), "{free:?}");
+    assert_eq!(ask(json!({"enable_thinking": true, "reasoning_budget": -1})), ask(json!({"enable_thinking": true})));
+    // to say how long is to ask for it
+    for more in [json!({"reasoning_budget": 5}), json!({"thinking_budget": 5, "enable_thinking": true})] {
+        let (thoughts, text, usage) = ask(more);
+        assert!(
+            free.0.starts_with(thoughts.trim_end()) && thoughts.len() < free.0.len() / 2 && !text.trim().is_empty(),
+            "{thoughts:?} {text:?}"
+        );
+        assert_eq!(usage["completion_tokens"], 60);
+    }
+    for more in
+        [json!({"reasoning_budget": 0, "enable_thinking": true}), json!({"reasoning_budget": 5, "enable_thinking": false}), json!({})]
+    {
+        let (thoughts, text, _) = ask(more);
+        assert!(thoughts.is_empty() && !text.is_empty());
+    }
+    let a = post(
+        to,
+        "/v1/messages",
+        json!({"messages": hello(), "max_tokens": 60, "temperature": 0, "thinking": {"type": "enabled", "budget_tokens": 5}}),
+    )
+    .1;
+    assert_eq!((&a["content"][0]["type"], &a["content"][1]["type"]), (&json!("thinking"), &json!("text")), "{a}");
+    // and what follows them is held to its form as well
+    let (thoughts, text, _) =
+        ask(json!({"reasoning_budget": 5, "response_format": {"type": "json_schema", "json_schema": {"schema": {"enum": ["yes"]}}}}));
+    assert_eq!((thoughts.is_empty(), text.as_str()), (false, "\"yes\""));
 }

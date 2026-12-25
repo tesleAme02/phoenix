@@ -1,11 +1,13 @@
 //! Writes the answer to one prompt at a time, and keeps the last conversation for its next turn.
 
 use crate::draft::Draft;
+use crate::guide::Guide;
 use crate::model::Model;
 use crate::sample::{Sampler, Sampling};
 use crate::text::Text;
 use crate::{Error, Result};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,8 @@ pub struct Request<'a> {
     pub sampling: Sampling,
     /// The same one gives the same answer.
     pub seed: Option<u64>,
+    /// What the answer has to be, if not anything.
+    pub guide: Option<&'a Guide>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +78,8 @@ pub struct Report {
 
 /// Tokens at the end of a prompt that the next one may write otherwise.
 const TAIL: usize = 16;
+/// Tokens to try before looking at them all: what the model wants most almost always fits.
+const TRIES: usize = 8;
 
 pub struct Engine {
     pub model: Model,
@@ -107,6 +113,23 @@ fn step(model: &mut Model, ids: &[u32], pos: usize, each: bool, sink: &mut dyn S
         Some(scores) => Step::Scores(scores),
         None => Step::Stopped(control.unwrap_or(Control::Cancel)),
     })
+}
+
+/// The next token, out of those that `guide` allows: a pick that does not fit is put aside, and the
+/// rest are as likely as they were. None if nothing fits.
+fn pick(sampler: &mut Sampler, scores: &mut [f32], s: &Sampling, guide: Option<&Guide>, text: &Text) -> Option<u32> {
+    let Some(guide) = guide.filter(|g| !g.is_free()) else { return Some(sampler.pick(scores, s)) };
+    let fits = |id: u32| if text.stops().contains(&id) { guide.may_end() } else { !text.is_special(id) && guide.allows(text.piece(id)) };
+    for _ in 0..TRIES {
+        let id = sampler.pick(scores, s);
+        if fits(id) {
+            return Some(id);
+        }
+        scores[id as usize] = f32::NEG_INFINITY;
+    }
+    scores.par_iter_mut().enumerate().filter(|(id, _)| !fits(*id as u32)).for_each(|(_, x)| *x = f32::NEG_INFINITY);
+    let id = sampler.pick(scores, s);
+    (scores[id as usize] != f32::NEG_INFINITY).then_some(id)
 }
 
 impl Engine {
@@ -162,20 +185,37 @@ impl Engine {
         let mut failed = None;
         // how many times each token was written
         let mut written: HashMap<u32, f32> = HashMap::new();
+        let mut guide = r.guide.cloned();
+        // what the guide says to write, whatever the model would
+        let mut due = VecDeque::new();
         while control.is_none() {
             let scores_now = &mut scores[draft.row() * vocab..][..vocab];
             for (&id, times) in &written {
                 scores_now[id as usize] -= r.sampling.presence + r.sampling.frequency * times;
             }
-            let next = sampler.pick(scores_now, &r.sampling);
-            if self.text.stops().contains(&next) {
-                break;
+            if let Some(text) = guide.as_ref().filter(|_| due.is_empty()).and_then(Guide::due) {
+                match self.text.encode(text) {
+                    Ok(ids) => due.extend(ids),
+                    Err(e) => {
+                        failed = Some(Failure::Engine(e));
+                        break;
+                    }
+                }
             }
-            if let Err(e) = sink.piece(self.text.piece(next)) {
+            let next = due.pop_front().or_else(|| pick(sampler, scores_now, &r.sampling, guide.as_ref(), &self.text));
+            let Some(next) = next.filter(|id| !self.text.stops().contains(id)) else { break };
+            let piece = self.text.piece(next);
+            if let Err(e) = sink.piece(piece) {
                 failed = Some(Failure::Sink(e));
                 break;
             }
             made += 1;
+            if let Some(g) = &mut guide {
+                g.feed(piece);
+                if g.over() {
+                    break;
+                }
+            }
             if (r.sampling.presence, r.sampling.frequency) != (0.0, 0.0) {
                 *written.entry(next).or_default() += 1.0;
             }

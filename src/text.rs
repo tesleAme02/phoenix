@@ -2,6 +2,7 @@
 
 use crate::{Error, Result};
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -10,6 +11,8 @@ pub struct Text {
     /// Each token's bytes: a character may be split between two tokens, so they are not strings.
     pieces: Vec<Vec<u8>>,
     stops: Vec<u32>,
+    /// Those that are not text, but say things about it.
+    special: HashSet<u32>,
     /// What a prompt starts with, if the model wants it, as Gemma does.
     bos: Option<u32>,
 }
@@ -46,6 +49,7 @@ impl Text {
         };
         let last = tokenizer.get_vocab(true).into_values().max().unwrap_or(0);
         let pieces = (0..=last).map(piece).collect();
+        let special = added.iter().filter(|t| t.1.special).map(|t| *t.0).collect();
 
         let path = dir.join("generation_config.json");
         let config: serde_json::Value =
@@ -59,7 +63,7 @@ impl Text {
         let config: serde_json::Value =
             std::fs::read(dir.join("tokenizer_config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let bos = config["bos_token"].as_str().filter(|_| config["add_bos_token"] == true).and_then(|t| tokenizer.token_to_id(t));
-        Ok(Text { tokenizer, pieces, stops, bos })
+        Ok(Text { tokenizer, pieces, stops, special, bos })
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -80,6 +84,9 @@ impl Text {
     }
     pub fn stops(&self) -> &[u32] {
         &self.stops
+    }
+    pub fn is_special(&self, id: u32) -> bool {
+        self.special.contains(&id)
     }
 }
 

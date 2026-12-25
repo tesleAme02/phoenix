@@ -85,44 +85,50 @@ const GEMMA_THINK: [&str; 2] = ["<|channel>thought", "<channel|>"];
 /// How a family writes its thoughts and its calls to tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Dialect {
-    /// Between `<think>` and `</think>`, and `<tool_call>`: Qwen's.
+    /// Between `<think>` and `</think>`, and in `<tool_call>` with `<function=NAME>` and
+    /// `<parameter=KEY>`: that of Qwen3-Coder and of Qwen from 3.5 on.
     #[default]
     Qwen,
+    /// The same thoughts, and calls that are JSON in `<tool_call>`: Qwen3's.
+    QwenJson,
     /// In `<|channel>thought` up to `<channel|>`, and `<|tool_call>call:NAME{...}<tool_call|>`:
     /// Gemma 4's.
     Gemma,
 }
 
 impl Dialect {
-    /// Gemma's if the chat template writes calls as Gemma 4 does, which is how llama.cpp tells.
+    /// By how the chat template writes calls, which is how llama.cpp tells.
     pub fn of(template: &str) -> Dialect {
-        if template.contains("<|tool_call>call:") { Dialect::Gemma } else { Dialect::Qwen }
-    }
-    fn open(self) -> &'static str {
-        match self {
-            Dialect::Qwen => THINK[0],
-            Dialect::Gemma => GEMMA_THINK[0],
+        match () {
+            _ if template.contains("<|tool_call>call:") => Dialect::Gemma,
+            _ if template.contains("<function=") => Dialect::Qwen,
+            _ => Dialect::QwenJson,
         }
+    }
+    pub(crate) fn opens(self) -> &'static str {
+        if self == Dialect::Gemma { GEMMA_THINK[0] } else { THINK[0] }
     }
     /// What ends the thoughts. Gemma may call a tool without closing them: the call stays.
-    fn closes(self) -> &'static [&'static str] {
-        match self {
-            Dialect::Qwen => &THINK[1..],
-            Dialect::Gemma => &[GEMMA_THINK[1], GEMMA_CALL[0]],
-        }
+    pub(crate) fn closes(self) -> &'static [&'static str] {
+        if self == Dialect::Gemma { &[GEMMA_THINK[1], GEMMA_CALL[0]] } else { &THINK[1..] }
+    }
+    /// What to write for thoughts to end, as the model does.
+    pub(crate) fn stops_thinking(self) -> &'static str {
+        if self == Dialect::Gemma { GEMMA_THINK[1] } else { "\n</think>\n\n" }
+    }
+    /// What a call starts with.
+    pub(crate) fn call(self) -> &'static str {
+        self.marks()[0]
     }
     /// Where a call may start.
     fn marks(self) -> &'static [&'static str] {
-        match self {
-            Dialect::Qwen => &MARKS,
-            Dialect::Gemma => &GEMMA_CALL[..1],
-        }
+        if self == Dialect::Gemma { &GEMMA_CALL[..1] } else { &MARKS }
     }
 }
 
 /// Takes apart what the model thinks aloud, between `<think>` and `</think>` or as its dialect
 /// marks it, and its answer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Thinking {
     dialect: Dialect,
     inside: bool,
@@ -136,9 +142,13 @@ pub struct Thinking {
 impl Thinking {
     /// For the answer to `prompt`, which may open the thoughts itself.
     pub fn after(prompt: &str, dialect: Dialect) -> Thinking {
-        let inside = prompt.trim_end().ends_with(dialect.open());
+        let inside = prompt.trim_end().ends_with(dialect.opens());
         // Gemma's thoughts start on the line after the channel's name
         Thinking { dialect, inside, leaving: inside && dialect == Dialect::Gemma, ..Default::default() }
+    }
+    /// What comes is a thought.
+    pub fn inside(&self) -> bool {
+        self.inside
     }
     /// The new thoughts, and the new text.
     pub fn feed(&mut self, text: &str) -> (String, String) {
@@ -152,7 +162,7 @@ impl Thinking {
             }
             // Gemma's open anywhere, and a stray end is dropped, as llama.cpp's parser does; Qwen's
             // thoughts only open at the start
-            let (open, gemma) = ([self.dialect.open()], self.dialect == Dialect::Gemma);
+            let (open, gemma) = ([self.dialect.opens()], self.dialect == Dialect::Gemma);
             let marks = match (self.inside, gemma) {
                 (true, _) => self.dialect.closes(),
                 (false, true) => &GEMMA_THINK[..],
@@ -233,8 +243,8 @@ impl ToolText {
     /// The text not shown yet, without the calls, and the calls.
     pub fn finish(self, tools: &[Json]) -> (String, Vec<Call>) {
         let (text, calls) = match self.dialect {
-            Dialect::Qwen => calls(&self.all, tools),
             Dialect::Gemma => gemma_calls(&self.all, tools),
+            _ => calls(&self.all, tools),
         };
         (text[self.shown.min(text.len())..].to_string(), calls)
     }
@@ -245,83 +255,73 @@ impl ToolText {
 /// as Qwen3: the text without them, and the calls. What is not a call to one of
 /// `tools` stays in the text; no tools, and any name will do.
 pub fn calls(reply: &str, tools: &[Json]) -> (String, Vec<Call>) {
-    let mut found = blocks(reply, true);
-    // some quantized models leave the outer mark out; then nothing else may be there, or an
-    // example in the text would be taken for a call
-    let bare = found.is_empty() && !tools.is_empty() && !reply.contains(MARKS[0]);
-    if bare {
-        found = blocks(reply, false);
-        let mut rest = 0;
-        for b in &found {
-            if !reply[rest..b.start].trim().is_empty() {
-                return (reply.into(), Vec::new());
-            }
-            rest = b.end;
-        }
-        if !reply[rest..].trim().is_empty() {
-            return (reply.into(), Vec::new());
-        }
-    }
-    let (mut text, mut calls, mut end) = (String::new(), Vec::new(), 0);
-    for b in found {
-        match if b.body.starts_with('{') && b.name.is_empty() { json_call(b.body, tools) } else { call(b.name.trim(), b.body, tools) } {
-            Ok(c) => {
-                calls.push(c);
-                text.push_str(&reply[end..b.start]);
-                end = b.end;
+    // some quantized models leave the outer mark out; then nothing else may be there, or an example
+    // in the text would be taken for a call
+    let bare = !tools.is_empty() && !reply.contains(MARKS[0]);
+    let mark = if bare { MARKS[1] } else { MARKS[0] };
+    let (mut text, mut calls, mut end, mut from) = (String::new(), Vec::new(), 0, 0);
+    while let Some(start) = reply[from..].find(mark).map(|i| from + i) {
+        let read = |b: Option<Block>| match b {
+            None => Err("it does not end".into()),
+            Some(b) if b.name.is_empty() => Ok((b.len, json_call(b.body, tools)?)),
+            Some(b) => Ok((b.len, call(b.name.trim(), b.body, tools)?)),
+        };
+        // what is said in a call may have the text of its end. But one that lost its own would take
+        // the next call for its words, so it has to be a good one, which only the tools can tell
+        let short = block(&reply[start..], !bare, false);
+        let (len, name) = short.as_ref().map_or((mark.len(), ""), |b| (b.len, b.name));
+        let whole = block(&reply[start..], !bare, true).filter(|_| !tools.is_empty());
+        match read(whole).or_else(|_: String| read(short)) {
+            Ok((len, call)) => {
+                calls.push(call);
+                text.push_str(&reply[end..start]);
+                (end, from) = (start + len, start + len);
             }
             Err(why) => {
-                eprintln!("phoenix: a call to {:?} is left in the text: {why}", b.name);
-                if bare {
-                    return (reply.into(), Vec::new());
-                }
+                eprintln!("phoenix: a call to {name:?} is left in the text: {why}");
+                from = start + len;
             }
         }
     }
     text.push_str(&reply[end..]);
-    (text, calls)
+    if bare && !text.trim().is_empty() { (reply.into(), Vec::new()) } else { (text, calls) }
 }
 
 struct Block<'a> {
-    start: usize,
-    end: usize,
+    len: usize,
+    /// Empty if the call is JSON.
     name: &'a str,
     body: &'a str,
 }
 
-fn blocks(reply: &str, wrapped: bool) -> Vec<Block<'_>> {
-    let mark = if wrapped { MARKS[0] } else { MARKS[1] };
-    let (mut found, mut from) = (Vec::new(), 0);
-    while let Some(start) = reply[from..].find(mark).map(|i| from + i) {
-        match block(&reply[start..], wrapped) {
-            Some((len, name, body)) => {
-                found.push(Block { start, end: start + len, name, body });
-                from = start + len;
-            }
-            None => from = start + mark.len(),
-        }
-    }
-    found
-}
-
-/// The block that `text` starts with: its length, name and body.
-fn block(text: &str, wrapped: bool) -> Option<(usize, &str, &str)> {
+/// The call that `text` starts with, up to the first end there is, or to the one after all that it
+/// says.
+fn block(text: &str, wrapped: bool, whole: bool) -> Option<Block<'_>> {
     let inner = if wrapped { text.strip_prefix(MARKS[0])?.trim_start() } else { text };
     if wrapped && inner.starts_with('{') {
+        let mut json = serde_json::Deserializer::from_str(inner).into_iter::<Json>();
+        let from = if whole { json.next().map_or(0, |_| json.byte_offset()) } else { 0 };
         let end = "</tool_call>";
-        let at = inner.find(end)?;
-        return Some((text.len() - inner.len() + at + end.len(), "", &inner[..at]));
+        let at = from + inner[from..].find(end)?;
+        return Some(Block { len: text.len() - inner.len() + at + end.len(), name: "", body: &inner[..at] });
     }
     let inner = inner.strip_prefix(MARKS[1])?;
     let (name, body) = inner.split_at(inner.find(['>', '\n'])?);
     let body = body.strip_prefix('>').filter(|_| !name.is_empty())?.trim_start();
-    for (at, close) in body.match_indices("</function>") {
-        let mut rest = &body[at + close.len()..];
-        if wrapped {
-            let Some(r) = rest.trim_start().strip_prefix("</tool_call>") else { continue };
-            rest = r;
+    let mut left = body;
+    while let Some(p) = parameter(left.trim_start()).filter(|_| whole) {
+        left = p.2;
+    }
+    let from = body.len() - left.len();
+    for (at, close) in left.match_indices("</function>") {
+        let mut rest = &left[at + close.len()..];
+        match rest.trim_start().strip_prefix("</tool_call>") {
+            Some(r) => rest = r,
+            None if wrapped => continue,
+            // those that leave the outer mark out may write its end
+            None => {}
         }
-        return Some((text.len() - rest.len(), name, &body[..at]));
+        return Some(Block { len: text.len() - rest.len(), name, body: &body[..from + at] });
     }
     None
 }
@@ -433,7 +433,7 @@ struct Dsl<'a> {
     depth: usize,
 }
 
-const QUOTE: &str = "<|\"|>";
+pub(crate) const QUOTE: &str = "<|\"|>";
 
 impl Dsl<'_> {
     fn rest(&self) -> &str {

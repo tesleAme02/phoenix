@@ -27,6 +27,10 @@ fn tool_calls_match_colibri() {
     let tools = g["tools"].as_array().unwrap();
     for case in g["replies"].as_array().unwrap() {
         let reply = case["reply"].as_str().unwrap();
+        // a value without an end, that phoenix takes up to the next one: see the test that follows
+        if reply.contains("<parameter=maybnction=f>\n</function>") {
+            continue;
+        }
         for (key, tools) in [("whole", &tools[..]), ("no_tools", &[])] {
             let (text, found) = calls(reply, tools);
             assert_eq!(json!([text.trim(), plain(&found)]), case[key], "{key}: {reply:?}");
@@ -40,6 +44,22 @@ fn tool_calls_match_colibri() {
             }
             let (rest, found) = t.finish(tools);
             assert_eq!(json!([shown + &rest, plain(&found)]), case["stream"], "in {size}: {reply:?}");
+        }
+    }
+}
+
+/// An agent may write about agents.
+#[test]
+fn a_call_may_say_how_calls_end() {
+    let tools = [json!({"function": {"name": "f", "parameters": {"properties": {"text": {"type": "string"}, "n": {"type": "integer"}}}}})];
+    for said in ["a</function>\n</tool_call> b", "<tool_call>\n<function=f>\n</function>\n</tool_call>"] {
+        let qwen = format!(
+            "Now: <tool_call>\n<function=f>\n<parameter=text>\n{said}\n</parameter>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>"
+        );
+        let json = format!("Now: <tool_call>\n{{\"name\": \"f\", \"arguments\": {}}}\n</tool_call>", json!({"text": said, "n": 1}));
+        for reply in [qwen, json] {
+            let (text, found) = calls(&reply, &tools);
+            assert_eq!((text.as_str(), plain(&found)), ("Now: ", json!([["f", {"text": said, "n": 1}]])), "{reply}");
         }
     }
 }

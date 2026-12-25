@@ -129,7 +129,7 @@ impl<W: Write + Send> Sink for Frames<'_, W> {
 fn answer<W: Write + Send>(engine: &mut Engine, s: &Submit, wire: &mut Wire<W>) -> Result<()> {
     let id = &s.id;
     let sampling = Sampling { temperature: s.temperature, top_p: s.top_p, ..Default::default() };
-    let request = Request { prompt: &s.prompt, max_tokens: s.max_tokens, sampling, seed: None };
+    let request = Request { prompt: &s.prompt, max_tokens: s.max_tokens, sampling, seed: None, guide: None };
     let r = match engine.answer(&request, &mut Frames { wire, id }) {
         Ok(r) => r,
         Err(Failure::Sink(e)) => return Err(e),

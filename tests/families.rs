@@ -158,7 +158,8 @@ fn conversations_leave_nothing_behind() {
         let new = || Engine::new(load(&dir, 32), Text::load(&dir.0).unwrap().into());
         let ask = |e: &mut Engine, prompt: &str, patience| {
             let mut page = Page { patience, ..Default::default() };
-            let r = e.answer(&Request { prompt, max_tokens: 20, sampling: Sampling::default(), seed: None }, &mut page).unwrap();
+            let r =
+                e.answer(&Request { prompt, max_tokens: 20, sampling: Sampling::default(), seed: None, guide: None }, &mut page).unwrap();
             (String::from_utf8_lossy(&page.text).into_owned(), r)
         };
         let mut e = new();
@@ -174,7 +175,7 @@ fn conversations_leave_nothing_behind() {
         }
         // what is known is not read again: 16 tokens of the prompt at most
         let mut page = Page::default();
-        e.answer(&Request { prompt: &first, max_tokens: 1, sampling: Sampling::default(), seed: None }, &mut page).unwrap();
+        e.answer(&Request { prompt: &first, max_tokens: 1, sampling: Sampling::default(), seed: None, guide: None }, &mut page).unwrap();
         assert!(page.steps <= 8, "{arch}: {} layers", page.steps);
     }
 }
