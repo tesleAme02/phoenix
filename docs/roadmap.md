@@ -110,7 +110,9 @@ Probado con las bibliotecas de OpenAI y de Anthropic para Python y con opencode,
 Qwen3.6 y Qwen3-Coder, en 3,2 a 3,5 GB, encontró un fallo en un programa, lo corrigió y lo ejecutó
 ([medidas](benchmark.md#an-agent-for-code)).
 **Siguiente:** leer más rápido los textos largos. Los 5000 tokens con que empieza un agente tardan de uno
-a tres minutos, y en Qwen3-Coder la mitad se va en la atención, que se puede acelerar sin cambiar un bit.
+a tres minutos, y en Qwen3-Coder la mitad se va en la atención. En un prototipo, agrupar varias filas sin
+cambiar un bit solo la acelera un 10-20 %; la unidad de matrices de Apple (Accelerate), de 2 a 4 veces,
+pero cambia los últimos decimales y obliga a repetir el examen.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
 necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 

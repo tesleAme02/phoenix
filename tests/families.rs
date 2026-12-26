@@ -349,7 +349,8 @@ fn to_keep_the_instructions_takes_no_longer() {
     for arch in ["qwen35moe", "qwen35"] {
         let start = words(200, 1) + "<|endoftext|>";
         let steps = |opening| {
-            let mut s = Shelved::new(arch, "parts", |_| 1 << 30);
+            // Windows does not remove the files that the first one still has open
+            let mut s = Shelved::new(arch, &format!("quick-{opening}"), |_| 1 << 30);
             let (prompt, mut page) = (start.clone() + &words(10, 2), Page::default());
             let sampling = Sampling::default();
             let request = Request { prompt: &prompt, opening, once: 0, max_tokens: 1, sampling, seed: None, guide: None };
