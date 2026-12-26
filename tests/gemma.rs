@@ -124,8 +124,8 @@ fn gemma_kept_window_goes_with_its_tokens() {
 /// gemma-4-E4B-it against llama.cpp b13660 (tests/families/gemma4.py text and gpu): given the tokens
 /// that llama.cpp wrote on the CPU after three requests, phoenix's likeliest is that of llama.cpp on
 /// the M1's GPU, which does not round the activations to int8, but where the GPU's two likeliest are
-/// within 0.05 of each other, and its probabilities of the 10 likeliest are within 0.0012 of the
-/// GPU's at half the steps, 0.017 at nine in ten and 0.042 at most (2026-12-24). llama.cpp's CPU,
+/// within 0.05 of each other, and its probabilities of the 10 likeliest are within 0.0009 of the
+/// GPU's at half the steps, 0.017 at nine in ten and 0.045 at most (2026-12-25). llama.cpp's CPU,
 /// which rounds them in blocks of 256, is further: it picks another than its GPU at 7 of the 600
 /// steps, near ties there that it widens up to 0.19, and its probabilities differ from the GPU's by
 /// 0.028 at nine in ten and 0.115 at most; phoenix's from the CPU's by about as much.

@@ -751,10 +751,179 @@ pub fn rope(head: &mut [f32], angles: &[(f32, f32)]) {
     }
 }
 
+/// A layer's attention for the last `n` positions of a conversation, each over the last `window`
+/// keys up to its own. `q` has a position's queries after another's, and in each those of a head of
+/// keys after another's; `k` and `v` have each head's keys and values, as `attend` takes them. A
+/// position gets the same bits whatever goes with it.
+pub fn attention(q: &[f32], k: &[Vec<&[f16]>], v: &[Vec<&[f16]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
+    let (heads, len, d) = (k.len(), k[0].len(), k[0][0].len());
+    let wide = q.len() / n / heads;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if n > 1 && d % accelerate::WIDTH == 0 && accelerate::serves() {
+        return accelerate::attention(q, k, v, scale, n, window);
+    }
+    // reading a prompt, the queries that share keys go together so that each key is loaded once for
+    // all of them; a token at a time, fours leave the threads more to share
+    let few = if n > 1 { wide } else { 4 * d };
+    let mut out = vec![0.0; q.len()];
+    out.par_chunks_exact_mut(wide).zip(q.par_chunks_exact(wide)).enumerate().for_each(|(i, (out, q))| {
+        let (h, see) = (i % heads, seen(len - n + i / heads + 1, window));
+        let (k, v) = (&k[h][see.clone()], &v[h][see]);
+        out.par_chunks_mut(few).zip(q.par_chunks(few)).for_each(|(out, q)| attend(out, q, k, v, d, scale));
+    });
+    out
+}
+
+/// The keys that a position sees, of the `end` up to its own: the last `window`.
+fn seen(end: usize, window: usize) -> std::ops::Range<usize> {
+    end.saturating_sub(window)..end
+}
+
+/// The matrix unit of Apple's processors, which only their library uses: over a long conversation, 2
+/// to 5 times as fast as NEON for many positions, and half as fast for one.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod accelerate {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// The library sums in order, as `super::attend` does, for keys of a multiple of `WIDTH`: of others
+    /// it makes a sum apart, and adds it to the one that is begun. And in products of 25,600 terms or
+    /// more, as those of so many queries by `PART` keys: zeros fill what is short of them.
+    pub const WIDTH: usize = 64;
+    const QUERIES: usize = 16;
+    const PART: usize = 64;
+
+    /// Keys that are floats at once, which stay in the caches.
+    const KEYS: usize = 256;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        // c = a . b + beta * c with alpha 1, each with the length of its rows: `rows` by `cols`, summed
+        // over `over`, and b as it is or transposed
+        fn cblas_sgemm(
+            order: i32,
+            a_is: i32,
+            b_is: i32,
+            rows: i32,
+            cols: i32,
+            over: i32,
+            alpha: f32,
+            a: *const f32,
+            a_row: i32,
+            b: *const f32,
+            b_row: i32,
+            beta: f32,
+            c: *mut f32,
+            c_row: i32,
+        );
+    }
+    const BY_ROWS: i32 = 101;
+    const AS_IT_IS: i32 = 111;
+    const TRANSPOSED: i32 = 112;
+
+    /// Keeps in this thread the products that it asks for, as the threads share the work already;
+    /// before macOS 15 the library cannot be told to.
+    fn alone() -> bool {
+        type Set = Option<unsafe extern "C" fn(u32) -> i32>;
+        static SET: OnceLock<Set> = OnceLock::new();
+        // SAFETY: `int BLASSetThreading(enum)`, where 1 is a single thread; a null is None
+        let set = SET.get_or_init(|| unsafe { std::mem::transmute(libc::dlsym(libc::RTLD_DEFAULT, c"BLASSetThreading".as_ptr())) });
+        set.is_some_and(|set| unsafe { set(1) } == 0)
+    }
+
+    /// Whether this Mac's library gives the bits of `super::attend`, as the M1's does: another
+    /// processor or system may sum in another order. Asked once, with small attentions.
+    pub fn serves() -> bool {
+        static SERVES: OnceLock<bool> = OnceLock::new();
+        *SERVES.get_or_init(|| {
+            alone()
+                && [(QUERIES, 1, WIDTH), (24, KEYS + 1, 128), (128, KEYS, 512)].into_iter().all(|(n, len, d)| {
+                    let values = |n: usize| (0..n * d).map(|i| (i * 7919 % 1009) as f32 / 504.5 - 1.0);
+                    let (q, x): (Vec<f32>, Vec<f16>) = (values(n).collect(), values(len).map(f16::from_f32).collect());
+                    let x: Vec<_> = x.chunks_exact(d).collect();
+                    let (mut ours, mut its) = (vec![0.0; n * d], vec![0.0; n * d]);
+                    super::attend(&mut ours, &q, &x, &x, d, 0.1);
+                    attend(&mut its, &q, &x, &x, 0.1, |_| 0..len);
+                    ours == its
+                })
+        })
+    }
+
+    /// `super::attention`, the positions in groups so that each key is loaded once for all of one.
+    pub fn attention(q: &[f32], k: &[Vec<&[f16]>], v: &[Vec<&[f16]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
+        let (heads, len, d) = (k.len(), k[0].len(), k[0][0].len());
+        let (row, wide, share) = (q.len() / n, q.len() / n / heads, q.len() / n / heads / d);
+        // of 128 queries, or less where the scores of all the threads would take more than 16 MB
+        let rows = (((4 << 20) / rayon::current_num_threads() / len).min(128) / share).max(1);
+        let mut out = vec![0.0; q.len()];
+        out.par_chunks_mut(rows * row).zip(q.par_chunks(rows * row)).enumerate().for_each(|(g, (out, q))| {
+            // the keys up to the group's first position and to its last
+            let first = len - n + g * rows + 1;
+            let last = first + q.len() / row - 1;
+            let from = seen(first, window).start;
+            let sees = |i: usize| {
+                let keys = seen((first + i / share).min(last), window);
+                keys.start - from..keys.end - from
+            };
+            let parts: Vec<_> = (0..heads)
+                .into_par_iter()
+                .map(|h| {
+                    let mut q: Vec<f32> = q.chunks_exact(wide).skip(h).step_by(heads).flatten().copied().collect();
+                    q.resize(q.len().max(QUERIES * d), 0.0);
+                    let mut out = vec![0.0; q.len()];
+                    attend(&mut out, &q, &k[h][from..last], &v[h][from..last], scale, sees);
+                    out
+                })
+                .collect();
+            for (h, part) in parts.iter().enumerate() {
+                out.chunks_exact_mut(wide).skip(h).step_by(heads).zip(part.chunks_exact(wide)).for_each(|(o, p)| o.copy_from_slice(p));
+            }
+        });
+        out
+    }
+
+    /// Adds to `out` what `super::attend` gives, each query over the keys that `sees` says.
+    fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], scale: f32, sees: impl Fn(usize) -> std::ops::Range<usize>) {
+        let (len, d) = (k.len(), k[0].len());
+        let (n, all) = (q.len() / d, len.next_multiple_of(PART));
+        assert!(n >= QUERIES && d % WIDTH == 0 && q.len() == n * d && out.len() == n * d && v.len() == len);
+        let mut scores = vec![0.0; n * all];
+        let mut floats = vec![0.0; KEYS.min(all) * d];
+        // `x` as floats, and how many rows they are with those of zeros
+        let mut load = |x: &[&[f16]]| {
+            let rows = x.len().next_multiple_of(PART);
+            x.iter().zip(floats.chunks_exact_mut(d)).for_each(|(x, f)| x.convert_to_f32_slice(f));
+            floats[x.len() * d..rows * d].fill(0.0);
+            (floats.as_ptr(), rows as i32)
+        };
+        alone();
+        let (queries, wide, row) = (n as i32, d as i32, all as i32);
+        for (i, k) in k.chunks(KEYS).enumerate() {
+            let ((k, keys), to) = (load(k), scores[i * KEYS..].as_mut_ptr());
+            // SAFETY: `n` rows of `d` by `keys` rows of `d`; the `keys` columns from the first of them
+            // are inside the `n` rows of `all` of the scores
+            unsafe { cblas_sgemm(BY_ROWS, AS_IT_IS, TRANSPOSED, queries, keys, wide, 1.0, q.as_ptr(), wide, k, wide, 0.0, to, row) };
+        }
+        for (i, s) in scores.chunks_exact_mut(all).enumerate() {
+            let see = sees(i);
+            s[..see.start].fill(0.0);
+            s[see.end..].fill(0.0);
+            s[see.clone()].iter_mut().for_each(|s| *s *= scale);
+            softmax(&mut s[see]);
+        }
+        for (i, v) in v.chunks(KEYS).enumerate() {
+            let ((v, values), of) = (load(v), scores[i * KEYS..].as_ptr());
+            // SAFETY: those columns of the scores by `values` rows of `d`; `out` is `n` rows of `d`
+            unsafe { cblas_sgemm(BY_ROWS, AS_IT_IS, AS_IT_IS, queries, wide, values, 1.0, of, row, v, wide, 1.0, out.as_mut_ptr(), wide) };
+        }
+    }
+}
+
 /// Attention of queries over the same keys: `out` = softmax(q . k * scale) . v. Queries and outputs
 /// are rows of `d`, a multiple of 4; the keys and values are a row of `d` halves each, wherever the
 /// conversation keeps them, and become floats as they are loaded. Each key and value is loaded once
-/// for every four queries or more.
+/// for every four queries or more. On ARM every score and output is one sum in order, with each
+/// product fused to it.
 pub fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], d: usize, scale: f32) {
     let len = k.len();
     assert!(d > 0 && d % 4 == 0 && q.len() % d == 0 && out.len() == q.len() && v.len() == len);
@@ -1948,29 +2117,26 @@ mod neon {
     pub fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
         let (len, groups) = (k.len(), q.len() / (4 * d));
         assert!(scores.len() == 4 * groups * len && q.len() == 4 * groups * d && d % 4 == 0 && k.iter().all(|k| k.len() == d));
-        // SAFETY: t + i < len, 4 * g + h < 4 * groups and j + 4 <= d, so every access is inside the
-        // slices checked above, each key's included.
-        unsafe {
-            let mut t = 0;
-            while t < len {
-                let n = (len - t).min(4);
-                // the four keys stay in the first-level cache for every four queries
-                for g in 0..groups {
-                    let q = &q[4 * g * d..][..4 * d];
-                    // a known number of keys keeps the 16 sums in registers
-                    let acc = match n {
-                        4 => keys::<4>(q, k, t, d),
-                        3 => keys::<3>(q, k, t, d),
-                        2 => keys::<2>(q, k, t, d),
-                        _ => keys::<1>(q, k, t, d),
-                    };
-                    for (i, acc) in acc.iter().enumerate().take(n) {
-                        for (h, &v) in acc.iter().enumerate() {
-                            *scores.get_unchecked_mut((4 * g + h) * len + t + i) = vaddvq_f32(v) * scale;
-                        }
+        // a value of each of the four queries after another
+        let mut turned = vec![0.0; q.len()];
+        for (t, q) in turned.chunks_exact_mut(4 * d).zip(q.chunks_exact(4 * d)) {
+            for (j, t) in t.chunks_exact_mut(4).enumerate() {
+                (0..4).for_each(|h| t[h] = q[h * d + j]);
+            }
+        }
+        // past the last key, itself again: its sums there are left out
+        let sixteen = |t: usize| -> [*const f16; 16] { std::array::from_fn(|i| k[(t + i).min(len - 1)].as_ptr()) };
+        for t in (0..len).step_by(16) {
+            let (some, next) = (sixteen(t), sixteen(t + 16));
+            // the keys stay in the first-level cache for every four queries
+            for (g, q) in turned.chunks_exact(4 * d).enumerate() {
+                // SAFETY: every key is of `d` halves and `q` of 4 * d floats, checked above
+                let sums = unsafe { keys(q, &some, &next, d) };
+                for (i, sums) in sums.iter().enumerate().take(len - t) {
+                    for (h, sum) in sums.iter().enumerate() {
+                        scores[(4 * g + h) * len + t + i] = sum * scale;
                     }
                 }
-                t += n;
             }
         }
     }
@@ -1981,21 +2147,29 @@ mod neon {
         unsafe { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p.cast()))) }
     }
 
-    /// The four queries against keys `t..t + N`, a vector of sums each.
+    /// The products of 16 keys with four queries, whose values go together. Each is one sum in the
+    /// values' order, with every product fused to it.
     #[inline(always)]
-    unsafe fn keys<const N: usize>(q: &[f32], k: &[&[f16]], t: usize, d: usize) -> [[float32x4_t; 4]; 4] {
+    unsafe fn keys(q: &[f32], k: &[*const f16; 16], next: &[*const f16; 16], d: usize) -> [[f32; 4]; 16] {
         unsafe {
-            let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+            let mut acc = [vdupq_n_f32(0.0); 16];
             for j in (0..d).step_by(4) {
-                let qv: [float32x4_t; 4] = std::array::from_fn(|h| vld1q_f32(q.as_ptr().add(h * d + j)));
-                for (i, acc) in acc.iter_mut().enumerate().take(N) {
-                    let kv = halves(k.get_unchecked(t + i).as_ptr().add(j));
-                    for h in 0..4 {
-                        acc[h] = vfmaq_f32(acc[h], qv[h], kv);
+                let q: [float32x4_t; 4] = std::array::from_fn(|i| vld1q_f32(q.as_ptr().add(4 * (j + i))));
+                for (acc, k) in acc.iter_mut().zip(k) {
+                    let k = halves(k.add(j));
+                    let a = vfmaq_laneq_f32::<0>(*acc, q[0], k);
+                    let a = vfmaq_laneq_f32::<1>(a, q[1], k);
+                    let a = vfmaq_laneq_f32::<2>(a, q[2], k);
+                    *acc = vfmaq_laneq_f32::<3>(a, q[3], k);
+                }
+                // the next keys are elsewhere, and the processor does not guess where
+                if j % 64 == 0 {
+                    for next in next {
+                        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) next.add(j), options(nostack, preserves_flags, readonly));
                     }
                 }
             }
-            acc
+            std::mem::transmute(acc)
         }
     }
 

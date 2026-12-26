@@ -287,13 +287,44 @@ fn attention_matches_the_definition() {
             attend(&mut last, &q[4 * d..], &k, &v, d, 0.5);
             assert_eq!(last, out[4 * d..]);
             for h in 0..8 {
-                let floats = |r: &[f16]| r.iter().map(|x| x.to_f32()).collect::<Vec<f32>>();
-                let mut p: Vec<f32> = k.iter().map(|k| dot(&q[h * d..][..d], &floats(k)) * 0.5).collect();
+                // every sum in order, each product fused to it
+                let score = |k: &[f16]| q[h * d..][..d].iter().zip(k).fold(0.0, |sum: f32, (q, k)| q.mul_add(k.to_f32(), sum));
+                let mut p: Vec<f32> = k.iter().map(|k| score(k) * 0.5).collect();
                 softmax(&mut p);
                 for j in 0..d {
-                    let want: f32 = p.iter().zip(&v).map(|(p, v)| p * v[j].to_f32()).sum();
-                    assert!((out[h * d + j] - want).abs() < 1e-5 * want.abs().max(1.0), "d {d}, {len} keys");
+                    let want = p.iter().zip(&v).fold(0.0, |sum: f32, (p, v)| p.mul_add(v[j].to_f32(), sum));
+                    let got = out[h * d + j];
+                    // the bits on ARM, whatever computes it
+                    let far = if cfg!(target_arch = "aarch64") { 0.0 } else { 1e-5 * want.abs().max(1.0) };
+                    assert!((got - want).abs() <= far, "{got} for {want}: d {d}, {len} keys");
                 }
+            }
+        }
+    }
+}
+
+/// Reading a prompt, positions go together. Each gets what it gets by itself, whatever goes with it,
+/// over all the keys up to its own or the last few.
+#[test]
+fn attention_of_many_positions() {
+    let halves = |x: Vec<f32>| x.into_iter().map(f16::from_f32).collect::<Vec<_>>();
+    let heads = 2;
+    // few queries, few keys and more than go at once, in heads that a matrix unit takes and not
+    let shapes =
+        [(32, 270, 4, 37), (20, 300, 4, 37), (64, 270, 1, 3), (128, 280, 2, 130), (64, 530, 8, 37), (256, 37, 1, 37), (64, 1, 8, 1)];
+    for (d, len, share, n) in shapes {
+        let (k, v, q) = (halves(noise(heads * len * d, 5)), halves(noise(heads * len * d, 6)), noise(n * heads * share * d, 7));
+        let [k, v] = [&k, &v].map(|x| (0..heads).map(|h| x.chunks(d).skip(h).step_by(heads).collect()).collect::<Vec<Vec<_>>>());
+        for window in [usize::MAX, 512, 256, 9, 1] {
+            let all = attention(&q, &k, &v, 0.5, n, window);
+            assert_eq!(all.len(), q.len());
+            for (i, (got, q)) in all.chunks_exact(share * d).zip(q.chunks_exact(share * d)).enumerate() {
+                let (r, h) = (i / heads, i % heads);
+                let end = len - n + r + 1;
+                let see = end.saturating_sub(window)..end;
+                let mut want = vec![9.0; share * d];
+                attend(&mut want, q, &k[h][see.clone()], &v[h][see], d, 0.5);
+                assert_eq!(got, want, "position {r} of {n}, head {h}, d {d}, {len} keys, window {window}");
             }
         }
     }

@@ -753,16 +753,7 @@ impl Model {
         let len = pos + rows;
         let keys: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.keys, h, len, kv, hd)).collect();
         let values: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.values, h, len, kv, hd)).collect();
-        let mut out = vec![0.0; q.len()];
-        let (share, scale) = (c.heads / c.kv_heads, 1.0 / (hd as f32).sqrt());
-        out.par_chunks_exact_mut(share * hd).zip(q.par_chunks_exact(share * hd)).enumerate().for_each(|(i, (out, q))| {
-            let (s, h) = (i / c.kv_heads, i % c.kv_heads);
-            let (ks, vs) = (&keys[h][..pos + s + 1], &values[h][..pos + s + 1]);
-            // reading a prompt, the heads that share keys go together so that each key is loaded once
-            // for all of them; a token at a time, fours leave the threads more to share
-            let per = if rows > 1 { share } else { 4 };
-            out.par_chunks_mut(per * hd).zip(q.par_chunks(per * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, scale));
-        });
+        let mut out = k::attention(&q, &keys, &values, 1.0 / (hd as f32).sqrt(), rows, usize::MAX);
         if let Some(gates) = gates {
             out.iter_mut().zip(gates).for_each(|(o, g)| *o *= sigmoid(g));
         }

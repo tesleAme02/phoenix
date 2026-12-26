@@ -625,21 +625,12 @@ impl Gemma {
     fn attend(&self, c: &Config, l: usize, q: &[f32], first: usize, n: usize) -> Vec<f32> {
         let g = c.gemma.as_ref().expect("a Gemma");
         let (hd, local, src) = (c.head_dim_of(l), g.local[l], &self.layers[c.kv_source(l)]);
-        let (kv_heads, share, kv) = (c.kv_heads, c.heads / c.kv_heads, c.kv_heads * hd);
         // a local layer sees its window: the 511 positions before, and its own
-        let lo = if local { (first + 1).saturating_sub(g.window) } else { 0 };
-        let view = |bufs, h| head(bufs, self.ring, local, kv, h * hd..h * hd + hd, lo..first + n);
-        let keys: Vec<_> = (0..kv_heads).map(|h| view(&src.keys, h)).collect();
-        let values: Vec<_> = (0..kv_heads).map(|h| view(&src.values, h)).collect();
-        let mut out = vec![0.0; q.len()];
-        out.par_chunks_exact_mut(share * hd).zip(q.par_chunks_exact(share * hd)).enumerate().for_each(|(i, (out, q))| {
-            let (s, h) = (i / kv_heads, i % kv_heads);
-            let t = first + s;
-            let from = if local { (t + 1).saturating_sub(g.window).max(lo) } else { 0 };
-            let (ks, vs) = (&keys[h][from - lo..t + 1 - lo], &values[h][from - lo..t + 1 - lo]);
-            let per = if n > 1 { share } else { 4 };
-            out.par_chunks_mut(per * hd).zip(q.par_chunks(per * hd)).for_each(|(out, q)| k::attend(out, q, ks, vs, hd, 1.0));
-        });
-        out
+        let window = if local { g.window } else { usize::MAX };
+        let positions = (first + 1).saturating_sub(window)..first + n;
+        let view = |bufs, h| head(bufs, self.ring, local, c.kv_heads * hd, h * hd..h * hd + hd, positions.clone());
+        let keys: Vec<_> = (0..c.kv_heads).map(|h| view(&src.keys, h)).collect();
+        let values: Vec<_> = (0..c.kv_heads).map(|h| view(&src.values, h)).collect();
+        k::attention(q, &keys, &values, 1.0, n, window)
     }
 }

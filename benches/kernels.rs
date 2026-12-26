@@ -1,15 +1,16 @@
 //! GB/s of weights through the kernels: cargo bench --bench kernels
+use half::f16;
 use phoenix::gguf::Kind;
 use phoenix::kernels::*;
 use std::time::Instant;
 
 fn main() {
-    // `cargo bench --bench kernels -- floats` measures only the products of floats
-    let only_floats = std::env::args().any(|a| a == "floats");
-    // and `-- Q4K Q6K` only those kinds
-    let kinds: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-') && a != "floats").collect();
+    // `cargo bench --bench kernels -- floats` measures only the products of floats, `-- attention` only
+    // attention, and `-- Q4K Q6K` only those kinds
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let asked = |what: &str| args.is_empty() || args.iter().any(|a| a == what);
     let cols = 2048;
-    for threads in [4].into_iter().filter(|_| !only_floats) {
+    for threads in [4] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         for kind in [
             Kind::Q2K,
@@ -25,7 +26,7 @@ fn main() {
             Kind::Iq1S,
             Kind::Q2_0,
         ] {
-            if !kinds.is_empty() && !kinds.contains(&format!("{kind:?}")) {
+            if !asked(&format!("{kind:?}")) {
                 continue;
             }
             // 64 MB of weights: more than the caches
@@ -63,8 +64,33 @@ fn main() {
             }
         }
     }
-    if kinds.is_empty() {
+    if asked("floats") {
         floats();
+    }
+    if asked("attention") {
+        attentions();
+    }
+}
+
+/// A layer's attention in the shapes of three models: a token that is written, and 256 of a prompt.
+fn attentions() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for (model, heads, share, d) in [("Qwen3-Coder", 4, 8, 128), ("Qwen3.6", 2, 8, 256), ("Gemma 4", 2, 4, 512)] {
+        for len in [1000, 5000] {
+            let kept: Vec<f16> = (0..len * heads * d).map(|i| f16::from_f32((i * 31 % 61) as f32 / 30.0 - 1.0)).collect();
+            let k: Vec<Vec<_>> = (0..heads).map(|h| kept.chunks_exact(d).skip(h).step_by(heads).collect()).collect();
+            for n in [1, 256] {
+                let q: Vec<f32> = (0..n * heads * share * d).map(|i| (i % 97) as f32 / 48.0 - 1.0).collect();
+                let best = (0..8)
+                    .map(|_| {
+                        let t = Instant::now();
+                        std::hint::black_box(pool.install(|| attention(&q, &k, &k, 0.05, n, usize::MAX)));
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min);
+                println!("4 threads attention of {model}, {len} keys, {n:3} positions: {:7.3} ms", best * 1e3);
+            }
+        }
     }
 }
 
