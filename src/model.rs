@@ -2,7 +2,8 @@
 
 use crate::cache::{self, Cache};
 use crate::delta::{self, Gates, State};
-use crate::gemma::{self, Gemma};
+use crate::draft::Draft;
+use crate::gemma::{self, Drafter, Gemma};
 use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
 use crate::kernels::{self as k, Activations};
 use crate::reader::{self, Reader};
@@ -44,6 +45,17 @@ impl Weight {
         let mut buf = AlignedBuf::new(size).map_err(|e| Error::OutOfMemory(e.to_string()))?;
         reader::read(file, start, &mut buf, at + bytes)?;
         Ok(Weight { kind, rows, buf, at, bytes, eights: false })
+    }
+    /// Rows of Q8_0, that `set_row` gives.
+    pub(crate) fn q8(rows: usize, cols: usize) -> Result<Weight> {
+        let row = Kind::Q8_0.row_bytes(cols).ok_or_else(|| Error::Format(format!("rows of {cols} values are not whole blocks")))?;
+        let buf = AlignedBuf::new(rows * row).map_err(|e| Error::OutOfMemory(e.to_string()))?;
+        Ok(Weight { kind: Kind::Q8_0, rows, buf, at: 0, bytes: rows * row, eights: false })
+    }
+    /// Row `r` = `x`, rounded.
+    pub(crate) fn set_row(&mut self, r: usize, x: &[f32]) {
+        let row = self.bytes / self.rows;
+        k::q8(x, &mut self.buf[r * row..][..row]);
     }
     pub(crate) fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
@@ -215,6 +227,11 @@ pub struct Model {
     cache: Option<Cache>,
     /// Gemma's layers, instead of `layers`.
     gemma: Option<Gemma>,
+    drafter: Option<Drafter>,
+    /// The memory that the drafter beside the model lacks; none if there is no drafter.
+    lacks: Option<u64>,
+    /// The state after each row of the last scores, that the drafter starts from.
+    states: Vec<f32>,
     /// Memory for the conversation and the experts.
     budget: u64,
     context: usize,
@@ -384,7 +401,10 @@ impl Model {
         };
         let memory = Memory::default();
         let chunk = o.chunk.max(1);
-        Ok(Model { c, embed, norm, output, layers, memory, cache, gemma, budget, context, chunk, pool: Arc::new(pool), gguf })
+        let lacks = Model::drafter_lacks(&gguf, o);
+        let drafter = lacks.filter(|&n| n == 0).map(|_| Drafter::load(gguf.path(), &c)).transpose()?;
+        let (pool, states) = (Arc::new(pool), Vec::new());
+        Ok(Model { c, embed, norm, output, layers, memory, cache, gemma, drafter, lacks, states, budget, context, chunk, pool, gguf })
     }
 
     pub fn config(&self) -> &Config {
@@ -424,6 +444,37 @@ impl Model {
     /// Whether what the model holds of a conversation can only grow.
     pub fn one_way(&self) -> bool {
         self.c.delta.is_some()
+    }
+
+    /// The memory that Gemma's drafter takes, if there is one beside the model; 0 if not.
+    pub fn drafter_bytes(gguf: &Gguf) -> u64 {
+        gguf.config().gemma.as_ref().map_or(0, |_| gemma::drafter_bytes(gguf.path()))
+    }
+
+    /// The memory that the drafter beside the model would need besides `o.ram`, 0 if it fits: it goes
+    /// after all the rest, and is left out if it does not. None if there is no drafter.
+    pub fn drafter_lacks(gguf: &Gguf, o: &Options) -> Option<u64> {
+        let bytes = Some(Model::drafter_bytes(gguf)).filter(|&n| n > 0)?;
+        Some((Model::least(gguf, o.context, o.chunk) + bytes).saturating_sub(o.ram))
+    }
+
+    /// What `drafter_lacks` said when the model was loaded.
+    pub fn drafter(&self) -> Option<u64> {
+        self.lacks
+    }
+
+    /// What to compute to write `left` tokens more after those of `draft`, and after how many: its
+    /// last token, and guesses at what follows from the text itself or, without any, the drafter's.
+    pub fn step(&self, draft: &Draft, left: usize) -> (Vec<u32>, usize) {
+        // a wrong guess has to be undone, which these cannot
+        let left = if self.one_way() { 1 } else { left };
+        let (mut ids, pos) = draft.step(left);
+        if let (Some(g), Some(drafter), &[last]) = (&self.gemma, &self.drafter, &ids[..]) {
+            let (c, embed) = (&self.c, (&self.embed, &self.output));
+            let h = &self.states[draft.row() * c.hidden..][..c.hidden];
+            ids.extend(self.pool.install(|| drafter.guess(c, g, embed, h, last, pos, left.saturating_sub(1))));
+        }
+        (ids, pos)
     }
 
     fn states(&mut self) -> impl Iterator<Item = &mut State> {
@@ -614,7 +665,10 @@ impl Model {
                 let Some(x) = x else { return Ok(None) };
                 last = Some(x);
             }
-            Ok(last.map(|x| self.logits(x, rows)))
+            Ok(last.map(|mut x| {
+                self.states = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps);
+                self.logits(&self.states, rows)
+            }))
         });
         if let Ok(Some(_)) = &scores {
             self.memory.at = Some(pos + ids.len());
@@ -655,20 +709,19 @@ impl Model {
         Ok(())
     }
 
-    /// The scores of the last `rows` of x.
-    fn logits(&self, mut x: Vec<f32>, rows: usize) -> Vec<f32> {
+    /// The scores after each of the `rows` states.
+    fn logits(&self, x: &[f32], rows: usize) -> Vec<f32> {
         let (d, softcap) = (self.c.hidden, self.c.gemma.as_ref().map_or(0.0, |g| g.softcap));
-        let x = normed(&x.split_off(x.len() - rows * d), &self.norm, self.c.eps);
         let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
         let mut scores = match self.gemma.is_some() && self.output.kind.is_float() {
             true => {
                 let mut y = vec![0.0; rows * self.output.rows];
-                k::matmul_floats(&mut y, &x, d, self.output.data(), self.output.kind);
+                k::matmul_floats(&mut y, x, d, self.output.data(), self.output.kind);
                 y
             }
             false => {
                 let mut a = Activations::default();
-                a.set(&x, d);
+                a.set(x, d);
                 if rows == 1 && softcap > 0.0 {
                     // one row, as in writing: each part of the scores capped as soon as it is made
                     let mut y = vec![0.0; self.output.rows];

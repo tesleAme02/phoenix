@@ -64,6 +64,11 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
                 n => format!("{slots} experts a layer in memory ({:.0} %)", 100.0 * slots as f64 / n as f64),
             };
             say(true, format!("fits in {:.2} GB with {} tokens of context: {held}", gb(options.ram), options.context.min(c.context)));
+            match Model::drafter_lacks(&gguf, options) {
+                None => {}
+                Some(0) => println!("ok   its drafter fits too, and guesses ahead"),
+                Some(n) => println!("note its drafter does not fit: it needs {:.2} GB more (--ram)", gb(n)),
+            }
         }
         Err(Error::OutOfMemory(e)) => say(false, e),
         Err(e) => return Err(e),

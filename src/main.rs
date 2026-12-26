@@ -141,14 +141,16 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
     let (dir, mut o) = (args.dir()?, args.options(context)?);
     if args.get("ram").is_none() {
         // what is free now is a careful guess: the system can make room for what the model needs
-        let least = Model::least(&Gguf::open(dir)?, o.context, o.chunk);
-        if least > o.ram && least + SYSTEM <= phoenix::sys::physical_memory() {
+        let gguf = Gguf::open(dir)?;
+        let (least, most) = (Model::least(&gguf, o.context, o.chunk), phoenix::sys::physical_memory().saturating_sub(SYSTEM));
+        let need = (least + Model::drafter_bytes(&gguf)).min(most);
+        if need > o.ram && least <= most {
             eprintln!(
                 "Only {:.2} GB of memory are free and the model needs {:.2}: close other programs if it is slow.",
                 o.ram as f64 / 1e9,
-                least as f64 / 1e9
+                need as f64 / 1e9
             );
-            o.ram = least;
+            o.ram = need;
         }
     }
     let (engine, template) = api::load(dir, &o)?;
@@ -156,8 +158,17 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
         0 => String::new(),
         _ => format!("{} experts a layer in {:.2} GB, ", engine.model.slots(), o.ram as f64 / 1e9),
     };
-    eprintln!("{experts}{} tokens of context, {} threads", engine.model.context(), o.threads);
+    eprintln!("{experts}{} tokens of context, {} threads{}", engine.model.context(), o.threads, drafter(&engine.model));
     Ok((engine, template))
+}
+
+/// What there is to say of the drafter beside a model, after the rest.
+fn drafter(model: &Model) -> String {
+    match model.drafter() {
+        None => String::new(),
+        Some(0) => ", a drafter that guesses ahead".into(),
+        Some(lacks) => format!(", and no room for its drafter: {:.2} GB more (--ram)", lacks as f64 / 1e9),
+    }
 }
 
 fn chat() -> Result<()> {
@@ -307,7 +318,8 @@ fn run() -> Result<()> {
     let text = Text::load(dir)?;
     let ids = text.prompt(&std::fs::read_to_string(prompt)?)?;
     let mut model = Model::load(dir, &o)?;
-    eprintln!("loaded in {:.1} s: {} experts a layer, {} threads", start.elapsed().as_secs_f64(), model.slots(), o.threads);
+    let loaded = start.elapsed().as_secs_f64();
+    eprintln!("loaded in {loaded:.1} s: {} experts a layer, {} threads{}", model.slots(), o.threads, drafter(&model));
 
     let start = Instant::now();
     let mut scores = model.forward(&ids, 0, &mut || false)?.unwrap_or_default();
@@ -330,7 +342,7 @@ fn run() -> Result<()> {
             break;
         }
         if !draft.push(next) {
-            let (step, pos) = draft.step(if model.one_way() { 1 } else { tokens - made });
+            let (step, pos) = model.step(&draft, tokens - made);
             scores = model.forward_each(&step, pos, &mut || false)?.unwrap_or_default();
             draft.computed(step);
             steps += 1;

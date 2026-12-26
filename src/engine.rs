@@ -255,8 +255,7 @@ impl Engine {
             if draft.push(next) {
                 continue;
             }
-            // a wrong guess has to be undone, which these cannot
-            let (ids, pos) = draft.step(if model.one_way() { 1 } else { most - made });
+            let (ids, pos) = model.step(&draft, most - made);
             match step(model, &ids, pos, true, sink) {
                 Ok(Step::Scores(x)) => scores = x,
                 Ok(Step::Stopped(c)) => {

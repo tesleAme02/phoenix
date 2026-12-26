@@ -232,6 +232,16 @@ fn quantize_scalar(x: &[f32], codes: &mut [i8], sums: &mut [i32]) -> f32 {
     max / 127.0
 }
 
+/// `x`, whole blocks of 32 values, as Q8_0: each block's scale, in f16, and its codes.
+pub(crate) fn q8(x: &[f32], out: &mut [u8]) {
+    for (x, out) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+        let mut codes = [0; 32];
+        let scale = quantize(x, &mut codes, &mut [0; 2]);
+        out[..2].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
+        out[2..].iter_mut().zip(codes).for_each(|(b, c)| *b = c as u8);
+    }
+}
+
 /// `out[r * rows + s]` = weight row `first + r` . activation row `s`, for as many weight rows as
 /// `out` holds. One thread.
 pub fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind, first: usize) {

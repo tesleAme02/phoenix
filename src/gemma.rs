@@ -4,6 +4,9 @@
 //! only the rows whose scores are asked for. Each token has an embedding of its own for every
 //! layer, which the layer's output takes in, and the scores are capped.
 
+mod drafter;
+pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
+
 use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
 use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
