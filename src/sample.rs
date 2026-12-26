@@ -1,6 +1,10 @@
 //! The next token, from its scores.
 
+use crate::kernels::exp;
 use std::hash::{BuildHasher, RandomState};
+
+/// What this many times the temperature under the likeliest is as good as impossible: e^-80.
+const FAR: f32 = -80.0;
 
 /// Which of the likely tokens may be next.
 #[derive(Clone, Copy, Debug)]
@@ -55,43 +59,63 @@ impl Sampler {
         if s.temperature <= 0.0 || !top.is_finite() {
             return best;
         }
-        // the likeliest has 1
-        let p = |x: f32| if x.is_nan() { 0.0 } else { ((x - top) / s.temperature).exp() as f64 };
-        let mut all: Vec<(f64, u32)> = logits.iter().enumerate().map(|(i, &x)| (p(x), i as u32)).collect();
-        let total: f64 = all.iter().map(|a| a.0).sum();
-        let mut kept = total;
-        let most = if s.top_k == 0 { all.len() } else { s.top_k.min(all.len()) };
-        if s.top_p < 1.0 || s.min_p > 0.0 || most < all.len() {
-            let cut = s.top_p as f64 * total;
-            // sorted only as far as the cut: the vocabulary is long and the cut near
-            let (mut n, mut sorted) = (0, 0);
-            kept = 0.0;
-            while kept < cut && n < most {
-                if n == sorted {
-                    let more = (sorted.max(32) * 2).min(all.len() - sorted);
-                    let order = |a: &(f64, u32), b: &(f64, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-                    all[sorted..].select_nth_unstable_by(more - 1, order);
-                    all[sorted..sorted + more].sort_unstable_by(order);
-                    sorted += more;
+        // the likeliest has 1. What is not a number has none, nor has what a guide forbids
+        let p = |x: f32| {
+            let d = (x - top) / s.temperature;
+            if d >= FAR { exp(d) } else { 0.0 }
+        };
+        let p: Vec<f32> = logits.iter().map(|&x| p(x)).collect();
+        // in lanes, as the vocabulary is long
+        let (eights, rest) = p.as_chunks::<8>();
+        let mut sums = [0f64; 8];
+        eights.iter().for_each(|c| (0..8).for_each(|i| sums[i] += c[i] as f64));
+        let mut kept = sums.iter().sum::<f64>() + rest.iter().map(|&p| p as f64).sum::<f64>();
+        let most = if s.top_k == 0 { p.len() } else { s.top_k };
+        let mut all: Vec<(f32, u32)>;
+        if s.top_p < 1.0 || s.min_p > 0.0 || most < p.len() {
+            let cut = s.top_p as f64 * kept;
+            // those at least so likely, which are few, and then less if they do not reach the cut
+            let mut least = 1e-3;
+            loop {
+                all = likelier(&p, least);
+                all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut n = 0;
+                kept = 0.0;
+                while n < all.len().min(most) && kept < cut && all[n].0 >= s.min_p {
+                    kept += all[n].0 as f64;
+                    n += 1;
                 }
-                if all[n].0 < s.min_p as f64 {
+                if n < all.len() || least == f32::MIN_POSITIVE {
+                    all.truncate(n);
                     break;
                 }
-                kept += all[n].0;
-                n += 1;
+                least = (least * least).max(f32::MIN_POSITIVE);
             }
-            all.truncate(n);
+        } else {
+            all = likelier(&p, f32::MIN_POSITIVE);
         }
         let r = self.random() * kept;
         let mut sum = 0.0;
         for &(p, id) in &all {
-            sum += p;
+            sum += p as f64;
             if sum > r {
                 return id;
             }
         }
         best
     }
+}
+
+/// The tokens with a probability of `least` or more, and what it is.
+fn likelier(p: &[f32], least: f32) -> Vec<(f32, u32)> {
+    let mut all = Vec::new();
+    for (i, c) in p.chunks(64).enumerate() {
+        // most have none
+        if c.iter().fold(0.0, |m: f32, &p| m.max(p)) >= least {
+            all.extend(c.iter().zip(64 * i as u32..).filter(|(p, _)| **p >= least).map(|(&p, id)| (p, id)));
+        }
+    }
+    all
 }
 
 /// The highest score, the lower id among equals. Not a number is no score.
