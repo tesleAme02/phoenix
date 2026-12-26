@@ -60,7 +60,7 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    `--ram 3.5` y 19 expertos por capa, leía un prompt de 2338 tokens en unos 40 s y escribía de 7,5
    a 7,8 tokens por segundo, esperando al disco. Desde que respeta el límite, con 3.5 tiene 16
    expertos por capa y escribe un 4 % más lento; con 3.65 vuelve a los 19 y a la misma velocidad, y
-   sirviendo no pasa de 3,60 GB. En el examen saca 45/60 y 14/21. Detalles en
+   sirviendo no pasa de 3,60 GB. En el examen saca 45/60 y 15/21. Detalles en
    [benchmark.md](benchmark.md).
    **Gemma 4 E4B (2026-12-23 y 24):** una familia que colibri no tiene, comparada con llama.cpp
    b13660. Los mismos tokens y la misma plantilla; las capas locales guardan solo su ventana, y una
@@ -69,8 +69,8 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    la tabla de 1,94 GB de embeddings por capa se queda en el disco. Paso a paso elige lo mismo que
    llama.cpp en la GPU, que no redondea las activaciones, y queda la mitad de lejos de ella que
    llama.cpp en la CPU, porque redondea en bloques de 32 y no de 256. Con `--ram 3.8` no pasa de
-   3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 10/21 (11/21 antes de los núcleos
-   nuevos), donde llama.cpp saca 36/60 y 11/21. En la CPU, con 4 hilos, lee el prompt largo en un
+   3,64 GB sirviendo 7384 tokens, y en el examen saca 38/60 y 11/21, donde llama.cpp saca 36/60 y
+   11/21. En la CPU, con 4 hilos, lee el prompt largo en un
    5 % menos de tiempo que llama.cpp (129 tokens por segundo frente a 122; 77 antes de los núcleos
    nuevos), y después escribe a 16,4 (12 antes de reordenar los pesos de ocho en ocho filas al
    cargarlos, como llama.cpp), donde llama.cpp escribe a 13,5; una petición corta, a 18 tokens por
@@ -113,7 +113,9 @@ Qwen3.6 y Qwen3-Coder, en 3,2 a 3,5 GB, encontró un fallo en un programa, lo co
 de matrices, que solo usa la biblioteca de Apple. Los 5000 tokens con que empieza un agente tardan un 30 %
 menos en Qwen3-Coder y un 7 % menos en Qwen3.6 y en Gemma 4; una conversación de 16.000, un 49, un 18 y un
 27 % menos, sin pasar de `--ram` ([medidas](benchmark.md#reading-it-on-the-matrix-unit)). Al escribir sigue en
-los núcleos, con los mismos bits. Cambia los últimos decimales, así que falta repetir el examen.
+los núcleos, con los mismos bits. Cambia los últimos decimales, y con ellos más de la mitad de las respuestas
+del examen, donde Qwen3.6 y Gemma 4 resuelven tantas de las 60 tareas como antes y una más de las 21
+([notas](benchmark.md#the-exam)).
 **Siguiente:** leer más rápido pasa ya por los productos con los pesos: son el 92 % del tiempo de lectura de
 Gemma 4 y el 76 % del de Qwen3.6.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que

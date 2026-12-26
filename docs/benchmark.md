@@ -611,16 +611,16 @@ context of 4096. 2026-12-23 and 24, commit `7c339a1`:
 | | Write | Fix | Refactor | Tools | Not reserved | Reserved | All | Peak |
 |---|---|---|---|---|---|---|---|---|
 | llama.cpp, `gemma4c` | 7/20 | 13/20 | 9/10 | 7/10 | 27/40 | 9/20 | 36/60 | |
-| phoenix | 8/20 | 13/20 | 9/10 | 8/10 | 28/40 | 10/20 | 38/60 | 3.44 GB |
+| phoenix | 8/20 | 13/20 | 9/10 | 8/10 | 28/40 | 10/20 | 38/60 | 3.61 GB |
 
 | | Python web | C | Rust | Not reserved | Reserved | All | Peak |
 |---|---|---|---|---|---|---|---|
 | llama.cpp, `gemma4prop` | 1/7 | 5/7 | 5/7 | 8/14 | 3/7 | 11/21 | |
-| phoenix | 2/7 | 5/7 | 4/7 | 8/14 | 3/7 | 11/21 | 3.36 GB |
+| phoenix | 2/7 | 5/7 | 4/7 | 8/14 | 3/7 | 11/21 | 3.52 GB |
 
 phoenix wins 2 tasks and loses none of the 60, wins one and loses one of the 21: 49 of 81 against
 47. Greedy answers part where two tokens nearly tie, so a task here or there goes either way. Both
-exams took 50 min, llama.cpp's 37, with the screen locked; llama.cpp's own peak, 375 MB, leaves out the
+exams took 50 min, llama.cpp's 37, with the screen locked; llama.cpp's own peak, 393 MB, leaves out the
 weights that it maps from the file.
 
 On 2026-12-24 Gemma 4 took it again with `6a9cd8e`, after the new kernels, the reordered weights and
@@ -628,10 +628,10 @@ the team, and so did Qwen3.6-35B-A3B, whose last round was with `a2c0637`:
 
 | | The 60 | The 21 | Peak |
 |---|---|---|---|
-| Gemma 4, `7c339a1` | 38 | 11 | 3.44 GB |
-| Gemma 4, `6a9cd8e` | 38 | 10 | 3.28 GB |
-| Qwen3.6, `a2c0637` | 45 | 15 | 3.64 GB |
-| Qwen3.6, `6a9cd8e` | 45 | 14 | 3.66 GB |
+| Gemma 4, `7c339a1` | 38 | 11 | 3.61 GB |
+| Gemma 4, `6a9cd8e` | 38 | 10 | 3.43 GB |
+| Qwen3.6, `a2c0637` | 45 | 15 | 3.82 GB |
+| Qwen3.6, `6a9cd8e` | 45 | 14 | 3.84 GB |
 
 One task won and three lost of 162: by chance alone, four changes split as unevenly or more six
 times in ten.
@@ -655,6 +655,25 @@ sums are of each kernel's own integers, with the output layer's weights and stat
 
 So the kernel loses nothing that shows. The rounding to int8 turns any change of a last bit into one
 of the scores, and the answers part where two or three tokens nearly tie.
+
+On 2026-12-26 both took it again with `62f52e6`, which reads the prompts on
+[the matrix unit](#reading-it-on-the-matrix-unit):
+
+| | The 60 | The 21 | Peak |
+|---|---|---|---|
+| Gemma 4, `62f52e6` | 38 | 11 | 3.27 GB |
+| Qwen3.6, `62f52e6` | 45 | 15 | 3.75 GB |
+
+Five tasks won and three lost of 162 against `6a9cd8e`: by chance alone, eight changes split as
+unevenly or more seven times in ten. The order of attention's sums changed more answers than the
+kernel, 49 of Qwen3.6's 81 and 45 of Gemma 4's. Eight of each, the soonest to part, were asked again
+until then: the commit before it writes the old text and `62f52e6` the new one, all 16 times. The
+likeliest token's lead over the second moves 0.14 at the median in Qwen3.6 and 0.09 in Gemma 4, no
+more than with the embedding's last bits flipped, and where the answers part it was 0.56 and 0.18 at
+most.
+
+Qwen3.6's first two rounds, from before [the limit was kept](#keeping-to---ram), passed their 3.8 GB by
+20 and 40 MB.
 
 ### The next turn
 
@@ -784,8 +803,9 @@ layer's keys out of the caches, as they are when writing, a token's attention af
 take 16 MB at most in up to 65,000 tokens, more than fit in 4 GB: past 8000 fewer queries go together, and
 attention is some 10 % slower at 16,000 than it would be.
 
-The new order changes the last bits of the scores, on every ARM machine. The [exam](#the-exam) has not been
-taken again yet.
+The new order changes the last bits of the scores, on every ARM machine, and with them more than half of the
+answers of [the exam](#the-exam), where Qwen3.6 and Gemma 4 solve as many of the 60 tasks as before and one
+more of the 21.
 
 ### What it costs to follow a schema
 
