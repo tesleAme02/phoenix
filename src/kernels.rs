@@ -988,7 +988,7 @@ pub fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], d: usize, 
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
+pub(crate) fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
     let (len, mut key) = (k.len(), vec![0.0; d]);
     // a key converted once for all the queries
     for (t, k) in k.iter().enumerate() {
@@ -1000,7 +1000,7 @@ fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn mix4(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize) {
+pub(crate) fn mix4(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize) {
     let (len, mut value) = (v.len(), vec![0.0; d]);
     out.fill(0.0);
     // each output's sum over the keys in their order, a value converted once for all of them
@@ -1016,7 +1016,9 @@ fn mix4(out: &mut [f32], scores: &[f32], v: &[&[f16]], d: usize) {
 }
 
 #[cfg(target_arch = "aarch64")]
-use neon::{mix4, quantize, score4};
+use neon::quantize;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use neon::{mix4, score4};
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
