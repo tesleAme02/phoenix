@@ -19,6 +19,9 @@ use rayon::prelude::*;
 
 /// Whole weight rows a thread takes at a time.
 pub const GRAIN: usize = 32;
+/// The activation rows that a step of writing has at most: the one of a token, and those of the
+/// guesses after it. So few are as slow as memory gives the weights, and not as the products are.
+pub const FEW: usize = 8;
 
 /// The weights as floats. `src` is a whole row, or several of whole blocks of 256.
 pub fn dequantize(kind: Kind, src: &[u8], out: &mut [f32]) -> Result<()> {
@@ -80,6 +83,10 @@ pub struct Activations {
     /// `codes` for the ARM kernels of two rows or more, each 64 as four vectors: the k-th has
     /// bytes 4k..4k + 4 of each of the four groups, so that sdot sums each group in its own lane.
     mixed: Vec<i8>,
+    /// Two to `FEW` rows of `codes` as `neon::few_k` takes them, made ready once for all the weights
+    /// they multiply: a block after another, of each four rows.
+    #[cfg(target_arch = "aarch64")]
+    few: Vec<neon::Four>,
 }
 
 impl Activations {
@@ -138,14 +145,17 @@ impl Activations {
         self.mix();
     }
 
-    /// `mixed` from `codes`.
+    /// `mixed` and `few` from `codes`.
     fn mix(&mut self) {
         self.mixed.clear();
         #[cfg(target_arch = "aarch64")]
-        if self.rows() > 1 {
-            self.mixed.resize(self.codes.len(), 0);
-            let rows = self.mixed.par_chunks_exact_mut(self.stride).zip(self.codes.par_chunks_exact(self.stride));
-            rows.for_each(|(m, c)| neon::mix_codes(c, m));
+        {
+            if self.rows() > 1 {
+                self.mixed.resize(self.codes.len(), 0);
+                let rows = self.mixed.par_chunks_exact_mut(self.stride).zip(self.codes.par_chunks_exact(self.stride));
+                rows.with_min_len(8).for_each(|(m, c)| neon::mix_codes(c, m));
+            }
+            neon::set_few(self);
         }
     }
 
@@ -524,15 +534,17 @@ pub fn matmul_floats(y: &mut [f32], x: &[f32], cols: usize, w: &[u8], kind: Kind
     let n = x.len() / cols.max(1);
     let bytes = kind.row_bytes(cols).filter(|_| kind.is_float()).expect("rows of floats");
     assert!(n > 0 && x.len() == n * cols && y.len() % n == 0 && w.len() == y.len() / n * bytes);
-    if n == 1 {
-        // one row, as in writing: nothing to make floats once for several, so each weight row
-        // straight from its bytes
-        return y.par_chunks_mut(GRAIN).zip(w.par_chunks(GRAIN * bytes)).for_each(|(y, w)| {
-            y.iter_mut().zip(w.chunks_exact(bytes)).for_each(|(y, w)| *y = dot_floats(kind, w, x));
+    let wr = y.len() / n;
+    if n <= FEW {
+        // a few rows, as in writing: each weight row straight from its bytes
+        return by_columns(y, wr, GRAIN).into_par_iter().enumerate().for_each(|(i, mut y)| {
+            let mut part = [0.0; FEW * GRAIN];
+            let part = &mut part[..n * y[0].len()];
+            floats_rows(part, x, cols, w, kind, i * GRAIN);
+            place(&mut y, part);
         });
     }
     // GRAIN weight rows a task, made floats once for all of x's rows
-    let wr = y.len() / n;
     by_columns(y, wr, GRAIN).into_par_iter().zip(w.par_chunks(GRAIN * bytes)).for_each_init(Vec::new, |rows, (mut y, w)| {
         rows.resize(w.len() / bytes * cols, 0.0);
         rows.chunks_exact_mut(cols).zip(w.chunks_exact(bytes)).for_each(|(r, w)| floats(kind, w, r));
@@ -584,23 +596,46 @@ fn pairs<const R: usize, const C: usize>(y: &mut [&mut [f32]], x: &[f32], w: &[f
     }
 }
 
-/// y[r] = weight row `first + r` . x, for weights of floats and one row x, on this thread: what
-/// `matmul_floats` gives each.
-pub fn floats_rows(y: &mut [f32], x: &[f32], w: &[u8], kind: Kind, first: usize) {
-    let (bytes, n) = (kind.row_bytes(x.len()).filter(|_| kind.is_float()).expect("rows of floats"), y.len());
-    y.iter_mut().zip(w[first * bytes..][..n * bytes].chunks_exact(bytes)).for_each(|(y, w)| *y = dot_floats(kind, w, x));
-}
-
-/// `dot` of a weight row of floats, as its bytes, and x: the same products, added in the same order.
-fn dot_floats(kind: Kind, w: &[u8], x: &[f32]) -> f32 {
-    match kind {
-        Kind::F32 => dot_by::<4>(w, x, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-        Kind::F16 => dot_by::<2>(w, x, |b| f16::from_le_bytes([b[0], b[1]]).to_f32()),
-        _ => dot_by::<2>(w, x, |b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
+/// y[r * rows + s] = weight row `first + r` . x row s, for weights of floats and rows of `cols`, on
+/// this thread: what `matmul_floats` gives each.
+pub fn floats_rows(y: &mut [f32], x: &[f32], cols: usize, w: &[u8], kind: Kind, first: usize) {
+    let (bytes, n) = (kind.row_bytes(cols).filter(|_| kind.is_float()).expect("rows of floats"), x.len() / cols);
+    for (y, w) in y.chunks_exact_mut(n).zip(w[first * bytes..].chunks_exact(bytes)) {
+        // four rows of x at a time, which the registers hold the sums of
+        for (y, x) in y.chunks_mut(4).zip(x.chunks(4 * cols)) {
+            match y.len() {
+                1 => y.copy_from_slice(&dot_floats::<1>(kind, w, x)),
+                2 => y.copy_from_slice(&dot_floats::<2>(kind, w, x)),
+                3 => y.copy_from_slice(&dot_floats::<3>(kind, w, x)),
+                _ => y.copy_from_slice(&dot_floats::<4>(kind, w, x)),
+            }
+        }
     }
 }
 
+/// `dot` of a weight row of floats, as its bytes, and each of the R rows of x: the same products,
+/// added in the same order.
+fn dot_floats<const R: usize>(kind: Kind, w: &[u8], x: &[f32]) -> [f32; R] {
+    let cols = x.len() / R;
+    let x: [&[f32]; R] = std::array::from_fn(|r| &x[r * cols..][..cols]);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (whole, mut tail) = (cols / 16 * 16, [0.0; 16]);
+        let tail = &mut tail[..cols - whole];
+        floats(kind, &w[w.len() / cols * whole..], tail);
+        let acc = neon::sums16_bytes(x, kind, w, whole);
+        std::array::from_fn(|r| finish(&acc[r], tail, &x[r][whole..]))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    x.map(|x| match kind {
+        Kind::F32 => dot_by::<4>(w, x, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        Kind::F16 => dot_by::<2>(w, x, |b| f16::from_le_bytes([b[0], b[1]]).to_f32()),
+        _ => dot_by::<2>(w, x, |b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
+    })
+}
+
 /// `dot` of a row of floats of `B` bytes, which `value` reads, and x.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn dot_by<const B: usize>(w: &[u8], x: &[f32], value: impl Fn(&[u8]) -> f32) -> f32 {
     let (cw, cx) = (w.chunks_exact(16 * B), x.chunks_exact(16));
@@ -1597,17 +1632,17 @@ mod neon {
     /// Four activation rows' block of codes ready for `tile`, four codes of each row in each vector
     /// as `mix` puts them; and each 32 values' scales and sums, a lane a row.
     #[derive(Clone, Copy)]
-    struct Four {
+    pub struct Four {
         x: [[int8x16_t; 4]; 16],
         a: [float32x4_t; 8],
         off: [float32x4_t; 8],
     }
 
-    /// `f` from the four activation rows from `r`, block `b`.
+    /// `f` from four activation rows, block `b`.
     #[inline(always)]
-    unsafe fn ready(f: &mut Four, a: &Activations, r: usize, b: usize) {
+    unsafe fn ready(f: &mut Four, a: &Activations, rows: [usize; 4], b: usize) {
         unsafe {
-            let at: [usize; 4] = std::array::from_fn(|i| (r + i) * a.stride + 256 * b);
+            let at = rows.map(|r| r * a.stride + 256 * b);
             for (g, x) in f.x.iter_mut().enumerate() {
                 *x = mix(std::array::from_fn(|i| vld1q_s8(a.codes.as_ptr().add(at[i] + 16 * g))));
             }
@@ -1702,7 +1737,7 @@ mod neon {
                 let mut fours = vec![Four { x: [[z8; 4]; 16], a: [z; 8], off: [z; 8] }; tiles];
                 for b in 0..blocks {
                     for (t, f) in fours.iter_mut().enumerate() {
-                        ready(f, a, from.start + 4 * t, b);
+                        ready(f, a, std::array::from_fn(|i| from.start + 4 * t + i), b);
                     }
                     for e in 0..eights {
                         let eight = eight::<K>(std::array::from_fn(|i| row(8 * e + i).add(b * bytes)));
@@ -1890,6 +1925,159 @@ mod neon {
         }
     }
 
+    /// `Activations::few`: none if the rows are more, or one.
+    pub fn set_few(a: &mut Activations) {
+        let (n, blocks, mut few) = (a.rows(), a.stride / 256, std::mem::take(&mut a.few));
+        if (2..=FEW).contains(&n) {
+            // SAFETY: NEON is part of aarch64, and the rows and blocks are all `a`'s.
+            unsafe {
+                let (z, z8) = (vdupq_n_f32(0.0), vdupq_n_s8(0));
+                few.resize(n.div_ceil(4) * blocks, Four { x: [[z8; 4]; 16], a: [z; 8], off: [z; 8] });
+                for (i, f) in few.iter_mut().enumerate() {
+                    // the last row again where there are no four: what it gives is left out
+                    ready(f, a, std::array::from_fn(|r| (i / blocks * 4 + r).min(n - 1)), i % blocks);
+                }
+            }
+        } else {
+            few.clear();
+        }
+        a.few = few;
+    }
+
+    /// Eight weight rows that `eights` reordered, against the R activation rows from `r0` that `f`
+    /// has, a block each: what `one_k` gives each, by the same steps, for weight rows 0-3 and 4-7.
+    /// The eight rows are one run of memory, which goes past once and in order.
+    #[inline(always)]
+    unsafe fn few_k<const K: u8, const R: usize>(
+        w: *const u8,
+        span: usize,
+        f: &[Four],
+        a: &Activations,
+        r0: usize,
+    ) -> [[float32x4_t; 4]; 2] {
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let sums: [*const i32; R] = std::array::from_fn(|r| a.sum.as_ptr().add((r0 + r) * a.stride / 16));
+            let mut acc = [[vdupq_n_f32(0.0); 4]; 2];
+            for (b, f) in f.iter().enumerate() {
+                let p = w.add(b * 8 * span);
+                let (s, m, d, dmin) = scales8::<K>(p);
+                if K == Q6 {
+                    let m6 = vdupq_n_u8(0x3F);
+                    for q in 0..2 {
+                        for h in 0..2 {
+                            let mut t = [[zero; 4]; 4];
+                            for c in 0..2 {
+                                let mut dots = [[zero; 4]; 4];
+                                for k in 0..4 {
+                                    let at = |at: usize| vld1q_u8(p.add(8 * at + 32 * k + 16 * h));
+                                    let (l0, l1, hi) = (at(64 * q + 16 * c), at(64 * q + 32 + 16 * c), at(128 + 32 * q + 16 * c));
+                                    let hi2 = vshrq_n_u8::<2>(hi);
+                                    let w = [
+                                        vandq_u8(vsliq_n_u8::<4>(l0, hi), m6),
+                                        vandq_u8(vsliq_n_u8::<4>(l1, hi2), m6),
+                                        vandq_u8(vsriq_n_u8::<4>(hi, l0), m6),
+                                        vandq_u8(vsriq_n_u8::<4>(hi2, l1), m6),
+                                    ];
+                                    for j in 0..4 {
+                                        dot_lanes::<R, 4>(&mut dots, j, vreinterpretq_s8_u8(w[j]), f.x[8 * q + 2 * j + c][k]);
+                                    }
+                                }
+                                for j in 0..4 {
+                                    let g = 8 * q + 2 * j + c;
+                                    for r in 0..R {
+                                        // the codes are 32 more than the weights
+                                        let more = vdupq_n_s32(32 * *sums[r].add(16 * b + g));
+                                        t[j][r] = vmlaq_s32(t[j][r], vsubq_s32(dots[r][j], more), s[g][h]);
+                                    }
+                                }
+                            }
+                            for (j, t) in t.into_iter().enumerate() {
+                                add_few::<K, R>(&mut acc[h], t, (d[h], d[h]), (f.a[4 * q + j], f.off[4 * q + j]));
+                            }
+                        }
+                    }
+                } else {
+                    let m4 = vdupq_n_u8(15);
+                    for q in 0..4 {
+                        let mut dots = [[[zero; 2]; 4]; 2];
+                        for c in 0..2 {
+                            for k in 0..4 {
+                                let (x0, x1) = (f.x[4 * q + c][k], f.x[4 * q + c + 2][k]);
+                                for h in 0..2 {
+                                    let v = vld1q_u8(p.add(128 + 256 * q + 128 * c + 32 * k + 16 * h));
+                                    dot_lanes::<R, 2>(&mut dots[h], 0, vreinterpretq_s8_u8(vandq_u8(v, m4)), x0);
+                                    dot_lanes::<R, 2>(&mut dots[h], 1, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v)), x1);
+                                }
+                            }
+                        }
+                        for h in 0..2 {
+                            for j in 0..2 {
+                                let g = 2 * q + j;
+                                let t = dots[h].map(|d| vmulq_s32(d[j], s[2 * g][h]));
+                                let dm = vmulq_f32(dmin[h], vcvtq_f32_s32(m[g][h]));
+                                add_few::<K, R>(&mut acc[h], t, (d[h], dm), (f.a[g], f.off[g]));
+                            }
+                        }
+                    }
+                }
+            }
+            acc
+        }
+    }
+
+    /// dots[r][j] += w . lane r of x, four sums. Written out as the instruction it is: the compiler
+    /// makes a vector of each lane first otherwise, and runs out of registers.
+    #[inline(always)]
+    unsafe fn dot_lanes<const R: usize, const N: usize>(dots: &mut [[int32x4_t; N]; 4], j: usize, w: int8x16_t, x: int8x16_t) {
+        macro_rules! row {
+            ($r:literal) => {
+                if R > $r {
+                    unsafe {
+                        std::arch::asm!(
+                            concat!("sdot {d:v}.4s, {w:v}.16b, {x:v}.4b[", $r, "]"),
+                            d = inout(vreg) dots[$r][j],
+                            w = in(vreg) w,
+                            x = in(vreg) x,
+                            options(pure, nomem, nostack, preserves_flags)
+                        )
+                    }
+                }
+            };
+        }
+        row!(0);
+        row!(1);
+        row!(2);
+        row!(3);
+    }
+
+    /// The 32 values j of a block of eight weight rows, their sums of code x activation x scale in
+    /// `t`, a row of activations each, added to rows 4h..4h + 4's `acc` by the steps of `one_k`.
+    #[inline(always)]
+    unsafe fn add_few<const K: u8, const R: usize>(
+        acc: &mut [float32x4_t; 4],
+        t: [int32x4_t; 4],
+        (d, dm): (float32x4_t, float32x4_t),
+        (a, off): (float32x4_t, float32x4_t),
+    ) {
+        unsafe {
+            macro_rules! row {
+                ($r:literal) => {
+                    if R > $r {
+                        acc[$r] = vfmaq_f32(acc[$r], vcvtq_f32_s32(t[$r]), vmulq_laneq_f32::<$r>(d, a));
+                        if K != Q6 {
+                            acc[$r] = vfmsq_laneq_f32::<$r>(acc[$r], dm, off);
+                        }
+                    }
+                };
+            }
+            row!(0);
+            row!(1);
+            row!(2);
+            row!(3);
+        }
+    }
+
     /// `rows_k` of weights that `eights` reordered, all of them in eights.
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn rows_eights(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
@@ -1916,6 +2104,22 @@ mod neon {
                     out[(8 * e + l) * n + s] = v;
                 }
             };
+            // Q5_K's are not worth a kernel: the models that write with a few rows have none
+            if K != Q5 && !a.few.is_empty() && from == (0..a.rows()) {
+                for e in 0..groups {
+                    for (t, f) in a.few.chunks_exact(blocks).enumerate() {
+                        let (r, w) = (4 * t, group(e));
+                        let v = match n - r {
+                            1 => few_k::<K, 1>(w, span, f, a, r),
+                            2 => few_k::<K, 2>(w, span, f, a, r),
+                            3 => few_k::<K, 3>(w, span, f, a, r),
+                            _ => few_k::<K, 4>(w, span, f, a, r),
+                        };
+                        (r..n.min(r + 4)).for_each(|s| put(out, e, s, [v[0][s - r], v[1][s - r]]));
+                    }
+                }
+                return;
+            }
             if tiles > 0 {
                 SCRATCH.with_borrow_mut(|(acc, fours)| {
                     let (z, z8) = (vdupq_n_f32(0.0), vdupq_n_s8(0));
@@ -1928,7 +2132,7 @@ mod neon {
                     let mut eight = Eight { w: [[[z8; 2]; 4]; 16], s: [[zero; 2]; 16], d: [z; 2], dm: [[z; 2]; 8] };
                     for b in 0..blocks {
                         for (t, f) in fours.iter_mut().enumerate() {
-                            ready(f, a, from.start + 4 * t, b);
+                            ready(f, a, std::array::from_fn(|i| from.start + 4 * t + i), b);
                         }
                         for e in 0..groups {
                             eight8::<K>(&mut eight, group(e).add(b * 8 * span));
@@ -2086,16 +2290,47 @@ mod neon {
     /// makes them: a product, then a sum, the same lane by lane.
     #[inline(always)]
     pub fn sums16<const R: usize, const C: usize>(xs: [&[f32]; R], ws: [&[f32]; C], whole: usize) -> [[[f32; 16]; C]; R] {
-        assert!(whole % 16 == 0 && xs.iter().chain(&ws).all(|row| row.len() >= whole));
-        let mut out = [[[0f32; 16]; C]; R];
+        assert!(ws.iter().all(|row| row.len() >= whole));
+        // SAFETY: `sums` asks for the four floats from `at`, which end at `whole` at most.
+        unsafe { sums(xs, |j, at| vld1q_f32(ws[j].as_ptr().add(at)), whole) }
+    }
+
+    /// The same of one weight row of floats of `kind`, as its bytes: each made a float once for all of
+    /// x's rows.
+    #[inline(always)]
+    pub fn sums16_bytes<const R: usize>(xs: [&[f32]; R], kind: Kind, w: &[u8], whole: usize) -> [[f32; 16]; R] {
+        assert!(kind.is_float() && kind.row_bytes(whole).is_some_and(|bytes| w.len() >= bytes));
+        let w = w.as_ptr();
+        // SAFETY: as in `sums16`, and `w` holds `whole` floats.
+        let sums = unsafe {
+            match kind {
+                Kind::F32 => sums(xs, |_, at| vld1q_f32(w.add(4 * at).cast()), whole),
+                Kind::F16 => sums(xs, |_, at| halves(w.add(2 * at).cast()), whole),
+                _ => sums(xs, |_, at| vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vld1_u16(w.add(2 * at).cast())))), whole),
+            }
+        };
+        sums.map(|[s]| s)
+    }
+
+    /// `sums16`, with `w(j, at)` the four floats from `at` of weight row j.
+    ///
+    /// # Safety
+    /// `w` may read the floats up to `whole` of the C weight rows.
+    #[inline(always)]
+    unsafe fn sums<const R: usize, const C: usize>(
+        xs: [&[f32]; R],
+        w: impl Fn(usize, usize) -> float32x4_t,
+        whole: usize,
+    ) -> [[[f32; 16]; C]; R] {
+        assert!(whole % 16 == 0 && xs.iter().all(|row| row.len() >= whole));
         // SAFETY: NEON is part of aarch64; every load is of 4 floats that end at `whole` at most,
-        // inside every row (checked above), and every store inside `out`.
+        // inside every row (checked above), and an array of 4 vectors is one of 16 floats.
         unsafe {
             let mut acc = [[[vdupq_n_f32(0.0); 4]; C]; R];
             for c in (0..whole).step_by(16) {
                 for v in 0..4 {
                     let x: [float32x4_t; R] = std::array::from_fn(|i| vld1q_f32(xs[i].as_ptr().add(c + 4 * v)));
-                    let w: [float32x4_t; C] = std::array::from_fn(|j| vld1q_f32(ws[j].as_ptr().add(c + 4 * v)));
+                    let w: [float32x4_t; C] = std::array::from_fn(|j| w(j, c + 4 * v));
                     for i in 0..R {
                         for j in 0..C {
                             acc[i][j][v] = vaddq_f32(acc[i][j][v], vmulq_f32(w[j], x[i]));
@@ -2103,15 +2338,8 @@ mod neon {
                     }
                 }
             }
-            for i in 0..R {
-                for j in 0..C {
-                    for v in 0..4 {
-                        vst1q_f32(out[i][j].as_mut_ptr().add(4 * v), acc[i][j][v]);
-                    }
-                }
-            }
+            acc.map(|acc| acc.map(|acc| std::mem::transmute::<[float32x4_t; 4], [f32; 16]>(acc)))
         }
-        out
     }
 
     pub fn score4(scores: &mut [f32], q: &[f32], k: &[&[f16]], d: usize, scale: f32) {

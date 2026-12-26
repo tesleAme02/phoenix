@@ -79,11 +79,12 @@ impl Weight {
             false => k::matmul(y, a, self.data(), self.kind),
         }
     }
-    /// y[r] = row `first + r` . activation row 0, for as many rows as y holds, on this thread.
+    /// y[r * a.rows() + s] = row `first + r` . activation row s, for as many rows as y holds, on this
+    /// thread.
     pub(crate) fn rows(&self, y: &mut [f32], a: &Activations, first: usize) {
         match self.eights {
-            true => k::rows_eights(y, a, 0..1, self.data(), self.kind, first),
-            false => k::rows(y, a, 0..1, self.data(), self.kind, first),
+            true => k::rows_eights(y, a, 0..a.rows(), self.data(), self.kind, first),
+            false => k::rows(y, a, 0..a.rows(), self.data(), self.kind, first),
         }
     }
     /// `matmul` of one activation row, and `then` of each part of the outputs, with the row of the

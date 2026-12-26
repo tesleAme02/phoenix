@@ -1,8 +1,8 @@
 //! A team of the pool's threads that go through a token's layers together, as llama.cpp's threads
 //! do: each takes parts of each product as soon as it is free, and they wait for one another at a
-//! barrier, spinning, between one product and the next. With one row, as in writing, a product
-//! takes tens of microseconds, about as long as rayon took to hand it out and wait for the last
-//! thread.
+//! barrier, spinning, between one product and the next. With a row or a few, as in writing, a
+//! product takes tens of microseconds, about as long as rayon took to hand it out and wait for the
+//! last thread.
 //!
 //! Every member goes through the same parts and barriers in the same order: what the members do
 //! cannot branch by member around them.
@@ -107,6 +107,13 @@ impl Slots {
     /// `v` at `at`.
     pub(crate) fn put(&self, at: usize, v: &[f32]) {
         self.0[at..][..v.len()].iter().zip(v).for_each(|(s, v)| s.store(v.to_bits(), Relaxed));
+    }
+    /// `v`, which has a value of each of `rows` rows after another: each row's together, and `apart`
+    /// from the one before, from `at`.
+    pub(crate) fn put_rows(&self, at: usize, apart: usize, v: &[f32], rows: usize) {
+        for (i, v) in v.chunks_exact(rows).enumerate() {
+            v.iter().enumerate().for_each(|(s, v)| self.0[at + s * apart + i].store(v.to_bits(), Relaxed));
+        }
     }
     /// What is at `at`, as many as `out` holds.
     pub(crate) fn get(&self, at: usize, out: &mut [f32]) {

@@ -46,6 +46,29 @@ fn gemma_one_row_with_any_number_of_threads() {
     }
 }
 
+/// A few tokens at a time, as when guesses are checked, with any number of threads: the scores after
+/// each token are those of the whole text. Parts of 8 are twice the window, and 300 tokens go round
+/// the local layers' rings.
+#[test]
+fn gemma_few_rows_with_any_number_of_threads() {
+    let d = family("gemma4", "few");
+    let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+    let want = load(&d, 300).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
+    for threads in [1, 3, 4] {
+        let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads }).unwrap();
+        let (mut pos, mut sizes) = (0, (1..=8).cycle());
+        while pos < ids.len() {
+            let part = &ids[pos..ids.len().min(pos + sizes.next().unwrap())];
+            let got = m.forward_each(part, pos, &mut || false).unwrap().unwrap();
+            assert!(got == want[pos * 512..][..got.len()], "{} tokens after {pos}, {threads} threads", part.len());
+            pos += part.len();
+        }
+    }
+    // and only the last one's scores, or none, as in reading the end of a prompt
+    let mut m = load(&d, 8);
+    assert_eq!(go(&mut m, &ids[..13], 0), want[12 * 512..][..512]);
+}
+
 /// A part of 590 rows goes through the FFN in blocks of 256: the same as in parts of 7 or 100.
 #[test]
 fn gemma_blocks_of_rows_change_nothing() {

@@ -397,7 +397,7 @@ fn eights_give_the_same_bits() {
                 eight_row(kind, &by8, rows, r, &mut row);
                 assert!(row == plain[r * rb..][..rb], "{kind:?}, row {r} of {rows}");
             }
-            for n in [1, 2, 3, 4, 5, 8, 33, 70, 129] {
+            for n in [1, 2, 3, 4, 5, 6, 7, 8, 33, 70, 129] {
                 let a = activations(&noise(n * cols, 23 + n as u32), cols);
                 let (mut want, mut got) = (vec![0.0; n * rows], vec![1.0; n * rows]);
                 matmul(&mut want, &a, &plain, kind);
