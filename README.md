@@ -25,11 +25,12 @@ passage, as in an edit of code, it checks many tokens in one step.
 
 | Model | On the disk | Memory | Reads, tokens a second | Writes, tokens a second |
 |---|---|---|---|---|
-| Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 56 to 60 | 7 to 14 |
-| Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 57 to 61 | 7 |
-| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 129 | 16 to 18 |
+| Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 74 | 7 to 14 |
+| Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 60 | 7 to 8 |
+| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 124 to 130 | 16 to 18 |
 
-Measured on a Mac M1 with 8 GB, on the four fast cores of its CPU: [how, and when](docs/benchmark.md).
+Measured on a Mac M1 with 8 GB, on the four fast cores of its CPU and, to read, their matrix unit: [how, and
+when](docs/benchmark.md).
 The memory is the limit given to the whole program, and it keeps to it.
 
 It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
@@ -142,8 +143,8 @@ x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older o
 
 - **Against colibri's C engine**, with Qwen3-Coder and as many experts in memory, it read a long prompt
   3.4 times as fast and wrote 2.1 to 2.5 times as fast. It has become faster since.
-- **Against llama.cpp on the CPU**, with Gemma 4 and about the same memory, it reads a long prompt in 5 %
-  less time and writes 21 % faster after it. Of 60 programming tasks it solves 38, and llama.cpp 36.
+- **Against llama.cpp on the CPU**, with Gemma 4 and about the same memory, it reads a long prompt in 9 %
+  less time and writes 23 % faster after it. Of 60 programming tasks it solves 38, and llama.cpp 36.
 
 Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 

@@ -712,8 +712,80 @@ its 12 tools, which is done once: the other sessions take them from the disk, or
 answers took 78, 195 and 187 s.
 
 Reading slows down as the prompt grows, as each token attends to all those before it. Half way through
-this one, that is 45 % of Qwen3-Coder's time, 20 % of Gemma 4's and 13 % of Qwen3.6's, of whose layers
+this one, that was 45 % of Qwen3-Coder's time, 20 % of Gemma 4's and 13 % of Qwen3.6's, of whose layers
 only one in four attends.
+
+### Reading it on the matrix unit
+
+The Macs with Apple's processors have a unit that multiplies matrices, which only Apple's own library,
+Accelerate, uses. Since `62f52e6` attention goes to it while phoenix reads: 128 queries at a time over the
+same keys, which become floats 256 at a time. opencode's first request read whole, that commit and the one
+before in turns, 2026-12-25, the screen locked:
+
+| Model | `--ram` | Before, s | Now, s | | Peak, GB |
+|---|---|---|---|---|---|
+| Qwen3-Coder | 3.3 | 116.8 116.8 | 82.3 82.2 | 30 % less | 3.21 to 3.23 |
+| Qwen3.6 | 3.5 | 102.7 103.2 | 95.9 95.8 | 7 % less | 3.39 |
+| Gemma 4 E4B | 3.8 | 43.9 42.8 | 40.6 40.4 | 7 % less | 3.28 to 3.31 |
+
+It is the time to the first answer, which for the last two is a call that they write whole, 58 and 14 tokens.
+The answers are the same but for one line break of Qwen3-Coder's.
+
+The long prompt of the sections above, with `phoenix run` and `--ctx 4096`, and then 100 tokens, or 300 with
+Gemma 4 and llama.cpp b13660, in turn with it:
+
+| Model | `--ram` | Before, s | Now, s | | Now, tok/s | Writing before, tok/s | Now |
+|---|---|---|---|---|---|---|---|
+| Qwen3-Coder | 2.8 | 37.9 37.7 | 30.9 31.0 | 18 % less | 74 | 9.2 9.2 | 9.2 8.9 |
+| Qwen3.6 | 3.5 | 41.0 40.7 | 39.1 39.1 | 4 % less | 60 | 8.3 8.2 | 8.2 8.2 |
+| Gemma 4 E4B | 3.8 | 20.5 20.6 | 18.7 19.6 | 7 % less | 124 to 130 | 16.5 16.6 | 16.7 16.6 |
+| llama.cpp | | | 21.4 20.6 | | 114 to 118 | | 13.6 13.5 |
+
+These three texts do change, at their 39th, 43rd and 64th token: the scores of the two likeliest were within
+0.02, 0.04 and 0.14 of each other there, where the usual lead is 3 to 8, and now the other one wins.
+
+The longer the conversation, the more it gains. One that fills a context of 16,384, read once by each:
+
+| Model | `--ram` | Tokens | Before, s | Now, s | | Peak before, GB | Now |
+|---|---|---|---|---|---|---|---|
+| Qwen3-Coder | 3.3 | 15,654 | 810 | 412 | 49 % less | 3.10 | 3.12 |
+| Qwen3.6 | 3.5 | 15,973 | 378 | 311 | 18 % less | 3.36 | 3.36 |
+| Gemma 4 E4B | 3.8 | 16,011 | 203 | 148 | 27 % less | 3.47 | 3.46 |
+
+Half way through opencode's request, attention is now 5 % of the time in Gemma 4 and in Qwen3.6. The products
+with the weights are 92 % in Gemma 4, and 76 % in Qwen3.6, whose linear attention takes 10 to 14 %.
+
+A layer's attention on its own, for 256 tokens of a prompt, 4 threads, ms:
+
+| | After 1000 tokens | Now | After 5000 | Now |
+|---|---|---|---|---|
+| Qwen3-Coder | 16.5 | 6.8 | 101 | 44 |
+| Qwen3.6 | 15.5 | 5.4 | 92 | 30 |
+| Gemma 4, a layer that sees all | 15.1 | 5.8 | 152 | 31 |
+| Gemma 4, a layer that sees 512 | 4.7 | 2.1 | 4.8 | 2.0 |
+
+`cargo bench --bench kernels -- attention` measures it. Only a first message of some 20 tokens takes longer
+than before, a tenth of a millisecond more in each layer.
+
+**The same bits.** For the one token of writing the unit takes twice as long as the cores, so writing stays on
+them; and what is written must not depend on how the text before was read, whole, in parts or a token at a
+time. So both make every score and every output one sum in the values' order, with each product fused to it.
+Accelerate does so in products of 25,600 terms or more, and for keys of a multiple of 64 values, as these
+models' are: the 3872 sizes that phoenix may ask it for were compared one by one, on this M1 with macOS 26.
+Smaller products are filled with zeros, and other keys stay on the cores. phoenix asks the library of each
+Mac once, with three small attentions, and if its bits are others, or the system is older than macOS 15,
+where the library cannot be kept to one thread, all the attention stays on the cores.
+
+The cores lost little or nothing with the new order, as the next keys are now asked for in advance. With each
+layer's keys out of the caches, as they are when writing, a token's attention after 5000 others went from
+0.68 to 0.58 ms a layer in Qwen3-Coder, from 0.56 to 0.58 in Qwen3.6 and from 1.26 to 1.11 in Gemma 4.
+
+**The memory.** The scores of 128 queries over a long conversation are not small, so those of four threads
+take 16 MB at most in up to 65,000 tokens, more than fit in 4 GB: past 8000 fewer queries go together, and
+attention is some 10 % slower at 16,000 than it would be.
+
+The new order changes the last bits of the scores, on every ARM machine. The [exam](#the-exam) has not been
+taken again yet.
 
 ### What it costs to follow a schema
 

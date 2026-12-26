@@ -26,7 +26,7 @@ does not fit. `phoenix doctor model --ram 3.5 --ctx 16384` says it without loadi
 | Model | `--ram` | Longest `--ctx` that fits | Good for |
 |---|---|---|---|
 | Qwen3.6-35B-A3B, Q3_K_M | 3.5 | some 27,000 | agents, with tools and long tasks |
-| Qwen3-Coder-30B-A3B, Q2_K | 2.8 | some 12,000; 16,384 from 3.3 | code; the slowest to read a long prompt |
+| Qwen3-Coder-30B-A3B, Q2_K | 2.8 | some 12,000; 16,384 from 3.3 | code |
 | Gemma 4 E4B, Q4_K_M | 3.8 | some 24,000 | chatbots: the first to answer, and the fastest |
 
 The examples take the address and [your key](api-keys.md) from the environment, as both libraries do:
@@ -171,10 +171,10 @@ too long. phoenix answers with an error, `context_length_exceeded`, to one that 
 
 ## What makes it wait
 
-Reading. On a Mac M1, the 5000 tokens with which an agent for code starts take Gemma 4 a minute, and
-Qwen3.6 and Qwen3-Coder two or three. What was read before is not read again: the questions that follow
-take seconds, and so does the first one of another session, as it has the same instructions and tools. For
-that:
+Reading. On a Mac M1, the 5000 tokens with which an agent for code starts take Gemma 4 some 40 seconds, and
+Qwen3.6 and Qwen3-Coder a minute and a half; on a hot or busy Mac, half as long again. What was read before
+is not read again: the questions that follow take seconds, and so does the first one of another session, as
+it has the same instructions and tools. For that:
 
 - **What changes goes last.** Everything after the first change is read again. The time or the user's name
   in the first line of the instructions costs all of them each time: put them at the end, or in the last
