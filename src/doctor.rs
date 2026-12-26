@@ -67,7 +67,7 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
             match Model::drafter_lacks(&gguf, options) {
                 None => {}
                 Some(0) => println!("ok   its drafter fits too, and guesses ahead"),
-                Some(n) => println!("note its drafter does not fit: it needs {:.2} GB more (--ram)", gb(n)),
+                Some(n) => println!("note its drafter does not fit: it needs {:.2} GB more (--ram)", (gb(n) * 100.0).ceil() / 100.0),
             }
         }
         Err(Error::OutOfMemory(e)) => say(false, e),

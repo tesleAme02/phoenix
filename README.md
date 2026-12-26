@@ -28,6 +28,7 @@ passage, as in an edit of code, it checks many tokens in one step.
 | Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 74 | 7 to 14 |
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 60 | 7 to 8 |
 | Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 124 to 130 | 16 to 18 |
+| the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 124 to 130 | 25 to 39 |
 
 Measured on a Mac M1 with 8 GB, on the four fast cores of its CPU and, to read, their matrix unit: [how, and
 when](docs/benchmark.md).
@@ -67,6 +68,21 @@ weights in any of ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NV
 Only the experts come from the disk, and the embedding when a model has an output of its own, as
 Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
 memory, in models without experts too.
+
+### A drafter for Gemma 4
+
+Google publishes with gemma-4-E4B-it a small model that guesses what it will write next. phoenix checks up
+to three guesses in the step of one token, and keeps those that Gemma would have written: **the same text,
+1.4 to 2.2 times as fast**. Download `model.safetensors`, of 159 MB, from
+[google/gemma-4-E4B-it-assistant](https://huggingface.co/google/gemma-4-E4B-it-assistant), and leave it in a
+directory `drafter` inside the model's:
+
+```
+model/drafter/model.safetensors
+```
+
+There is nothing to set. It takes 85 MB of `--ram`; if they do not fit, phoenix works without it, and says how
+much is missing.
 
 ## The server
 
@@ -144,7 +160,8 @@ x86 processors need AVX2 and FMA (Intel since 2013, AMD since 2015). For older o
 - **Against colibri's C engine**, with Qwen3-Coder and as many experts in memory, it read a long prompt
   3.4 times as fast and wrote 2.1 to 2.5 times as fast. It has become faster since.
 - **Against llama.cpp on the CPU**, with Gemma 4 and about the same memory, it reads a long prompt in 9 %
-  less time and writes 23 % faster after it. Of 60 programming tasks it solves 38, and llama.cpp 36.
+  less time and writes 23 % faster after it, neither of them with a drafter. Of 60 programming tasks it
+  solves 38, and llama.cpp 36.
 
 Measurements, method and limits: [docs/benchmark.md](docs/benchmark.md).
 

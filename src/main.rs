@@ -167,7 +167,7 @@ fn drafter(model: &Model) -> String {
     match model.drafter() {
         None => String::new(),
         Some(0) => ", a drafter that guesses ahead".into(),
-        Some(lacks) => format!(", and no room for its drafter: {:.2} GB more (--ram)", lacks as f64 / 1e9),
+        Some(lacks) => format!(", and no room for its drafter: {:.2} GB more (--ram)", (lacks as f64 / 1e7).ceil() / 100.0),
     }
 }
 

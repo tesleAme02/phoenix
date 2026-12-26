@@ -27,7 +27,7 @@ does not fit. `phoenix doctor model --ram 3.5 --ctx 16384` says it without loadi
 |---|---|---|---|
 | Qwen3.6-35B-A3B, Q3_K_M | 3.5 | some 27,000 | agents, with tools and long tasks |
 | Qwen3-Coder-30B-A3B, Q2_K | 2.8 | some 12,000; 16,384 from 3.3 | code |
-| Gemma 4 E4B, Q4_K_M | 3.8 | some 24,000 | chatbots: the first to answer, and the fastest |
+| Gemma 4 E4B, Q4_K_M | 3.8 | some 24,000; 18,900 with its drafter | chatbots: the first to answer, and the fastest |
 
 The examples take the address and [your key](api-keys.md) from the environment, as both libraries do:
 
@@ -37,6 +37,9 @@ export OPENAI_API_KEY=sk-phoenix-...
 ```
 
 Without keys any text will do for the second, but the library wants one.
+
+With [the drafter that Google makes for it](../README.md#a-drafter-for-gemma-4), Gemma 4 writes the same
+text 1.4 to 2.2 times as fast.
 
 ## A chatbot
 

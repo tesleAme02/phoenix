@@ -226,7 +226,7 @@ fn conversations_with_a_drafter() {
 }
 
 /// Against a plain version, in floats and a product at a time, which was tried first: with the real
-/// drafter, its first guess after each token of eight texts by the real Gemma came right 73 times in
+/// drafter, its first guess after each token of eight texts by the real Gemma came right 72 times in
 /// 100. The weights' 8 bits change what a drafter of random numbers guesses at a few steps.
 #[test]
 fn guesses_what_a_plain_version_does() {

@@ -393,6 +393,10 @@ GPU's two likeliest are within 0.04 and its own rounding widens that up to 0.19:
 the CPU differ. Before the kernels of [reading with Q4_K and Q6_K](#reading-with-q4_k-and-q6_k),
 phoenix was as far from the GPU: 0.017, 0.009 and 0.007 at nine steps in ten.
 
+Since a prompt's attention goes to [the matrix unit](#reading-it-on-the-matrix-unit) phoenix picks the GPU's
+likeliest at 597 of the 600, and the other three are near ties too; it is as far from it as before, 0.017, 0.015 and
+0.007 at nine steps in ten. Writing [with its drafter](#with-its-drafter) changes nothing of this.
+
 Served, it asked for the weather tool as both OpenAI's and Anthropic's APIs say, with the city and
 the days, and then answered from what the tool gave. Thinking on the tank's problem, it wrote 1715
 characters of thoughts to llama.cpp's 1819, beginning with the same words; both found 36/7 hours.
@@ -601,6 +605,62 @@ On a quiet Mac a token takes 54.2 ms instead of 55.7, less than the 4 ms it wait
 still wait for one another at some 300 barriers a token, and each doing on its own what one did
 before takes as long as one did. Where other programs hold the cores, rayon's threads fall asleep between products and
 wait to be woken, and the team writes half as fast again.
+
+### With its drafter
+
+Google publishes with gemma-4-E4B-it a small model that guesses what it is going to write,
+[gemma-4-E4B-it-assistant](https://huggingface.co/google/gemma-4-E4B-it-assistant): four layers that attend to
+the keys and values that Gemma keeps, starting from the state that gave the last token. Gemma checks up to
+three guesses in the step of the next token and keeps those that it would have written. Eight requests of 32 to
+290 tokens and 150 tokens after each, and the long prompt and 300, with `phoenix run --ram 3.8`; each pair in
+turns, 2026-12-26, the Mac on battery with its screen locked:
+
+| Request | Alone, tok/s | With it | Steps | | Peak, GB |
+|---|---|---|---|---|---|
+| JSON: eight capitals | 18.1 | 38.8 | 149 to 46 | 2.1 times | 3.00 to 3.08 |
+| a web page | 18.1 | 39.2 | 149 to 46 | 2.2 times | 2.99 to 3.10 |
+| a Python class and its tests | 18.3 | 35.5 | 149 to 57 | 1.9 times | 3.00 to 3.08 |
+| a change in a file | 18.9 | 30.5 | 134 to 61 | 1.6 times | 3.06 to 3.13 |
+| a Rust function and its tests | 18.2 | 29.4 | 149 to 66 | 1.6 times | 2.99 to 3.10 |
+| advice, in Spanish | 18.4 | 29.1 | 149 to 78 | 1.6 times | 2.98 to 3.08 |
+| a summary, in Spanish | 17.9 | 28.6 | 149 to 75 | 1.6 times | 2.98 to 3.07 |
+| an explanation | 18.3 | 25.6 | 149 to 93 | 1.4 times | 3.00 to 3.07 |
+| after the long prompt | 16.5 | 26.3 | 299 to 139 | 1.6 times | 3.25 to 3.33 |
+
+**The same text.** All nine are, byte for byte, and so are the 17 answers of a server to the first eight, greedy
+and with a temperature of 1 and a seed, and to one that had to follow a schema. A step gives each token the
+scores that it would have alone, to the bit, so what is picked from them is the same.
+
+**What a step takes.** Its weights, 2.99 GB, come from memory once for up to four tokens, and that is most of what
+one takes. After 1214 tokens, ms:
+
+| Tokens in the step | 1 | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| Before | 57 | 87 | 117 | 119 | 178 | 171 |
+| Now | 57 | 63 | 74 | 88 | 137 | 170 |
+
+Each guess takes 0.5 ms more. After its first four tokens a step goes past the weights again, so no more than
+three are checked. After 6555 tokens they take 64, 73, 87 and 106 ms, and took 68, 74, 98 and 114 while each token
+of the step read the conversation on its own.
+
+**When it guesses.** Its first guess after a token is right 72 times of 100 in these texts, and it says how likely
+each one is: those it calls 0.9 likely or more are right 93 times of 100, and below that they are right less often
+than it says, 38 of 100 between 0.5 and 0.6. One is checked if it is likelier than 0.3, two if both together are
+likelier than 0.6, and three than 0.75, which is about the best of a grid tried on the guesses recorded in the eight
+texts; chosen for each text from the other seven, they take the same time. With 0.5 for the three a token takes 1 %
+longer, and 3 % with a temperature of 1.
+
+**The memory.** The file has 159 MB in BF16. It is kept as Q8_0, 85 MB, and guesses as well: after 664 tokens of
+four of the texts it offered 605 first guesses and 408 were right; in 32-bit floats, 609 and 411. With `--ram 3.8`
+it fits beside a context of up to some 18,900 tokens. Serving three turns that end at 7988 tokens with `--ram 3.65`,
+about the least that leaves it room in a context of 8192, the peak was 3.44 GB, and 3.36 without it; the same
+answers.
+
+**A passage that is copied** is still guessed from the text itself, up to 31 tokens at once, once 16 have been
+repeated; until then the drafter does it. A class of 29 lines with a method renamed, 220 tokens: 38 tok/s alone and
+55 with it. A file of 72 lines with a struct renamed: 48 and 57. A text with its spelling corrected: 19 and 35.
+
+The file measured has the SHA-256 `12875062fc25c51e8fa9b62abd2de7ad48b7d63f8559d5d604fbd5a3d6bcff16`.
 
 ### The exam
 

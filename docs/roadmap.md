@@ -78,8 +78,14 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    recorren juntos las capas de cada token, como los de llama.cpp: con otros programas ocupando los
    núcleos escribe la mitad más rápido que repartiendo cada producto con rayon. Detalles en
    [benchmark.md](benchmark.md).
-   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores (la memoria
-   recurrente no se puede rebobinar) y la cabeza MTP, y los otros tamaños de Gemma 4.
+   **Gemma 4 escribe el mismo texto de 1,4 a 2,2 veces más rápido (2026-12-26):** con el modelo ayudante que
+   publica Google, que adivina hasta tres tokens, y Gemma los comprueba en el paso del siguiente. De 18 a entre
+   25 y 39 tokens por segundo en ocho peticiones, y de 16,5 a 26,3 tras el prompt largo; ocupa 85 MB dentro de
+   `--ram`. Para eso, un paso de hasta cuatro tokens recorre los pesos una sola vez: cuatro tardan 88 ms donde
+   tardaban 119, y uno, 57. El texto sale idéntico, también sirviendo, con temperatura y semilla o con un
+   esquema ([medidas](benchmark.md#with-its-drafter)).
+   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
+   memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
@@ -117,7 +123,8 @@ los núcleos, con los mismos bits. Cambia los últimos decimales, y con ellos m�
 del examen, donde Qwen3.6 y Gemma 4 resuelven tantas de las 60 tareas como antes y una más de las 21
 ([notas](benchmark.md#the-exam)).
 **Siguiente:** leer más rápido pasa ya por los productos con los pesos: son el 92 % del tiempo de lectura de
-Gemma 4 y el 76 % del de Qwen3.6.
+Gemma 4 y el 76 % del de Qwen3.6. Y escribir más rápido con Gemma 4, por los mismos: en un paso de cuatro tokens
+los de Q4_K y Q6_K son el 81 %, y su núcleo va ya al 87 % de lo que permite el procesador.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
 necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 
