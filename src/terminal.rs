@@ -63,7 +63,7 @@ pub fn chat(engine: &mut Engine, template: &Template, system: Option<&str>, temp
         let mut answer = Vec::new();
         println!();
         let sampling = Sampling { temperature, top_p: 0.9, ..Default::default() };
-        let request = Request { prompt: &prompt, once: 0, max_tokens: usize::MAX, sampling, seed: None, guide: None };
+        let request = Request { prompt: &prompt, opening: 0, once: 0, max_tokens: usize::MAX, sampling, seed: None, guide: None };
         match engine.answer(&request, &mut Screen { answer: &mut answer }) {
             Ok(r) => {
                 let rate = r.made as f64 / r.time.as_secs_f64().max(1e-9);

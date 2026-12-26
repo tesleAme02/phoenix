@@ -29,7 +29,10 @@ fn start_with(name: &str, context: usize, settings: Settings, template: &str) ->
 }
 
 fn start_as(name: &str, context: usize, settings: Settings, template: &str, generation: Value) -> SocketAddr {
-    let dir = edited(name, |_| ());
+    start_in(edited(name, |_| ()), context, settings, template, generation)
+}
+
+fn start_in(dir: Edited, context: usize, settings: Settings, template: &str, generation: Value) -> SocketAddr {
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
     std::fs::write(dir.0.join("generation_config.json"), generation.to_string()).unwrap();
     let (mut engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
@@ -843,6 +846,28 @@ fn conversations_take_turns() {
             assert!(turn < 2 || all - held < 150, "turn {turn}: {held} of {all}");
             talk.extend([a["choices"][0]["message"].clone(), json!({"role": "user", "content": "Go on."})]);
         }
+    }
+}
+
+/// The instructions and the tools of an agent are read for its first task only, also by the models
+/// that cannot go back to them, and whatever comes in between.
+#[test]
+fn instructions_are_read_once() {
+    for arch in ["qwen35", "gemma4"] {
+        let to = start_in(family(arch, "api-instructions"), 4096, settings(), TEMPLATE, json!({}));
+        let look = json!({"name": "look", "description": "Looks at the sea. ".repeat(40), "parameters": {"type": "object"}});
+        let ask = |system: &str, question: &str, tools: Value| {
+            let talk = json!([{"role": "system", "content": system}, {"role": "user", "content": question}]);
+            let (s, a) = post(to, "/v1/chat/completions", json!({"messages": talk, "tools": tools, "max_tokens": 4, "temperature": 0}));
+            assert_eq!(s, 200, "{a}");
+            let count = |v: &Value| v.as_u64().unwrap();
+            count(&a["usage"]["prompt_tokens"]) - count(&a["usage"]["prompt_tokens_details"]["cached_tokens"])
+        };
+        let tools = json!([{"type": "function", "function": look}]);
+        assert!(ask("You help. ", "What is a hill?", tools.clone()) > 400);
+        ask("Name this. ", &"The sea and a hill. ".repeat(60), json!([]));
+        let new = ask("You help. ", "And the sea, is it big?", tools);
+        assert!(new < 100, "{arch}: {new} tokens were read");
     }
 }
 

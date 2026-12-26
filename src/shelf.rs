@@ -14,6 +14,9 @@ const LEAST: usize = 256;
 pub(crate) const TAIL: usize = 16;
 /// The conversations whose prompts are remembered, to know when they go on.
 const SEEN: usize = 32;
+/// The beginnings kept before anybody else started with them, at most: they are of no use where each
+/// conversation has other instructions, as when these carry what was found for its question.
+const GUESSES: usize = 4;
 
 pub struct Shelf {
     dir: PathBuf,
@@ -65,9 +68,10 @@ impl Shelf {
     }
 
     /// Before the model reads the prompt `ids`: what it holds is kept if somebody may come back for
-    /// it, and what was kept of this conversation is brought back. Where to `keep` the beginning
-    /// that it shares with others, if it has to be read again.
-    pub fn turn(&mut self, model: &mut Model, held: &mut Vec<u32>, ids: &[u32], text: &Text) -> Option<usize> {
+    /// it, and what was kept of this conversation is brought back. Where to `keep` what has to be
+    /// read again of the beginning that others had too, and of the first `opening` tokens, which
+    /// others will have.
+    pub fn turn(&mut self, model: &mut Model, held: &mut Vec<u32>, ids: &[u32], opening: usize, text: &Text) -> Vec<usize> {
         // one token has to be computed, to know what follows it
         let most = &ids[..ids.len() - 1];
         let same = common(held, most);
@@ -91,14 +95,22 @@ impl Shelf {
         }
 
         let shared = self.seen.iter().map(|p| common(p, ids)).max().unwrap_or(0);
+        // some can go back to it in the conversation itself
+        let guess = !model.goes_back() && self.saved.iter().filter(|s| s.fixed && !s.used).count() < GUESSES;
         self.seen.push(ids.into());
         if self.seen.len() > SEEN {
             self.seen.remove(0);
         }
-        // where the message in which they part starts: others will part somewhere else in it
-        let start = ids[..shared].iter().rposition(|&id| text.is_special(id)).map_or(0, |i| i + 1);
-        let at = if shared < start + LEAST { start } else { shared - TAIL };
-        (at >= known + LEAST).then_some(at)
+        let mut places = vec![known];
+        for shared in [shared, if guess { opening } else { 0 }] {
+            // where the message in which they part starts: others will part somewhere else in it
+            let start = ids[..shared].iter().rposition(|&id| text.is_special(id)).map_or(0, |i| i + 1);
+            let at = if shared < start + LEAST { start } else { shared - TAIL };
+            if at >= places[places.len() - 1] + LEAST {
+                places.push(at);
+            }
+        }
+        places.split_off(1)
     }
 
     /// Writes what the model holds: a conversation, or the `beginning` of several. What was used the
@@ -203,14 +215,14 @@ mod tests {
             // the first one is lost: until it came back, nobody knew that it would
             for turn in 0..4 {
                 for i in [1, 2] {
-                    shelf.turn(&mut m, &mut held, &talk(i, turn), &text);
+                    shelf.turn(&mut m, &mut held, &talk(i, turn), 0, &text);
                     assert_eq!((turn, i) > (1, 1), common(&held, &talk(i, turn)) > 256, "{arch}, turn {turn} of {i}");
                     read(&mut m, &mut held, &talk(i, turn));
                 }
             }
             assert_eq!(shelf.saved.len(), 2, "{arch}");
             shelf.saved.iter().for_each(|s| s.file.set_len(5000).unwrap());
-            shelf.turn(&mut m, &mut held, &talk(1, 4), &text);
+            shelf.turn(&mut m, &mut held, &talk(1, 4), 0, &text);
             assert!(held.is_empty(), "{arch}");
             assert_eq!(read(&mut m, &mut held, &talk(1, 4)), read(&mut load(), &mut Vec::new(), &talk(1, 4)), "{arch}");
         }

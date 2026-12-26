@@ -696,18 +696,24 @@ a token takes 98 KB in Qwen3-Coder, 20 in Qwen3.6 and 16 in Gemma 4, and a conve
 ## An agent for code
 
 [opencode](https://opencode.ai) 2.4.5, set as in [the guide](agents.md#a-program-that-exists-already), with
-`--ctx 16384` and in a box without network. A program of four lines should print 5 and prints -1: it is
-asked to find the bug, fix the file and run it. 2026-12-25, the Mac with its screen locked:
+`--ctx 16384` and in a box without network. Three tasks, each in a session of its own: a program of four
+lines should print 5 and prints -1, and it has to find the bug, fix the file and run it; to say what the
+program does; and to write another one and run it. 2026-12-25, the Mac with its screen locked:
 
-| Model | `--ram` | First request | Its first answer | The whole task | Peak, GB |
-|---|---|---|---|---|---|
-| Gemma 4 E4B | 3.8 | 4615 tokens | 69 s | 96 s, 8 requests | 3.30 |
-| Qwen3.6 | 3.5 | 5138 tokens | 113 s | 160 s, 5 requests | 3.45 |
+| Model | `--ram` | What it reads first | Its first answer | The first task | The other two | Peak, GB |
+|---|---|---|---|---|---|---|
+| Gemma 4 E4B | 3.8 | 4615 tokens | 49 s | 62 s | 8 and 8 s | 3.29 |
+| Qwen3.6 | 3.5 | 5138 tokens | 125 s | 174 s | 28 and 42 s | 3.47 |
+| Qwen3-Coder | 3.3 | 5197 tokens | 153 s | 228 s | 25 and 35 s | 3.18 |
 
-Both fixed it and ran it to see. Nearly all the time goes in reading opencode's instructions and the
-descriptions of its 12 tools, once: the requests that follow bring 13 to 95 new tokens and take 2 to 26 s,
-writing included. The same task twice more on the same server, with Gemma, each in a session of its own:
-41 and 42 s, as the beginning came back from the disk and one token of the 4615 was read.
+All of them did the three. Most of the time goes in reading opencode's instructions and the descriptions of
+its 12 tools, which is done once: the other sessions take them from the disk, or from memory, and read 19 to
+29 tokens before their first answer. On the same Mac after an hour of work, which has no fan, the first
+answers took 78, 195 and 187 s.
+
+Reading slows down as the prompt grows, as each token attends to all those before it. Half way through
+this one, that is 45 % of Qwen3-Coder's time, 20 % of Gemma 4's and 13 % of Qwen3.6's, of whose layers
+only one in four attends.
 
 ### What it costs to follow a schema
 
@@ -716,4 +722,5 @@ writing included. The same task twice more on the same server, with Gemma, each 
 | Model | In words, tok/s | With the schema |
 |---|---|---|
 | Qwen3-Coder, `--ram 2.8` | 9.3 9.5 | 9.2 9.4 |
+| Qwen3.6, `--ram 3.5` | 6.4 6.1 | 6.3 6.1 |
 | Gemma 4 E4B, `--ram 3.6` | 13.0 13.6 | 13.7 13.9 |

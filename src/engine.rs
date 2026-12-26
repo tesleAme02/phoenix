@@ -13,8 +13,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Tokens too few to be read apart from the rest: each part of a prompt asks the disk for its experts.
+const NEAR: usize = 64;
+
 pub struct Request<'a> {
     pub prompt: &'a str,
+    /// How many of its first bytes other conversations are likely to start with: what comes before
+    /// the first message.
+    pub opening: usize,
     /// How many of its last bytes are for this answer only: the next prompt will not have them.
     pub once: usize,
     pub max_tokens: usize,
@@ -162,24 +168,28 @@ impl Engine {
         }
         let once = self.text.encode(&r.prompt[r.prompt.len() - r.once..]).map_err(Failure::Engine)?.len();
         let stays = n.saturating_sub(once).max(1);
-        let split = self.shelf.as_mut().and_then(|s| s.turn(model, held, &ids[..stays], &self.text));
+        let opening = self.text.prompt(&r.prompt[..r.opening]).map_err(Failure::Engine)?.len().min(stays);
+        let splits = self.shelf.as_mut().map_or(Vec::new(), |s| s.turn(model, held, &ids[..stays], opening, &self.text));
         // at least one token has to be computed, to know what follows it
         held.truncate(model.rewind(common(held, &ids[..n - 1])));
         let known = held.len();
         sink.accept(n, known).map_err(Failure::Sink)?;
-        // the next prompt is this one up to its end, where templates write past answers another way
-        let mark = if model.one_way() { stays.saturating_sub(TAIL) } else { n };
+        // the next prompt is this one up to its end, where templates write past answers another way: it
+        // goes on from there, or from a beginning that is kept near it
+        let end = stays.saturating_sub(TAIL);
+        let near = splits.iter().copied().filter(|&at| at <= end && at + NEAR > end).max();
+        let mark = if model.one_way() { near.unwrap_or(end) } else { n };
         let clock = model.clock();
         let mut scores = Vec::new();
         let mut control = None;
         while held.len() < n && control.is_none() {
             // a part at a time, so that a prompt cancelled half way keeps what it read
-            let end = [split.unwrap_or(n), mark, n].into_iter().filter(|&end| end > held.len()).min().unwrap_or(n);
+            let end = splits.iter().copied().chain([mark, n]).filter(|&end| end > held.len()).min().unwrap_or(n);
             let part = held.len()..(held.len() + model.chunk()).min(end);
             let r = step(model, &ids[part.clone()], part.start, false, sink);
             if let Ok(Step::Scores(_)) = r {
                 held.extend(&ids[part]);
-                if let Some(shelf) = self.shelf.as_mut().filter(|_| split == Some(held.len())) {
+                if let Some(shelf) = self.shelf.as_mut().filter(|_| splits.contains(&held.len())) {
                     shelf.keep(model, held, true, None);
                 }
                 if held.len() == mark {

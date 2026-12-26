@@ -142,6 +142,8 @@ enum Shape {
 struct Ask {
     shape: Shape,
     prompt: String,
+    /// The bytes at its beginning that other conversations will have too.
+    opening: usize,
     /// The bytes at its end that the next one will not have.
     once: usize,
     tools: Vec<Json>,
@@ -442,9 +444,9 @@ impl Server {
         let own = get("enable_thinking").or_else(|| get("chat_template_kwargs")?.get("enable_thinking"));
         let asked = if own.is_some() { flag(own, "enable_thinking")? } else { effort.unwrap_or(budget.is_some()) };
         let think = asked && budget != Some(0);
-        let (prompt, open) = match shape {
+        let (prompt, opening, open) = match shape {
             Shape::Text => match get("prompt") {
-                Some(Json::String(s)) if !s.is_empty() => (s.clone(), true),
+                Some(Json::String(s)) if !s.is_empty() => (s.clone(), 0, true),
                 _ => return Err(invalid("`prompt` must be a string, and not empty.", "prompt")),
             },
             _ => self.prompt(get("messages"), &tools, schema.as_ref(), closed, think)?,
@@ -473,6 +475,7 @@ impl Server {
         };
         Ok(Ask {
             shape,
+            opening,
             once: prompt.rfind(NO_CALLS).filter(|_| closed).map_or(0, |at| prompt.len() - at),
             prompt,
             max_tokens,
@@ -491,9 +494,16 @@ impl Server {
         })
     }
 
-    /// What the model reads, and whether it goes on with what is already begun. `closed` if it sees
-    /// tools that it may not call.
-    fn prompt(&self, raw: Option<&Json>, tools: &[Json], schema: Option<&Json>, closed: bool, think: bool) -> Answer<(String, bool)> {
+    /// What the model reads, how many of its bytes are the instructions and the tools, and whether it
+    /// goes on with what is already begun. `closed` if it sees tools that it may not call.
+    fn prompt(
+        &self,
+        raw: Option<&Json>,
+        tools: &[Json],
+        schema: Option<&Json>,
+        closed: bool,
+        think: bool,
+    ) -> Answer<(String, usize, bool)> {
         let mut messages = messages(raw)?;
         if let Some(schema) = schema {
             // it could write nothing else, but it does better if it knows
@@ -522,7 +532,12 @@ impl Server {
         }
         let tools = (!tools.is_empty()).then(|| Json::Array(tools.to_vec()));
         let prompt = template.render(&messages, tools.as_ref(), open, think).map_err(|e| invalid(e.to_string(), "messages"))?;
-        Ok((prompt, open))
+        // as far as a conversation that asks something else would say the same
+        let system = messages.iter().take_while(|m| m["role"] == "system").count();
+        let other = [&messages[..system], &[json!({"role": "user", "content": ""})]].concat();
+        let other = template.render(&other, tools.as_ref(), false, think).unwrap_or_default();
+        let opening = prompt.chars().zip(other.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+        Ok((prompt, opening, open))
     }
 
     fn generate(&self, http: &mut Http, ask: &Ask) -> Answer<()> {
@@ -562,6 +577,7 @@ impl Server {
         };
         let request = Request {
             prompt: &ask.prompt,
+            opening: ask.opening,
             once: ask.once,
             max_tokens: ask.max_tokens,
             sampling: ask.sampling,

@@ -163,7 +163,10 @@ fn conversations_leave_nothing_behind() {
         let ask = |e: &mut Engine, prompt: &str, patience| {
             let mut page = Page { patience, ..Default::default() };
             let r = e
-                .answer(&Request { prompt, once: 0, max_tokens: 20, sampling: Sampling::default(), seed: None, guide: None }, &mut page)
+                .answer(
+                    &Request { prompt, opening: 0, once: 0, max_tokens: 20, sampling: Sampling::default(), seed: None, guide: None },
+                    &mut page,
+                )
                 .unwrap();
             (String::from_utf8_lossy(&page.text).into_owned(), r)
         };
@@ -180,8 +183,11 @@ fn conversations_leave_nothing_behind() {
         }
         // what is known is not read again: 16 tokens of the prompt at most
         let mut page = Page::default();
-        e.answer(&Request { prompt: &first, once: 0, max_tokens: 1, sampling: Sampling::default(), seed: None, guide: None }, &mut page)
-            .unwrap();
+        e.answer(
+            &Request { prompt: &first, opening: 0, once: 0, max_tokens: 1, sampling: Sampling::default(), seed: None, guide: None },
+            &mut page,
+        )
+        .unwrap();
         assert!(page.steps <= 8, "{arch}: {} layers", page.steps);
     }
 }
@@ -208,11 +214,11 @@ impl Shelved {
         self.dir.0.join("shelf").exists()
     }
     fn ask(&mut self, prompt: &str) -> (String, Report) {
-        self.ask_once(prompt, 0)
+        self.ask_with(prompt, 0, 0)
     }
     /// The answer has to be that of a new engine.
-    fn ask_once(&mut self, prompt: &str, once: usize) -> (String, Report) {
-        let request = Request { prompt, once, max_tokens: 12, sampling: Sampling::default(), seed: None, guide: None };
+    fn ask_with(&mut self, prompt: &str, opening: usize, once: usize) -> (String, Report) {
+        let request = Request { prompt, opening, once, max_tokens: 12, sampling: Sampling::default(), seed: None, guide: None };
         let (mut page, mut other) = (Page::default(), Page::default());
         let r = self.engine.answer(&request, &mut page).unwrap();
         Shelved::fresh(&self.dir).answer(&request, &mut other).unwrap();
@@ -267,7 +273,7 @@ fn what_is_said_once() {
         for turn in 0..5 {
             for i in 0..2 {
                 let note = words(40, 90 + turn);
-                let (answer, r) = s.ask_once(&format!("{}{note}", talks[i]), note.len());
+                let (answer, r) = s.ask_with(&format!("{}{note}", talks[i]), 0, note.len());
                 assert!((turn, i) < (2, 0) || r.held + 18 >= last[i], "{arch}, turn {turn} of {i}: {} of {}", r.held, last[i]);
                 last[i] = text.encode(&talks[i]).unwrap().len();
                 talks[i] += &format!("{answer}{}", words(12, turn));
@@ -292,6 +298,66 @@ fn beginnings_are_kept_too() {
             let held = read(i);
             assert!(held > 380, "{arch}: {held} tokens were held");
         }
+    }
+}
+
+/// Told where the instructions end, a model that could not go back to them has them for the second
+/// conversation already.
+#[test]
+fn instructions_are_read_once() {
+    for arch in FAMILIES {
+        let mut s = Shelved::new(arch, "instructions", |_| 1 << 30);
+        let (back, mut others) = (s.engine.model.goes_back(), 40..);
+        // the tasks of one agent, and in between something else
+        let mut held = |agent: usize, task: usize| {
+            let start = words(200, agent) + "<|endoftext|>";
+            let held = s.ask_with(&(start.clone() + &words(20, task)), start.len(), 0).1.held;
+            s.ask(&words(160, others.next().unwrap()));
+            held
+        };
+        assert!(held(1, 11) < 16);
+        if !back {
+            let n = held(1, 12);
+            assert!(n > 380, "{arch}: {n} tokens were held");
+        }
+        // a program that says something else each time stops writing: these are the last ones
+        for agent in 2..9 {
+            assert!(held(agent, 20) < 16);
+        }
+        assert_eq!((held(2, 30) > 380, held(8, 30) > 380), (!back, false), "{arch}");
+        assert!(held(8, 31) > 380, "{arch}: as without being told");
+    }
+}
+
+/// Of instructions that change half way, what several share is kept as well.
+#[test]
+fn instructions_that_change() {
+    for arch in FAMILIES {
+        let mut s = Shelved::new(arch, "change", |_| 1 << 30);
+        for i in 0..3 {
+            let start = format!("{}<|endoftext|>{}<|endoftext|>", words(200, 1), words(200, 10 + i));
+            let held = s.ask_with(&(start.clone() + &words(10, 20 + i)), start.len(), 0).1.held;
+            assert_eq!(held > 380, i == 2, "{arch}, {i}: {held} tokens were held");
+            s.ask(&words(160, 30 + i));
+        }
+    }
+}
+
+/// A part of the prompt more would ask for the experts of a few tokens apart.
+#[test]
+fn to_keep_the_instructions_takes_no_longer() {
+    for arch in ["qwen35moe", "qwen35"] {
+        let start = words(200, 1) + "<|endoftext|>";
+        let steps = |opening| {
+            let mut s = Shelved::new(arch, "parts", |_| 1 << 30);
+            let (prompt, mut page) = (start.clone() + &words(10, 2), Page::default());
+            let sampling = Sampling::default();
+            let request = Request { prompt: &prompt, opening, once: 0, max_tokens: 1, sampling, seed: None, guide: None };
+            s.engine.answer(&request, &mut page).unwrap();
+            assert_eq!(s.wrote(), opening > 0);
+            page.steps
+        };
+        assert_eq!(steps(start.len()), steps(0), "{arch}");
     }
 }
 
