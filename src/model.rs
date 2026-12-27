@@ -6,8 +6,10 @@ use crate::draft::Draft;
 use crate::gemma::{self, Drafter, Gemma};
 use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
 use crate::kernels::{self as k, Activations};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::metal;
 use crate::reader::{self, Reader};
-use crate::sys::{self, AlignedBuf};
+use crate::sys::{self, AlignedBuf, Room};
 use crate::{Error, Result};
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
@@ -33,7 +35,7 @@ pub(crate) struct Weight {
     at: usize,
     bytes: usize,
     /// Reordered eight rows at a time for the kernels (`kernels::eights`).
-    eights: bool,
+    pub(crate) eights: bool,
 }
 
 impl Weight {
@@ -57,6 +59,13 @@ impl Weight {
         let row = self.bytes / self.rows;
         k::q8(x, &mut self.buf[r * row..][..row]);
     }
+    /// `bytes` as a file has them.
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    pub(crate) fn of(kind: Kind, rows: usize, bytes: &[u8]) -> Weight {
+        let mut buf = AlignedBuf::new(bytes.len()).unwrap();
+        buf.copy_from_slice(bytes);
+        Weight { kind, rows, buf, at: 0, bytes: bytes.len(), eights: false }.reordered()
+    }
     pub(crate) fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
     }
@@ -79,10 +88,13 @@ impl Weight {
         Ok(Weight { kind: Kind::Bf16, rows: self.rows, buf, at: 0, bytes, eights: false })
     }
     /// y = x . self, for every row of x
-    fn mul(&self, a: &Activations) -> Vec<f32> {
-        let mut y = vec![0.0; a.rows() * self.rows];
-        self.matmul(&mut y, a);
-        y
+    fn mul(&self, a: &Activations) -> Room {
+        products(&[self], a).remove(0)
+    }
+    /// The memory that holds it, and where it starts there.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn pages(&self) -> (&AlignedBuf, usize) {
+        (&self.buf, self.at)
     }
     /// y[s][r] = row r . activation row s
     pub(crate) fn matmul(&self, y: &mut [f32], a: &Activations) {
@@ -90,6 +102,11 @@ impl Weight {
             true => k::matmul_eights(y, a, self.data(), self.kind),
             false => k::matmul(y, a, self.data(), self.kind),
         }
+    }
+    /// A part of `matmul`: `kernels::matmul_part`.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn matmul_part(&self, y: Vec<&mut [f32]>, a: &Activations, from: usize, first: usize) {
+        k::matmul_part(y, a, from, self.data(), self.kind, self.eights, first);
     }
     /// y[r * a.rows() + s] = row `first + r` . activation row s, for as many rows as y holds, on this
     /// thread.
@@ -118,6 +135,33 @@ impl Weight {
         k::eight_row(self.kind, self.data(), self.rows, r, buf);
         buf
     }
+}
+
+/// y[i][s][r] = row r of `ws[i]` . activation row s: all at once, so that the threads done with one
+/// weight take on the others, and the GPU of a Mac its part of a long prompt's.
+pub(crate) fn products(ws: &[&Weight], a: &Activations) -> Vec<Room> {
+    let mut y: Vec<_> = ws.iter().map(|w| Room::new(a.rows() * w.rows)).collect();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if metal::products(ws, metal::By::Codes(a), &mut y) {
+        return y;
+    }
+    y.par_iter_mut().zip(ws).for_each(|(y, w)| w.matmul(y, a));
+    y
+}
+
+/// The same for a weight of floats, and x's rows of `cols` as they are.
+pub(crate) fn float_products(w: &Weight, x: &[f32], cols: usize) -> Room {
+    let mut y = Room::new(x.len() / cols * w.rows);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if metal::products(&[w], metal::By::Floats(x, cols), std::slice::from_mut(&mut y)) {
+        return y;
+    }
+    k::matmul_floats(&mut y, x, cols, w.data(), w.kind);
+    y
+}
+
+fn products_of<const N: usize>(ws: [&Weight; N], a: &Activations) -> [Room; N] {
+    products(&ws, a).try_into().unwrap_or_else(|_| unreachable!("as many as weights"))
 }
 
 struct Attention {
@@ -692,10 +736,13 @@ impl Model {
                 last = Some(x);
             }
             Ok(last.map(|mut x| {
-                self.states = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps);
+                self.states = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps).to_vec();
                 self.logits(&self.states, rows)
             }))
         });
+        if ids.len() > k::FEW {
+            sys::clear_rooms();
+        }
         if let Ok(Some(_)) = &scores {
             self.memory.at = Some(pos + ids.len());
         }
@@ -740,11 +787,7 @@ impl Model {
         let (d, softcap) = (self.c.hidden, self.c.gemma.as_ref().map_or(0.0, |g| g.softcap));
         let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
         let mut scores = match self.gemma.is_some() && self.output.kind.is_float() {
-            true => {
-                let mut y = vec![0.0; rows * self.output.rows];
-                k::matmul_floats(&mut y, x, d, self.output.data(), self.output.kind);
-                y
-            }
+            true => float_products(&self.output, x, d).to_vec(),
             false => {
                 let mut a = Activations::default();
                 a.set(x, d);
@@ -754,7 +797,7 @@ impl Model {
                     self.output.matvec_then(&mut y, &a, |_, y| cap(y));
                     return y;
                 }
-                self.output.mul(&a)
+                self.output.mul(&a).to_vec()
             }
         };
         if softcap > 0.0 {
@@ -804,7 +847,7 @@ impl Model {
         Ok(Some(x))
     }
 
-    fn attention(&mut self, l: usize, a: &Activations, pos: usize, angles: &[Vec<(f32, f32)>]) -> Vec<f32> {
+    fn attention(&mut self, l: usize, a: &Activations, pos: usize, angles: &[Vec<(f32, f32)>]) -> Room {
         let (c, Mixer::Attention(layer)) = (&self.c, &mut self.layers[l].mixer) else { unreachable!("layer {l} attends") };
         let (hd, rows, kv) = (c.head_dim, a.rows(), c.kv_heads * c.head_dim);
         let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
@@ -815,15 +858,18 @@ impl Model {
                 }
             })
         };
-        let (mut q, mut key, value) = (layer.q.mul(a), layer.k.mul(a), layer.v.mul(a));
+        let [mut q, mut key, value] = products_of([&layer.q, &layer.k, &layer.v], a);
         let gates = c.arch.has_delta().then(|| {
             // each head's query, and then its gate
-            let half = |skip: usize| q.chunks_exact(hd).skip(skip).step_by(2).flatten().copied().collect::<Vec<f32>>();
-            let gates = half(1);
-            q = half(0);
+            let gates: Vec<f32> = q.chunks_exact(hd).skip(1).step_by(2).flatten().copied().collect();
+            for h in 1..q.len() / hd / 2 {
+                q.copy_within(2 * h * hd..(2 * h + 1) * hd, h * hd);
+            }
             gates
         });
-        heads(&mut q, c.heads, &layer.q_norm);
+        // the queries alone, where there were gates
+        let q = &mut q[..rows * c.heads * hd];
+        heads(q, c.heads, &layer.q_norm);
         heads(&mut key, c.kv_heads, &layer.k_norm);
         for s in 0..rows {
             let (b, at) = ((pos + s) / KV_STEP, (pos + s) % KV_STEP * kv);
@@ -833,7 +879,7 @@ impl Model {
         let len = pos + rows;
         let keys: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.keys, h, len, kv, hd)).collect();
         let values: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.values, h, len, kv, hd)).collect();
-        let mut out = k::attention(&q, &keys, &values, 1.0 / (hd as f32).sqrt(), rows, usize::MAX);
+        let mut out = k::attention(q, &keys, &values, 1.0 / (hd as f32).sqrt(), rows, usize::MAX);
         if let Some(gates) = gates {
             out.iter_mut().zip(gates).for_each(|(o, g)| *o *= sigmoid(g));
         }
@@ -842,11 +888,11 @@ impl Model {
         layer.out.mul(&o)
     }
 
-    fn delta(&mut self, l: usize, h: &[f32], a: &Activations) -> Vec<f32> {
+    fn delta(&mut self, l: usize, h: &[f32], a: &Activations) -> Room {
         let (Some(shape), Mixer::Delta(layer)) = (&self.c.delta, &mut self.layers[l].mixer) else {
             unreachable!("layer {l} does not attend")
         };
-        let (qkv, z) = (layer.qkv.mul(a), layer.z.mul(a));
+        let [qkv, z] = products_of([&layer.qkv, &layer.z], a);
         layer.out.mul(&delta::step(shape, &layer.gates, &mut layer.state, h, &qkv, &z))
     }
 
@@ -921,7 +967,7 @@ fn sigmoid(x: f32) -> f32 {
 impl Mlp {
     /// x += its output for `h`, which `a` holds too.
     fn add(&self, h: &[f32], a: &Activations, x: &mut [f32]) {
-        let (mut g, u) = rayon::join(|| self.gate.mul(a), || self.up.mul(a));
+        let [mut g, u] = products_of([&self.gate, &self.up], a);
         k::silu_mul(&mut g, &u);
         let mut inner = Activations::default();
         inner.set(&g, self.gate.rows);
@@ -968,14 +1014,17 @@ fn route(h: &[f32], router: &[f32], c: &Config) -> Vec<(usize, f32)> {
     top.into_iter().map(|e| (e, p[e] / sum)).collect()
 }
 
-pub(crate) fn normed(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let mut h = x.to_vec();
-    h.par_chunks_exact_mut(w.len()).with_min_len(8).for_each(|h| k::rms_norm(h, w, eps));
+pub(crate) fn normed(x: &[f32], w: &[f32], eps: f32) -> Room {
+    let mut h = Room::new(x.len());
+    h.par_chunks_exact_mut(w.len()).zip(x.par_chunks_exact(w.len())).with_min_len(8).for_each(|(h, x)| {
+        h.copy_from_slice(x);
+        k::rms_norm(h, w, eps);
+    });
     h
 }
 
 pub(crate) fn add(x: &mut [f32], y: &[f32]) {
-    x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+    x.par_iter_mut().zip(y).with_min_len(1 << 15).for_each(|(x, y)| *x += y);
 }
 
 /// The experts a layer that fit in `ram` beside a conversation of `len` tokens, read in chunks.
@@ -1033,10 +1082,7 @@ mod tests {
 
     /// A weight of F32 rows with the bytes given.
     fn f32_weight(values: &[f32], rows: usize) -> Weight {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut buf = AlignedBuf::new(bytes.len()).unwrap();
-        buf.copy_from_slice(&bytes);
-        Weight { kind: Kind::F32, rows, buf, at: 0, bytes: bytes.len(), eights: false }
+        Weight::of(Kind::F32, rows, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
     }
 
     #[test]

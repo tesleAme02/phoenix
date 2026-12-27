@@ -9,8 +9,8 @@ pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
 
 use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
-use crate::model::{Embedding, KV_STEP, Loader, Weight, add, normed};
-use crate::sys::{AlignedBuf, bytes_mut};
+use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, normed};
+use crate::sys::{AlignedBuf, Room, bytes_mut};
 use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
 use half::f16;
@@ -19,8 +19,9 @@ use rayon::prelude::*;
 use std::ops::Range;
 
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
-/// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part.
-pub(crate) const BLOCK: usize = 256;
+/// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part. A
+/// multiple of the 48 rows that the GPU takes (`metal`).
+pub(crate) const BLOCK: usize = 288;
 /// Values that are not worth the other threads' time.
 const SMALL: usize = 1 << 14;
 
@@ -134,14 +135,16 @@ impl<'a> Input<'a> {
         }
     }
     /// y = x . w, for every row of x
-    fn mul(&self, w: &Weight) -> Vec<f32> {
-        let mut y = vec![0.0; self.x.len() / self.cols * w.rows];
+    fn mul(&self, w: &Weight) -> Room {
+        self.mul_all(&[w]).remove(0)
+    }
+    /// `mul` for each of some weights, at once: threads done with one take on the others
+    fn mul_all(&self, ws: &[&Weight]) -> Vec<Room> {
         match &self.a {
-            _ if w.kind.is_float() => k::matmul_floats(&mut y, self.x, self.cols, w.data(), w.kind),
-            Some(a) => w.matmul(&mut y, a),
-            None => unreachable!("an input made for weights of floats only"),
+            Some(a) if !ws.iter().any(|w| w.kind.is_float()) => crate::model::products(ws, a),
+            _ if ws.len() > 1 => ws.par_iter().map(|w| self.mul(w)).collect(),
+            _ => vec![float_products(ws[0], self.x, self.cols)],
         }
-        y
     }
 }
 
@@ -383,11 +386,12 @@ impl Gemma {
         };
         // the table's rows come from the disk while the first block is projected: a row alone, as
         // in writing, waits for the disk otherwise
-        let (read, mut first) = rayon::join(|| self.per_layer.rows(output, ids, &mut ple), || project(&x[..rows.min(BLOCK) * d]));
+        let (read, first) = rayon::join(|| self.per_layer.rows(output, ids, &mut ple), || project(&x[..rows.min(BLOCK) * d]));
         read?;
-        for (b, (ple, x)) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)).enumerate() {
-            let projected = if b == 0 { std::mem::take(&mut first) } else { project(x) };
-            ple.par_iter_mut().zip(&projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
+        let mut first = Some(first);
+        for (ple, x) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)) {
+            let projected = first.take().unwrap_or_else(|| project(x));
+            ple.par_iter_mut().zip(&*projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
         }
 
         // the angles of each row's position, in the local layers and in the global ones
@@ -426,10 +430,8 @@ impl Gemma {
             let (hd, local, n) = (c.head_dim_of(l), g.local[l], rows - first);
             let angles = if local { &local_angles[first..] } else { &global_angles[first..] };
             let layer = &mut self.layers[l];
-            let h = normed(&x, &layer.norm, c.eps);
             let ws: Vec<&Weight> =
                 std::iter::once(&layer.q).chain(layer.kv.iter().flat_map(|(k, v)| std::iter::once(k).chain(v))).collect();
-            let input = Input::new(&h, d, wide, &ws);
             let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
                 m.par_chunks_exact_mut(per_row * hd).with_min_len(16).zip(angles).for_each(|(m, angles)| {
                     for h in m.chunks_exact_mut(hd) {
@@ -438,13 +440,18 @@ impl Gemma {
                     }
                 })
             };
-            // the queries, keys and values at once: threads done with one take on the others
-            let kv = |(wk, wv): &(Weight, Option<Weight>)| rayon::join(|| input.mul(wk), || wv.as_ref().map(|w| input.mul(w)));
-            let (mut q, kv) = rayon::join(|| input.mul(&layer.q), || layer.kv.as_ref().map(kv));
+            // the queries, and the keys and values of the layers that have theirs; from here on, each
+            // thing goes as soon as it has been used, as they are large
+            let mut made = Input::new(&normed(&x, &layer.norm, c.eps), d, wide, &ws).mul_all(&ws).into_iter();
+            let mut q = made.next().expect("the queries");
             heads(&mut q, c.heads, &layer.q_norm);
-            if let Some((mut key, value)) = kv {
+            if let Some(mut key) = made.next() {
                 // the keys' projection, before their norm and turn, if there are no values
-                let mut value = value.unwrap_or_else(|| key.clone());
+                let mut value = made.next().unwrap_or_else(|| {
+                    let mut value = Room::new(key.len());
+                    value.copy_from_slice(&key);
+                    value
+                });
                 heads(&mut key, c.kv_heads, &layer.k_norm);
                 let ones = vec![1.0; hd];
                 value.par_chunks_exact_mut(hd).with_min_len(SMALL / hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
@@ -456,19 +463,22 @@ impl Gemma {
                 }
             }
             let attended = self.attend(c, l, &q, pos + first, n);
+            drop(q);
             let layer = &self.layers[l];
             let o = Input::new(&attended, c.heads * hd, wide, &[&layer.out]).mul(&layer.out);
+            drop(attended);
             add(&mut x, &normed(&o, &layer.post_attention, c.eps));
+            drop(o);
 
             for (b, x) in x.chunks_mut(BLOCK * d).enumerate() {
                 let f = normed(x, &layer.ffn_norm, c.eps);
                 let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
                 let ints = !layer.gate.kind.is_float() && !layer.up.kind.is_float();
-                let inner = match &input.a {
+                let inner: Room = match &input.a {
                     // one row, as in writing: each part of gate's outputs, of up's and their product
                     // at once, with no pass over them and no wait between them
                     Some(a) if f.len() == d && ints => {
-                        let mut inner = vec![0.0; layer.gate.rows];
+                        let mut inner = Room::new(layer.gate.rows);
                         layer.gate.matvec_then(&mut inner, a, |first, g| {
                             let mut u = [0.0; k::GRAIN];
                             layer.up.rows(&mut u[..g.len()], a, first);
@@ -477,11 +487,14 @@ impl Gemma {
                         inner
                     }
                     _ => {
-                        let (mut inner, up) = rayon::join(|| input.mul(&layer.gate), || input.mul(&layer.up));
+                        let mut made = input.mul_all(&[&layer.gate, &layer.up]);
+                        let (up, mut inner) = (made.remove(1), made.remove(0));
                         inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
                         inner
                     }
                 };
+                drop(input);
+                drop(f);
                 let y = Input::new(&inner, layer.gate.rows, wide, &[&layer.down]).mul(&layer.down);
                 drop(inner);
                 add(x, &normed(&y, &layer.post_ffw, c.eps));

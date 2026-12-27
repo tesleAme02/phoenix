@@ -34,6 +34,14 @@ pub fn check(dir: Option<&Path>, options: &Options) -> Result<bool> {
     } else {
         say(true, format!("processor: {kind}, {} fast cores", sys::fast_cores()));
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    println!(
+        "{}",
+        match crate::metal::works() {
+            true => "ok   graphics: the GPU helps to read prompts, for models with weights of Q4_K, Q6_K or BF16",
+            false => "note graphics: the GPU does not give the processor's numbers, so it is not used",
+        }
+    );
     println!("ok   memory: {:.1} GB, {:.1} free now", gb(sys::physical_memory()), gb(sys::available_memory()));
     let Some(dir) = dir else {
         println!("Name a model's directory to check it too.");

@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -28,6 +29,10 @@ use windows_sys::Win32::{
 pub struct AlignedBuf {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
+    /// What the GPU knows the pages by, from the first time that it takes them: showing them to it
+    /// takes longer than many a product.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) shown: std::sync::OnceLock<crate::metal::Held>,
 }
 
 // SAFETY: it owns its pages, as a Box<[u8]> does.
@@ -39,7 +44,12 @@ impl AlignedBuf {
     pub fn new(len: usize) -> io::Result<AlignedBuf> {
         assert!(len > 0);
         let ptr = std::ptr::NonNull::new(pages(len)).ok_or_else(io::Error::last_os_error)?;
-        Ok(AlignedBuf { ptr, len })
+        Ok(AlignedBuf {
+            ptr,
+            len,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            shown: Default::default(),
+        })
     }
 
     pub fn halves(&self) -> &[f16] {
@@ -55,9 +65,90 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        // the GPU lets go of the pages before they leave
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        drop(self.shown.take());
         // SAFETY: the pages that `new` took, given back once.
         unsafe { give_back(self.ptr.as_ptr(), self.len) };
     }
+}
+
+/// Floats for a moment, as the outputs of a product. Small pages, and all of them where the GPU helps, go
+/// from one `Room` to the next until `clear_rooms`, as the system takes a while to make new ones ready.
+pub struct Room {
+    /// There until it is dropped.
+    pages: Option<AlignedBuf>,
+    len: usize,
+}
+
+/// The pages that no `Room` has now.
+static ROOMS: Mutex<Vec<AlignedBuf>> = Mutex::new(Vec::new());
+
+/// Of the pages that are free, the least that `bytes` fit in. If there are none, the largest go, so
+/// that no more are kept than were in use at once.
+fn fitting(free: &mut Vec<AlignedBuf>, bytes: usize) -> Option<AlignedBuf> {
+    let by_len = |&i: &usize| free[i].len;
+    if let Some(i) = (0..free.len()).filter(|&i| free[i].len >= bytes).min_by_key(by_len) {
+        return Some(free.swap_remove(i));
+    }
+    if let Some(i) = (0..free.len()).max_by_key(by_len) {
+        free.swap_remove(i);
+    }
+    None
+}
+
+impl Room {
+    /// For `len` floats, whose values are any until they are written.
+    pub fn new(len: usize) -> Room {
+        let bytes = (len * 4).max(1);
+        let pages = fitting(&mut ROOMS.lock().unwrap(), bytes);
+        let pages = pages.unwrap_or_else(|| AlignedBuf::new(bytes).expect("memory for a product"));
+        Room { pages: Some(pages), len }
+    }
+
+    pub(crate) fn pages(&self) -> &AlignedBuf {
+        self.pages.as_ref().expect("there until it is dropped")
+    }
+}
+
+impl Deref for Room {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        // SAFETY: pages are aligned for any number, every four bytes are some f32, and `new` took
+        // pages for `len` of them.
+        unsafe { std::slice::from_raw_parts(self.pages().ptr.as_ptr().cast(), self.len) }
+    }
+}
+
+impl DerefMut for Room {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        // SAFETY: as above, and &mut self makes it the only access.
+        unsafe { std::slice::from_raw_parts_mut(self.pages().ptr.as_ptr().cast(), self.len) }
+    }
+}
+
+/// Whether pages wait for the next `Room`. Without the GPU large ones would save little time, and they
+/// would take the memory of some experts.
+fn kept(pages: &AlignedBuf) -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if crate::metal::HELPS.load(Ordering::Relaxed) {
+        return true;
+    }
+    pages.len < 1 << 20
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Some(pages) = self.pages.take().filter(kept) {
+            ROOMS.lock().unwrap().push(pages);
+        }
+    }
+}
+
+/// Gives the system the pages that no `Room` has.
+pub fn clear_rooms() {
+    let free = std::mem::take(&mut *ROOMS.lock().unwrap());
+    drop(free);
 }
 
 /// Zeroed pages for `len` bytes, or null if there is no room.
@@ -527,4 +618,18 @@ pub fn on_interrupt(what: OnInterrupt) {
 /// Whether there was a Ctrl-C since `on_interrupt`.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_room_takes_the_least_pages_that_fit() {
+        let mut free: Vec<_> = [40_000, 100_000, 60_000].iter().map(|&len| AlignedBuf::new(len).unwrap()).collect();
+        assert_eq!(fitting(&mut free, 50_000).unwrap().len(), 60_000);
+        // none are enough: the largest make way for the new ones
+        assert!(fitting(&mut free, 100_001).is_none());
+        assert_eq!(free.iter().map(|b| b.len()).collect::<Vec<_>>(), [40_000]);
+    }
 }

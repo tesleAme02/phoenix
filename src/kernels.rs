@@ -209,6 +209,12 @@ impl Activations {
         self.split_sums();
         self.mix();
     }
+    /// What the kernels of Q4_K, Q5_K and Q6_K take: the codes, rows filled up to whole blocks of 256,
+    /// and the scale and the offset of each 16.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn parts(&self) -> (&[i8], &[f32], &[f32]) {
+        (&self.codes, &self.scale, &self.offset)
+    }
     pub fn rows(&self) -> usize {
         self.codes.len().checked_div(self.stride).unwrap_or(0)
     }
@@ -395,34 +401,49 @@ pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize
 
 /// y[s][r] = weight row r . activation row s, on every thread.
 pub fn matmul(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
-    matmul_with(y, a, w, kind, rows);
+    matmul_with(y, a, w, kind, false);
 }
 
 /// `matmul` of weights that `eights` reordered.
 pub fn matmul_eights(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind) {
-    matmul_with(y, a, w, kind, rows_eights);
+    matmul_with(y, a, w, kind, true);
 }
 
 type Rows = fn(&mut [f32], &Activations, std::ops::Range<usize>, &[u8], Kind, usize);
 
-/// `matmul` with the kernels of `rows`: of whole multiples of 8 weight rows at a time.
-fn matmul_with(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind, rows: Rows) {
+/// The kernels of `rows`, for whole multiples of 8 weight rows at a time.
+fn rows_of(eights: bool) -> Rows {
+    if eights { rows_eights } else { rows }
+}
+
+fn matmul_with(y: &mut [f32], a: &Activations, w: &[u8], kind: Kind, eights: bool) {
     let n = a.rows();
     if n == 1 {
+        let rows = rows_of(eights);
         return y.par_chunks_mut(GRAIN).enumerate().for_each(|(i, y)| rows(y, a, 0..1, w, kind, i * GRAIN));
     }
+    matmul_part(y.chunks_exact_mut(y.len() / n).collect(), a, 0, w, kind, eights, 0);
+}
+
+/// A part of `matmul`, or of `matmul_eights`: the weight rows from `first`, a multiple of 8, and the
+/// activation rows from `from`, with a slice of `y` for the outputs of each of these.
+pub(crate) fn matmul_part(y: Vec<&mut [f32]>, a: &Activations, from: usize, w: &[u8], kind: Kind, eights: bool, first: usize) {
+    if y.is_empty() || y[0].is_empty() {
+        return;
+    }
+    let rows = rows_of(eights);
     // 32 activation rows at a time stay in the first-level cache; the tiles of Q4_K, Q5_K and Q6_K
     // take more, so that each weight block is made ready once for more of them, and more weight
     // rows, so that the activations are made ready once for more of those
     let (grain, at) = if by_32(kind) { (2 * GRAIN, 128) } else { (GRAIN, 32) };
-    let wr = y.len() / n;
+    let (n, wr) = (y.len(), y[0].len());
     by_columns(y, wr, grain).into_par_iter().enumerate().for_each_init(Vec::new, |part, (i, mut y)| {
         let wr = y[0].len();
         part.resize(wr * at.min(n), 0.0);
         for s in (0..n).step_by(at) {
             let m = (n - s).min(at);
             let part = &mut part[..wr * m];
-            rows(part, a, s..s + m, w, kind, i * grain);
+            rows(part, a, from + s..from + s + m, w, kind, first + i * grain);
             place(&mut y[s..s + m], part);
         }
     });
@@ -449,9 +470,9 @@ fn place(y: &mut [&mut [f32]], part: &[f32]) {
 
 /// Rows of `wr` outputs cut in pieces of `grain` columns, gathered by column: the parts that a
 /// task computing `grain` weight rows writes, one in each row.
-fn by_columns(y: &mut [f32], wr: usize, grain: usize) -> Vec<Vec<&mut [f32]>> {
-    let mut parts: Vec<Vec<&mut [f32]>> = (0..wr.div_ceil(grain)).map(|_| Vec::with_capacity(y.len() / wr)).collect();
-    for row in y.chunks_exact_mut(wr) {
+fn by_columns(y: Vec<&mut [f32]>, wr: usize, grain: usize) -> Vec<Vec<&mut [f32]>> {
+    let mut parts: Vec<Vec<&mut [f32]>> = (0..wr.div_ceil(grain)).map(|_| Vec::with_capacity(y.len())).collect();
+    for row in y {
         parts.iter_mut().zip(row.chunks_mut(grain)).for_each(|(p, row)| p.push(row));
     }
     parts
@@ -547,15 +568,28 @@ pub fn matmul_floats(y: &mut [f32], x: &[f32], cols: usize, w: &[u8], kind: Kind
     let wr = y.len() / n;
     if n <= FEW {
         // a few rows, as in writing: each weight row straight from its bytes
-        return by_columns(y, wr, GRAIN).into_par_iter().enumerate().for_each(|(i, mut y)| {
+        return by_columns(y.chunks_exact_mut(wr).collect(), wr, GRAIN).into_par_iter().enumerate().for_each(|(i, mut y)| {
             let mut part = [0.0; FEW * GRAIN];
             let part = &mut part[..n * y[0].len()];
             floats_rows(part, x, cols, w, kind, i * GRAIN);
             place(&mut y, part);
         });
     }
-    // GRAIN weight rows a task, made floats once for all of x's rows
-    by_columns(y, wr, GRAIN).into_par_iter().zip(w.par_chunks(GRAIN * bytes)).for_each_init(Vec::new, |rows, (mut y, w)| {
+    floats_part(y.chunks_exact_mut(wr).collect(), x, cols, w, kind);
+}
+
+/// A part of `matmul_floats`: some of the weight rows and of x's, with a slice of `y` for the outputs
+/// of each of these.
+pub(crate) fn floats_part(y: Vec<&mut [f32]>, x: &[f32], cols: usize, w: &[u8], kind: Kind) {
+    let (wr, bytes) = (y.first().map_or(0, |y| y.len()), w.len() / y.first().map_or(1, |y| y.len().max(1)));
+    if wr == 0 {
+        return;
+    }
+    // up to GRAIN weight rows a task, made floats once for all of x's rows, and fewer where all the
+    // rows are few, or some threads would have none
+    let grain = (wr / 32).clamp(8, GRAIN) / 8 * 8;
+    let y = by_columns(y, wr, grain);
+    y.into_par_iter().zip(w.par_chunks(grain * bytes)).for_each_init(Vec::new, |rows, (mut y, w)| {
         rows.resize(w.len() / bytes * cols, 0.0);
         rows.chunks_exact_mut(cols).zip(w.chunks_exact(bytes)).for_each(|(r, w)| floats(kind, w, r));
         products(&mut y, x, rows, cols);

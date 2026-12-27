@@ -174,7 +174,7 @@ too long. phoenix answers with an error, `context_length_exceeded`, to one that 
 
 ## What makes it wait
 
-Reading. On a Mac M1, the 5000 tokens with which an agent for code starts take Gemma 4 some 40 seconds, and
+Reading. On a Mac M1, the 5000 tokens with which an agent for code starts take Gemma 4 some 20 seconds, and
 Qwen3.6 and Qwen3-Coder a minute and a half; on a hot or busy Mac, half as long again. What was read before
 is not read again: the questions that follow take seconds, and so does the first one of another session, as
 it has the same instructions and tools. For that:

@@ -867,6 +867,59 @@ The new order changes the last bits of the scores, on every ARM machine, and wit
 answers of [the exam](#the-exam), where Qwen3.6 and Gemma 4 solve as many of the 60 tasks as before and one
 more of the 21.
 
+### Reading it with every core, and the GPU
+
+2026-12-26. phoenix read and wrote on the four fast cores of the M1. Now the four slow ones help it to read, and
+so does the GPU if the weights are of Q4_K, Q6_K or BF16, as Gemma's are. The long prompt with `phoenix run` and
+its defaults, before (`1c6fd03`) and now, in turns, and llama.cpp b13660's `llama-completion` with all its layers
+on the GPU (`-ngl 99`); the Mac plugged in, and in use:
+
+| Model | `--ram` | Before, s | Now, s | | Now, tok/s | Peak before, GB | Now |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 E4B | 3.8 | 19.2 20.6 | 7.5 to 8.2, seven times | 2.5 times as fast | 296 to 323 | 3.30 to 3.34 | 3.32 to 3.34 |
+| llama.cpp | | | 7.5 7.5 8.2 | | 295 to 322 | | |
+| Qwen3-Coder | 2.8 | 32.4 | 26.9 | 17 % less | 85 | 2.63 | 2.65 |
+| Qwen3.6 | 3.5 | 39.9 | 35.2 | 12 % less | 66 | 3.36 | 3.37 |
+
+The slow cores alone take Gemma 4 from 18.8 to 15.7 s. The first time that a new phoenix reads, its programs for
+the GPU are made meanwhile, and Gemma 4 took 8.5 s. After the prompt llama.cpp writes 17.3 tokens a second there;
+phoenix, on the CPU, 16.5, or 28 with its drafter.
+
+[opencode](#an-agent-for-code) again, with three tasks like those, asked for in Spanish:
+
+| Model | `--ram` | Its first answer, the day before | Now | The first task | Now | The other two | Now | Peak, GB |
+|---|---|---|---|---|---|---|---|---|
+| Gemma 4 E4B | 3.8 | 49 s | 20 s | 62 s | 38 s | 8 and 8 s | 7 and 5 s | 3.41 |
+| Qwen3.6 | 3.5 | 125 s | 96 s | 174 s | 159 s | 28 and 42 s | 30 and 37 s | 3.47 |
+| Qwen3-Coder | 3.3 | 153 s | 85 s | 228 s | 166 s | 25 and 35 s | 64 and 52 s | 3.22 |
+
+All of them did the three. Asked only what the program does, Qwen3-Coder also corrected it, hence its longer second
+task. The day before, attention was not yet on the matrix unit either.
+
+The GPU takes 48 rows at a time and has no part in fewer, so the shortest requests gain from the slow cores only.
+Of the eight of [the drafter's section](#with-its-drafter), the one of 290 tokens was read at 117 tokens a second
+and now at 281; the other seven, of 32 to 46, at 96 to 112 and now at 124 to 137.
+
+**What each one makes.** A block of 256 rows of Gemma's FFN, with 20,480 weight rows of 2560 values: the GPU 660
+GMAC/s, the eight cores 460, and both at once 980. The GPU takes the first weight rows and the CPU the rest, in the
+same memory, and what each made of the products before says how many, so that they end together. The GPU's cache
+holds 48 rows of activations. With 1024 of them at once, as in attention's products, it loaded them again for
+every weight row, and both made 480 to 530; 48 at a time, 840 to 980.
+
+**The same bits.** What Q4_K and Q6_K add for each 32 values is a whole number below 2^24, scale by code by
+activation, which floats add exactly in any order. The rest goes in the CPU's order, each step rounded as there.
+For BF16 the GPU keeps the CPU's sixteen sums. How the values lie in the matrix unit's registers is not in Apple's
+documents, so before phoenix uses a program it compares it with the CPU on random numbers: if a bit is not the same,
+if there is no answer in two seconds or there is no GPU, the CPU makes everything. `phoenix doctor` says whether it
+helps. The texts of the three models after the long prompt and of Gemma 4 after the eight short ones are the same as
+before, byte for byte.
+
+**The memory** is the same too, as both work on the same pages. New pages for each output took the system 2 to 3 ms
+to show to the GPU; now they go from one product to the next.
+
+**Not on the GPU:** writing, which waits for the memory that both share; the experts, which come from the disk; and
+Q8_0, Q2_K and the other kinds, so the two Qwens gain from the slow cores only.
+
 ### What it costs to follow a schema
 
 110 tokens of a recipe as JSON, asked for in words and then with a schema too, in turns:

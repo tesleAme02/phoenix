@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-25.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-26.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -13,11 +13,11 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Parte | Líneas | Hecho en phoenix |
 |---|---|---|
 | Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3, Qwen3-Coder, Qwen3.5 y Qwen3.6 (solo texto); además Gemma 4, que colibri no tiene |
-| GPU: CUDA, Vulkan, Metal | 131.000 | nada |
+| GPU: CUDA, Vulkan, Metal | 131.000 | Metal, para leer y con tres tipos de pesos |
 | Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 12.202.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 14.053.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -86,7 +86,14 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    esquema ([medidas](benchmark.md#with-its-drafter)).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
-4. **GPU.** Vulkan (sirve para todas las marcas), después Metal y al final CUDA.
+4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es
+   la que se puede medir en este equipo.
+   **Hecho (2026-12-26):** en los Mac con chip de Apple la gráfica hace, al leer, parte de los productos con
+   pesos Q4_K, Q6_K y BF16, que son los de Gemma 4, a la vez que el procesador hace los demás, y con los mismos
+   bits. Gemma 4 lee el prompt largo 2,5 veces más rápido, en unos 8 s donde tardaba 20, lo mismo que llama.cpp
+   con la gráfica, y sin más memoria ([medidas](benchmark.md#reading-it-with-every-core-and-the-gpu)).
+   **Falta:** los pesos Q8_0, que son la parte densa de Qwen3.6, y los Q2_K de Qwen3-Coder; los expertos; y
+   escribir, que en este equipo espera a la memoria y al disco.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
    instalador, entrenamiento de borradores.
@@ -122,9 +129,13 @@ menos en Qwen3-Coder y un 7 % menos en Qwen3.6 y en Gemma 4; una conversación d
 los núcleos, con los mismos bits. Cambia los últimos decimales, y con ellos más de la mitad de las respuestas
 del examen, donde Qwen3.6 y Gemma 4 resuelven tantas de las 60 tareas como antes y una más de las 21
 ([notas](benchmark.md#the-exam)).
-**Siguiente:** leer más rápido pasa ya por los productos con los pesos: son el 92 % del tiempo de lectura de
-Gemma 4 y el 76 % del de Qwen3.6. Y escribir más rápido con Gemma 4, por los mismos: en un paso de cuatro tokens
-los de Q4_K y Q6_K son el 81 %, y su núcleo va ya al 87 % de lo que permite el procesador.
+**Leer con todos los núcleos (2026-12-26):** los cuatro lentos del M1 ayudan ya a leer, y los tres modelos tardan
+de un 12 a un 17 % menos; al escribir siguen solo los rápidos, porque ahí un núcleo lento frena a los demás. Gemma 4
+tiene además la gráfica (fase 4).
+**Siguiente:** que la gráfica ayude también a Qwen3.6, cuya parte densa es Q8_0. Esos pesos se suman hoy en 16
+partes y habría que sumarlos de 32 en 32 valores: cambia los últimos decimales, así que pide repetir el examen. Y
+escribir más rápido con Gemma 4: en un paso de cuatro tokens los productos de Q4_K y Q6_K son el 81 %, y su núcleo
+va ya al 87 % de lo que permite el procesador.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
 necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 

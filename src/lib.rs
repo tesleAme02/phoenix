@@ -14,6 +14,8 @@ pub mod http;
 pub mod import;
 pub mod kernels;
 pub mod key;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 pub mod model;
 pub mod prompt;
 pub mod protocol;
