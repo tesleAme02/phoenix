@@ -84,6 +84,11 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    `--ram`. Para eso, un paso de hasta cuatro tokens recorre los pesos una sola vez: cuatro tardan 88 ms donde
    tardaban 119, y uno, 57. El texto sale idéntico, también sirviendo, con temperatura y semilla o con un
    esquema ([medidas](benchmark.md#with-its-drafter)).
+   **Y un poco más, con el mismo texto (2026-12-27):** cada fila de un paso la prepara un solo hilo, y el núcleo
+   de cálculo para pocas filas aprovecha mejor el procesador: las ocho peticiones pasan a entre 28 y 45 tokens por
+   segundo, de un 6 a un 12 % más, y un 4 % tras el prompt largo. Al copiar o corregir un archivo comprueba hasta
+   95 tokens de una vez si el ayudante propone lo mismo: un 10 % más de media en 25 peticiones, de un 9 % menos a
+   un 35 % más. Sin más memoria ([medidas](benchmark.md#few-tokens-at-once-again)).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es

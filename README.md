@@ -27,8 +27,8 @@ passage, as in an edit of code, it checks many tokens in one step.
 |---|---|---|---|---|
 | Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 85 | 7 to 14 |
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 66 | 7 to 9 |
-| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 18 |
-| the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 25 to 39 |
+| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 19 |
+| the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 45 |
 
 Measured on a Mac M1 with 8 GB. It writes with the four fast cores of the CPU; to read a prompt the slow ones
 help, and Gemma 4 has the GPU too: [how, and when](docs/benchmark.md).
@@ -88,9 +88,10 @@ memory, in models without experts too. Other families are still to come, and `ph
 ### A drafter for Gemma 4
 
 Google publishes with gemma-4-E4B-it a small model that guesses what it will write next. phoenix checks up
-to three guesses in the step of one token, and keeps those that Gemma would have written: **the same text,
-1.4 to 2.2 times as fast**. Leave [its file](https://huggingface.co/google/gemma-4-E4B-it-assistant), of 159 MB, in
-a directory `drafter` inside the model's:
+to three guesses in the step of one token, or many more where a passage repeats, and keeps those that Gemma
+would have written: **the same text, 1.5 to 2.4 times as fast**. Leave
+[its file](https://huggingface.co/google/gemma-4-E4B-it-assistant), of 159 MB, in a directory `drafter` inside the
+model's:
 
 ```sh
 mkdir gemma/drafter

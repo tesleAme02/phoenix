@@ -329,6 +329,7 @@ Tried and left out: more or fewer experts than a layer uses (4, 6, 10, 12: slowe
 When the last 16 or more tokens already appear earlier in the text, what followed them there is
 checked in the same step as the next token: 4 guesses after 16 matching tokens, and one more for
 each token beyond, up to 31. The model's own choice decides every token, so the text is the same.
+Gemma 4 with its drafter [checks more](#few-tokens-at-once-again).
 
 Checking 7 tokens costs as much as 5 one at a time, because each token routes to its own experts.
 So the guesses pay only while a passage is copied, and a wrong one costs: guessing after 3 or 6
@@ -641,14 +642,14 @@ one takes. After 1214 tokens, ms:
 
 Each guess takes 0.5 ms more. After its first four tokens a step goes past the weights again, so no more than
 three are checked. After 6555 tokens they take 64, 73, 87 and 106 ms, and took 68, 74, 98 and 114 while each token
-of the step read the conversation on its own.
+of the step read the conversation on its own. They have taken less [since](#few-tokens-at-once-again).
 
 **When it guesses.** Its first guess after a token is right 72 times of 100 in these texts, and it says how likely
 each one is: those it calls 0.9 likely or more are right 93 times of 100, and below that they are right less often
 than it says, 38 of 100 between 0.5 and 0.6. One is checked if it is likelier than 0.3, two if both together are
 likelier than 0.6, and three than 0.75, which is about the best of a grid tried on the guesses recorded in the eight
 texts; chosen for each text from the other seven, they take the same time. With 0.5 for the three a token takes 1 %
-longer, and 3 % with a temperature of 1.
+longer, and 3 % with a temperature of 1. Since `1a2d65e`, where another guess costs less, they are 0.2, 0.35 and 0.5.
 
 **The memory.** The file has 159 MB in BF16. It is kept as Q8_0, 85 MB, and guesses as well: after 664 tokens of
 four of the texts it offered 605 first guesses and 408 were right; in 32-bit floats, 609 and 411. With `--ram 3.8`
@@ -656,11 +657,80 @@ it fits beside a context of up to some 18,900 tokens. Serving three turns that e
 about the least that leaves it room in a context of 8192, the peak was 3.44 GB, and 3.36 without it; the same
 answers.
 
-**A passage that is copied** is still guessed from the text itself, up to 31 tokens at once, once 16 have been
-repeated; until then the drafter does it. A class of 29 lines with a method renamed, 220 tokens: 38 tok/s alone and
-55 with it. A file of 72 lines with a struct renamed: 48 and 57. A text with its spelling corrected: 19 and 35.
+**A passage that is copied** is guessed from the text itself, once 16 tokens have been repeated; until then the
+drafter does it. A class of 29 lines with a method renamed, 220 tokens: 38 tok/s alone and 55 with it. A file of 72
+lines with a struct renamed: 48 and 57. A text with its spelling corrected: 19 and 35. Up to 31 tokens at once were
+checked then; [now](#few-tokens-at-once-again) up to 95, if the drafter agrees.
 
 The file measured has the SHA-256 `12875062fc25c51e8fa9b62abd2de7ad48b7d63f8559d5d604fbd5a3d6bcff16`.
+
+### Few tokens at once, again
+
+Two changes of 2026-12-27, with the drafter, `phoenix run --ram 3.8` and each pair in turns, the Mac on battery.
+Every answer below is the same with either engine, byte for byte.
+
+**A step takes less** (`1a2d65e`). Every thread made the norms, the sums and the rounding to int8 of every row, as
+each needs all of them for its part of the next product; now each row is one thread's, and the others take it
+rounded. And the kernel of Q4_K and Q6_K for a few rows keeps sixteen sums in registers, enough for the four
+products that the M1 makes in a cycle. After 200 tokens, ms:
+
+| Tokens in the step | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Before | 53.1 | 59.2 | 69.0 | 84.2 | 116.6 | 132.4 | 145.2 | 162.8 |
+| Now | 51.7 | 57.1 | 63.8 | 75.5 | 103.3 | 114.3 | 127.3 | 141.3 |
+
+The eight requests of before, 200 tokens after each, and the long prompt and 300, `9fa322a` against `daf8e41`; the
+summary three times and the long prompt four:
+
+| Request | Before, tok/s | Now | | Peak, GB |
+|---|---|---|---|---|
+| a web page | 41.5 | 45.0 | +8 % | 3.08 to 3.11 |
+| JSON: eight capitals | 38.5 | 41.9 | +9 % | 3.10 to 3.07 |
+| a change in a file | 35.4 | 39.7 | +12 % | 3.18 to 3.23 |
+| a Python class and its tests | 36.1 | 38.1 | +6 % | 3.08 to 3.10 |
+| a Rust function and its tests | 31.4 | 34.8 | +11 % | 3.10 to 3.10 |
+| a summary, in Spanish | 28.2 | 31.2 | +11 % | 3.08 to 3.08 |
+| advice, in Spanish | 27.5 | 29.7 | +8 % | 3.10 to 3.07 |
+| an explanation | 25.9 | 28.0 | +8 % | 3.08 to 3.07 |
+| after the long prompt | 27.2 | 28.4 | +4 % | 3.34 to 3.35 |
+
+Without the drafter it writes 19.0 to 19.3, so it makes the first eight 1.5 to 2.4 times as fast.
+
+**A passage that is copied** (`daf8e41`). Each of a hundred tokens at once costs a sixth of one by itself, but guesses
+past the point where the answer leaves what it copies are lost, and that is where most were wrong. So the
+drafter is asked there too. When its first eight guesses are what the text repeats, 15 tokens are checked after 16
+that repeat, two more for each one beyond, and up to 95; if they are not, its own guesses count. And none goes past
+the end of the turn. The rule was chosen among some 2,400 by replaying the guesses recorded in seventeen requests to
+copy or edit something. Those went from 48.6 to 53.8 tok/s on average, from 9 % less to 35 % more, against `1a2d65e`.
+Eight requests more, written once it was chosen:
+
+| Request | Before, tok/s | Now | |
+|---|---|---|---|
+| a README with one section rewritten | 57.3 | 71.8 | +25 % |
+| a stylesheet in other colours | 45.4 | 51.1 | +13 % |
+| a React component with one more property | 52.8 | 57.9 | +10 % |
+| a Rust file that returns its errors | 43.3 | 46.7 | +8 % |
+| a Java class with a method renamed | 56.1 | 59.7 | +7 % |
+| a workflow with newer versions | 44.1 | 46.5 | +6 % |
+| a shopping list put in order | 40.8 | 40.9 | 0 % |
+| a story with other names | 44.4 | 43.6 | -2 % |
+
+The longer the copy, the more: a Rust file of 8.5 KB with a type renamed was written at 58.8 tok/s with `9fa322a`, and
+now at 76.3.
+The scores after 96 tokens would take 100 MB, so they are made 48 at a time, as they are asked for: the peaks of the
+25 requests were 3.12 to 3.31 GB and are 3.11 to 3.28. With `--ram 3.4` and `--chunk 64`, about the least that leaves
+the drafter room, 3.25.
+
+**Left out**, with the same bits too:
+
+- The GPU in steps of a few tokens. Handing work over with the events that Metal documents takes 140 µs, 84 times a
+  step. At best 4 tokens took 103 ms, where the CPU alone takes 75, and 8 took 136, where it takes 140.
+- The four slow cores. If the fast ones wait for them, a token takes 67 ms and not 54, and four 77 and not 75. As
+  helpers that nobody waits for, they save 1 to 4 % with four tokens and 4 to 6 % with eight, but one takes 62 ms.
+- The team of threads in steps of 9 to 47 tokens: 16 took 311 ms, where they take 246.
+- Copying after 32 tokens that repeat, more of them for each one beyond, without asking the drafter: 9 % more on
+  average on the nine requests that the rule was chosen on, but 3 % on the next eight, and 21 % less in one of them.
+- Going on with a copy a few tokens after a change, before 16 repeat again: no better, replayed on the seventeen.
 
 ### The exam
 

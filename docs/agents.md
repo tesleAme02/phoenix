@@ -39,7 +39,7 @@ export OPENAI_API_KEY=sk-phoenix-...
 Without keys any text will do for the second, but the library wants one.
 
 With [the drafter that Google makes for it](../README.md#a-drafter-for-gemma-4), Gemma 4 writes the same
-text 1.4 to 2.2 times as fast.
+text 1.5 to 2.4 times as fast.
 
 ## A chatbot
 
