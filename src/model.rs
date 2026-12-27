@@ -71,6 +71,10 @@ impl Weight {
     pub(crate) fn data(&self) -> &[u8] {
         &self.buf[self.at..][..self.bytes]
     }
+    /// The scale that it wants what it multiplies rounded with, if it is of whole numbers.
+    pub(crate) fn input(&self) -> Option<f32> {
+        self.kind.is_whole().then(|| k::input_scale(self.data()))
+    }
     /// Reordered as the kernels take it, where they do: in place, in no more memory.
     fn reordered(mut self) -> Weight {
         let (at, bytes) = (self.at, self.bytes);

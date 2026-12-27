@@ -140,7 +140,7 @@ impl Shared {
             self.floats.put(at, x);
         }
         if codes {
-            self.codes.put(at, x);
+            self.codes.put(at, x, ws[0].0.input());
         }
     }
 }
@@ -152,7 +152,10 @@ impl<'a> Input<'a> {
     fn new(x: &'a [f32], cols: usize, wide: bool, ws: &[&Weight]) -> Input<'a> {
         let a = ws.iter().any(|w| !w.kind.is_float()).then(|| {
             let mut a = Activations::default();
-            a.set_with(x, cols, wide);
+            match ws[0].input() {
+                Some(scale) => a.set_fixed(x, cols, scale),
+                None => a.set_with(x, cols, wide),
+            }
             a
         });
         Input { x: Cow::Borrowed(x), rows: x.len() / cols, cols, a }
@@ -173,7 +176,7 @@ impl<'a> Input<'a> {
             }
         }
         if codes {
-            from.codes.get(rows, cols, a);
+            from.codes.get(rows, cols, ws[0].0.input().is_some(), a);
         }
     }
     /// Rows of w from `first` . every row of x, each row's products together, on this thread: those
@@ -262,6 +265,14 @@ impl Gemma {
         proj_norm.iter_mut().for_each(|w| *w *= 1.0 / 2f32.sqrt());
         let rope_freqs = if some("rope_freqs.weight") { l.floats("rope_freqs.weight", 1, c.rotary / 2)? } else { Vec::new() };
         let model_proj = l.weight("per_layer_model_proj.weight", c.layers * p, d)?;
+        // the weights that multiply the same rows round them once for all
+        let alike = |ws: &[Option<&Weight>]| ws.iter().flatten().all(|w| ws[0].is_some_and(|first| first.input() == w.input()));
+        for (i, l) in layers.iter().enumerate() {
+            let (key, value) = l.kv.as_ref().map_or((None, None), |(k, v)| (Some(k), v.as_ref()));
+            if !alike(&[Some(&l.q), key, value]) || !alike(&[Some(&l.gate), Some(&l.up)]) {
+                return Err(Error::Unsupported(format!("layer {i}: weights that round the same input otherwise")));
+            }
+        }
         let q23 = |w: &Weight| matches!(w.kind, Kind::Q2K | Kind::Q3K);
         let wide = q23(&model_proj)
             || layers.iter().any(|l| {

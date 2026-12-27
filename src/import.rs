@@ -2,6 +2,8 @@
 //! Hugging Face uses, and the weights with every expert in one piece, aligned to be read at once.
 //! It is the directory that `coli import --mode copy` makes.
 
+mod mobile;
+
 use crate::gguf::{ALIGN, Arch, Config, Gguf, Raw, Value, config, kind, wanted};
 use crate::text::{Rules, Text};
 use crate::{Error, Result, sys};
@@ -43,8 +45,12 @@ fn files(path: &Path) -> Result<Vec<PathBuf>> {
     Ok((1..=n).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{of}.gguf"))).collect())
 }
 
-/// Writes `dir`. `progress` gets the bytes written and how many there will be.
-pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+/// Writes `dir`, from a GGUF or from a folder that `mobile` takes. `progress` gets the bytes written and how
+/// many there will be.
+pub fn import(source: &Path, dir: &Path, progress: impl FnMut(u64, u64)) -> Result<()> {
+    if source.is_dir() {
+        return mobile::import(source, dir, progress);
+    }
     let paths = files(source)?;
     let raws = paths.iter().map(|p| Raw::read(p, |key| key.starts_with("tokenizer.") || wanted(key))).collect::<Result<Vec<_>>>()?;
     let head = &raws[0];
@@ -67,8 +73,34 @@ pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> 
         }
     }
     let c = config(arch, &head.kv)?;
-    let plan = plan(&paths[0], head, &c, tensors)?;
+    let mut from = paths.iter().map(|p| Ok(BufReader::with_capacity(1 << 20, File::open(p)?))).collect::<Result<Vec<_>>>()?;
+    let mut kv = vec![0; (head.kv_end - 24) as usize];
+    from[0].seek(SeekFrom::Start(24))?;
+    from[0].read_exact(&mut kv)?;
+    let plan = plan(kv, &paths[0].file_name().unwrap_or_default().to_string_lossy(), head, &c, tensors)?;
+    let (tokenizer, tokenizer_config, generation) = tokenizer(head)?;
+    let files = [config_json(head, &c, &plan, source)?, tokenizer, tokenizer_config, generation];
+    let copy = |t: &Tensor, skip: u64, bytes: u64, out: &mut BufWriter<File>| {
+        let f = &mut from[t.part];
+        f.seek(SeekFrom::Start(t.offset + skip))?;
+        if std::io::copy(&mut f.take(bytes), out)? != bytes {
+            return Err(bad("the GGUF is cut short"));
+        }
+        Ok(())
+    };
+    finish(dir, arch, &plan, files, copy, progress)
+}
 
+/// Writes the model as `plan` says, with `copy` giving so many bytes of a tensor from so many after its
+/// start, and its `files`: config.json, and the tokenizer's three.
+fn finish(
+    dir: &Path,
+    arch: Arch,
+    plan: &Plan,
+    [config, tokenizer, tokenizer_config, generation]: [Json; 4],
+    copy: impl FnMut(&Tensor, u64, u64, &mut BufWriter<File>) -> Result<()>,
+    progress: impl FnMut(u64, u64),
+) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     if let Some(free) = sys::free_space(dir).filter(|&f| f < plan.size + (64 << 20)) {
         let gb = |b: u64| b as f64 / 1e9;
@@ -79,10 +111,8 @@ pub fn import(source: &Path, dir: &Path, mut progress: impl FnMut(u64, u64)) -> 
             gb(free)
         ))));
     }
-    let (tokenizer, tokenizer_config, generation) = tokenizer(head)?;
-    let config = config_json(head, &c, &plan, source)?;
     let part = dir.join(format!("{PACKED}.tmp"));
-    if let Err(e) = write(&plan, &paths, &part, &mut progress) {
+    if let Err(e) = write(plan, &part, copy, progress) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
@@ -129,8 +159,9 @@ fn string(out: &mut Vec<u8>, s: &str) {
     out.extend(s.as_bytes());
 }
 
-/// Decides where everything goes, and writes the header that says it.
-fn plan(source: &Path, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -> Result<Plan> {
+/// Decides where everything goes, and writes the header that says it, after `kv`, the metadata that `head`
+/// was read from.
+fn plan(mut kv: Vec<u8>, source: &str, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -> Result<Plan> {
     let experts = c.experts as u64;
     let mut found: Vec<[Option<Tensor>; 3]> = (0..c.layers).map(|_| [None, None, None]).collect();
     let mut dense = Vec::new();
@@ -161,10 +192,6 @@ fn plan(source: &Path, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -
         layers.push(Layer { parts, stride, offset });
     }
 
-    let mut kv = vec![0; (head.kv_end - 24) as usize];
-    let mut f = File::open(source)?;
-    f.seek(SeekFrom::Start(24))?;
-    f.read_exact(&mut kv)?;
     let text = |out: &mut Vec<u8>, key: &str, v: &str| {
         string(out, key);
         out.extend(8u32.to_le_bytes());
@@ -180,7 +207,7 @@ fn plan(source: &Path, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -
     let all = |f: fn(&Tensor, u64) -> Vec<u64>| layers.iter().flat_map(|l| &l.parts).flat_map(|t| f(t, experts)).collect::<Vec<_>>();
     let extra = &mut kv;
     text(extra, "colibri.layout", "expert-packed-v1");
-    text(extra, "colibri.source", &source.file_name().unwrap_or_default().to_string_lossy());
+    text(extra, "colibri.source", source);
     // zeros for a model without experts
     let whole = |mut v: Vec<u64>, each: usize| {
         v.resize(each * c.layers, 0);
@@ -218,19 +245,19 @@ fn plan(source: &Path, head: &Raw, c: &Config, tensors: Vec<(String, Tensor)>) -
     Ok(Plan { header, dense, layers, experts, size })
 }
 
-fn write(plan: &Plan, sources: &[PathBuf], to: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
-    let mut from = sources.iter().map(|p| Ok(BufReader::with_capacity(1 << 20, File::open(p)?))).collect::<Result<Vec<_>>>()?;
+fn write(
+    plan: &Plan,
+    to: &Path,
+    mut from: impl FnMut(&Tensor, u64, u64, &mut BufWriter<File>) -> Result<()>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
     let mut out = BufWriter::with_capacity(1 << 20, File::create(to)?);
     out.write_all(&plan.header)?;
     let (start, mut at) = (plan.header.len() as u64, plan.header.len() as u64);
     // in the order of the file, so the gaps are the only thing to fill
     let mut copy = |t: &Tensor, skip: u64, bytes: u64, place: u64| -> Result<()> {
         std::io::copy(&mut std::io::repeat(0).take(start + place - at), &mut out)?;
-        let f = &mut from[t.part];
-        f.seek(SeekFrom::Start(t.offset + skip))?;
-        if std::io::copy(&mut f.take(bytes), &mut out)? != bytes {
-            return Err(bad("the GGUF is cut short"));
-        }
+        from(t, skip, bytes, &mut out)?;
         at = start + place + bytes;
         progress(at, plan.size);
         Ok(())

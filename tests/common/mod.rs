@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod mobile;
 use phoenix::model::Model;
 use std::path::{Path, PathBuf};
 

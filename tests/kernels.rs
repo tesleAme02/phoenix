@@ -2,22 +2,27 @@ use half::f16;
 use phoenix::gguf::Kind;
 use phoenix::kernels::*;
 
-/// 4096 values of each kind, and colibri's floats for them.
+/// 4096 values of each of ggml's kinds, and colibri's floats for them; and as many of phoenix's own kind
+/// of 2 bits.
 fn golden() -> Vec<(Kind, Vec<u8>, Vec<f32>)> {
+    let codes: Vec<i8> = noise(4096, 77).iter().map(|v| (v * 4.0).floor().clamp(-2.0, 1.0) as i8).collect();
+    let scales: Vec<f32> = noise(16, 78).iter().map(|v| v.abs() + 1e-3).collect();
+    let mut own = vec![0; 4096 / 256 * 68];
+    own.chunks_exact_mut(68).zip(codes.chunks_exact(256)).zip(&scales).for_each(|((b, codes), &s)| two_bits(codes, s, b));
+    let floats = codes.iter().enumerate().map(|(i, &c)| c as f32 * scales[i / 256]).collect();
+
     let mut b = &include_bytes!("golden/blocks.bin")[..];
     let mut take = |n| {
         let (a, r) = b.split_at(n);
         b = r;
         a.to_vec()
     };
-    Kind::ALL
-        .iter()
-        .map(|&(id, k)| {
-            assert_eq!(take(4), id.to_le_bytes());
-            let w = take(k.row_bytes(4096).unwrap());
-            (k, w, take(4 * 4096).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
-        })
-        .collect()
+    let ggml = Kind::ALL.iter().filter(|(id, _)| *id < 1000).map(|&(id, k)| {
+        assert_eq!(take(4), id.to_le_bytes());
+        let w = take(k.row_bytes(4096).unwrap());
+        (k, w, take(4 * 4096).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    });
+    ggml.chain([(Kind::Q2F, own, floats)]).collect()
 }
 
 fn noise(n: usize, mut x: u32) -> Vec<f32> {
@@ -139,6 +144,61 @@ fn matmul_close_to_float() {
             }
         }
     }
+}
+
+/// W4a8 and W8a8: each output is the exact sum of a row's products times the row's multiplier, rounded to
+/// a whole number of 8 bits, times the outputs' scale. The same alone or among others.
+#[test]
+fn products_of_whole_numbers_are_exact() {
+    for (kind, most) in [(Kind::W4a8, 7), (Kind::W8a8, 127)] {
+        for (wr, cols) in [(8, 32), (40, 256), (72, 2560)] {
+            let mut codes: Vec<i8> =
+                noise(wr * cols, 3).iter().map(|v| (v * 2.4 * most as f32).round().clamp(-1.0 - most as f32, most as f32) as i8).collect();
+            // the largest sums that there may be
+            codes[cols..2 * cols].fill(-1 - most as i8);
+            let (input, output) = (0.0037, 0.21 * (cols as f32).sqrt());
+            let scales: Vec<f32> = noise(wr, 9).iter().map(|v| (v.abs() + 1.0) * 60.0 / most as f32).collect();
+            let rb = kind.row_bytes(cols).unwrap();
+            let mut w = vec![0; wr * rb];
+            for ((w, codes), scales) in w.chunks_exact_mut(8 * rb).zip(codes.chunks_exact(8 * cols)).zip(scales.chunks_exact(8)) {
+                eight_whole(kind, codes, scales.try_into().unwrap(), input, output, w);
+            }
+            for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 33] {
+                let mut x = noise(n * cols, 50 + n as u32);
+                x[..cols / 2].fill(-9.0);
+                let mut a = Activations::default();
+                a.set_fixed(&x, cols, input);
+                let x: Vec<i64> = x.iter().map(|x| (x / input).round_ties_even().clamp(-128.0, 127.0) as i64).collect();
+                let want = |r: usize, s: usize| {
+                    let sum: i64 = codes[r * cols..][..cols].iter().zip(&x[s * cols..]).map(|(&w, x)| w as i64 * x).sum();
+                    let m = (input as f64 * scales[r] as f64 / output as f64) as f32;
+                    (sum as f32 * m).round_ties_even().clamp(-128.0, 127.0) * output
+                };
+                let mut all = vec![7.0; n * wr];
+                matmul(&mut all, &a, &w, kind);
+                for (i, &y) in all.iter().enumerate() {
+                    assert_eq!(y, want(i % wr, i / wr), "{kind:?} {wr} x {cols}, row {} of {n}, output {}", i / wr, i % wr);
+                }
+                let mut seen: Vec<i32> = all.iter().map(|y| (y / output).round() as i32).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                assert!(seen.len() > 6 && seen[0] > -129 && seen[seen.len() - 1] < 128, "{seen:?}");
+                let mut plain = vec![7.0; n * wr];
+                rows_scalar(&mut plain, &a, 0..n, &w, kind);
+                assert!((0..n * wr).all(|i| plain[i % wr * n + i / wr].to_bits() == all[i].to_bits()), "{kind:?}: the plain kernel");
+                // some weight rows and some activation rows
+                for from in [0, n / 2] {
+                    let mut some = vec![7.0; 8 * (n - from)];
+                    rows(&mut some, &a, from..n, &w, kind, wr - 8);
+                    for (i, &y) in some.iter().enumerate() {
+                        assert_eq!(y, want(wr - 8 + i / (n - from), from + i % (n - from)), "{kind:?} {wr} x {cols}, {from}..{n}");
+                    }
+                }
+            }
+        }
+    }
+    // their rows are not one after another
+    assert!(dequantize(Kind::W4a8, &[0; 24], &mut [0.0; 32]).is_err());
 }
 
 #[test]
@@ -369,26 +429,32 @@ fn rope_factors_leave_pairs_alone() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn eights_give_the_same_bits() {
-    // Q4_K, Q5_K and Q6_K reordered eight rows at a time give each output the bits of the rows as
+    // Q4_K, Q5_K, Q6_K and Q2F reordered eight rows at a time give each output the bits of the rows as
     // they were, for one activation row or many, and give each row back as it was
     let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     for (kind, w, _) in golden() {
-        if !matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K) {
+        if !matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Q2F) {
             continue;
         }
         let span = kind.row_bytes(256).unwrap();
-        // and the same blocks with d and dmin below f16's normal numbers
+        // and the same blocks with d and dmin below f16's normal numbers, or f32's
         let mut tiny = w.clone();
         for (i, b) in tiny.chunks_exact_mut(span).enumerate() {
             let d = if kind == Kind::Q6K { 208 } else { 0 };
             b[d..d + 2].copy_from_slice(&(1 + i as u16 * 37 % 1023).to_le_bytes());
-            if kind != Kind::Q6K {
-                b[2..4].copy_from_slice(&(0x8000 | (3 + i as u16 * 11 % 1023)).to_le_bytes());
+            match kind {
+                Kind::Q6K => {}
+                Kind::Q2F => b[2..4].fill(0),
+                _ => b[2..4].copy_from_slice(&(0x8000 | (3 + i as u16 * 11 % 1023)).to_le_bytes()),
             }
         }
         // and blocks whose codes are all the least or the most, and so their scales: the largest sums
         let mut most = w.clone();
         for (i, b) in most.chunks_exact_mut(span).enumerate() {
+            if kind == Kind::Q2F {
+                b[4..].fill([0xAA, 0x55][i % 2]);
+                continue;
+            }
             let (codes, scales) = if kind == Kind::Q6K { (0..192, 192..208) } else { (16..span, 4..16) };
             b[codes].fill([0, 0xFF][i % 2]);
             b[scales].fill(if kind == Kind::Q6K { [0x80, 0x7F][i / 2 % 2] } else { 0xFF });
@@ -413,6 +479,9 @@ fn eights_give_the_same_bits() {
                 let (mut want, mut got) = (vec![0.0; n * rows], vec![1.0; n * rows]);
                 matmul(&mut want, &a, &plain, kind);
                 matmul_eights(&mut got, &a, &by8, kind);
+                let mut plainest = vec![2.0; n * rows];
+                rows_scalar(&mut plainest, &a, 0..n, &plain, kind);
+                assert!((0..n * rows).all(|i| plainest[i % rows * n + i / rows].to_bits() == want[i].to_bits()), "{kind:?}");
                 assert_eq!(bits(&got), bits(&want), "{kind:?}, {rows} rows of {cols}, {n} activation rows");
             }
         }

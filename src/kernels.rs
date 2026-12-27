@@ -11,6 +11,7 @@
 //! the same order: same bits.
 #![allow(unsafe_code)]
 
+pub use crate::formats::two_bits;
 use crate::formats::{Block, Kind, for_kind, small_k, unpack};
 use crate::{Error, Result};
 use half::f16;
@@ -26,6 +27,9 @@ pub const FEW: usize = 8;
 
 /// The weights as floats. `src` is a whole row, or several of whole blocks of 256.
 pub fn dequantize(kind: Kind, src: &[u8], out: &mut [f32]) -> Result<()> {
+    if kind.is_whole() {
+        return Err(Error::Format(format!("weights of {kind:?} go eight rows together")));
+    }
     if kind.row_bytes(out.len()) != Some(src.len()) {
         return Err(Error::Format(format!("{} bytes of {kind:?} are not {} values", src.len(), out.len())));
     }
@@ -88,6 +92,8 @@ pub struct Activations {
     /// they multiply: a block after another, of each four rows.
     #[cfg(target_arch = "aarch64")]
     few: Vec<neon::Four>,
+    /// Rounded with one scale that the weights gave, for those of whole numbers: `codes` alone.
+    fixed: bool,
 }
 
 impl Activations {
@@ -133,6 +139,15 @@ impl Activations {
         self.mix();
     }
 
+    /// `x`'s rows rounded with `scale`, for weights of whole numbers, whose kernels take the codes alone.
+    pub fn set_fixed(&mut self, x: &[f32], cols: usize, scale: f32) {
+        assert!(cols > 0 && x.len() % cols == 0);
+        self.resize(x.len() / cols, cols, false);
+        self.fixed = true;
+        let rows = x.par_chunks_exact(cols).zip(self.codes.par_chunks_exact_mut(self.stride));
+        rows.with_min_len(8).for_each(|(x, codes)| fix(x, scale, codes));
+    }
+
     /// Room for so many rows, in that of the rows before.
     fn resize(&mut self, rows: usize, cols: usize, wide: bool) {
         assert!(cols % 32 == 0);
@@ -141,7 +156,7 @@ impl Activations {
             // what is past the end of the rows has to be zero
             *self = Activations::default();
         }
-        (self.cols, self.stride) = (cols, stride);
+        (self.cols, self.stride, self.fixed) = (cols, stride, false);
         let n = rows * stride;
         let w = if wide { n } else { 0 };
         self.codes.resize(n, 0);
@@ -229,9 +244,9 @@ impl Activations {
     }
 }
 
-/// Rows of activations that a team rounds in parts, as `set_with` does without the rounding by 256: in
-/// atomics, so that no member writes what another reads. For each 32 values, their codes, eight in each
-/// of four, and in the last their scale and the sums of each 16.
+/// Rows of activations that a team rounds in parts, as `set_with` does without the rounding by 256, or as
+/// `set_fixed`: in atomics, so that no member writes what another reads. For each 32 values, their codes,
+/// eight in each of four, and in the last their scale and the sums of each 16, if they have one of their own.
 pub(crate) struct Rounded(Vec<[AtomicU64; 5]>);
 
 impl Rounded {
@@ -239,12 +254,18 @@ impl Rounded {
     pub(crate) fn new(values: usize) -> Rounded {
         Rounded(std::iter::repeat_with(Default::default).take(values / 32).collect())
     }
-    /// The values from `at` on, whole 32s.
-    pub(crate) fn put(&self, at: usize, x: &[f32]) {
+    /// The values from `at` on, whole 32s, rounded with the scale `fixed` if there is one.
+    pub(crate) fn put(&self, at: usize, x: &[f32], fixed: Option<f32>) {
         assert!(at % 32 == 0 && x.len() % 32 == 0);
         for (x, to) in x.as_chunks::<32>().0.iter().zip(&self.0[at / 32..][..x.len() / 32]) {
             let (mut codes, mut sums) = ([0; 32], [0; 2]);
-            let scale = quantize(x, &mut codes, &mut sums);
+            let scale = match fixed {
+                Some(scale) => {
+                    fix(x, scale, &mut codes);
+                    scale
+                }
+                None => quantize(x, &mut codes, &mut sums),
+            };
             for (to, codes) in to.iter().zip(codes.as_chunks::<8>().0) {
                 to.store(u64::from_le_bytes(codes.map(|c| c as u8)), Relaxed);
             }
@@ -252,9 +273,10 @@ impl Rounded {
             to[4].store((scale.to_bits() as u64) << 32 | (sums[0] as u16 as u64) << 16 | sums[1] as u16 as u64, Relaxed);
         }
     }
-    /// The first `rows` rows of `cols`.
-    pub(crate) fn get(&self, rows: usize, cols: usize, a: &mut Activations) {
+    /// The first `rows` rows of `cols`, that a fixed scale rounded or not.
+    pub(crate) fn get(&self, rows: usize, cols: usize, fixed: bool, a: &mut Activations) {
         a.resize(rows, cols, false);
+        a.fixed = fixed;
         for r in 0..rows {
             let (at, g) = (r * a.stride, r * a.stride / 16);
             let codes = a.codes[at..][..cols].as_chunks_mut::<8>().0.as_chunks_mut::<4>().0;
@@ -269,9 +291,16 @@ impl Rounded {
                 (*scale, *offset) = ([s; 2], sums.map(|sum| s * sum as f32));
             }
         }
-        a.split_sums();
-        a.mix();
+        if !fixed {
+            a.split_sums();
+            a.mix();
+        }
     }
+}
+
+/// `x` over `scale` as the nearest whole numbers of 8 bits.
+fn fix(x: &[f32], scale: f32, codes: &mut [i8]) {
+    codes.iter_mut().zip(x).for_each(|(c, x)| *c = (x / scale).round_ties_even().clamp(-128.0, 127.0) as i32 as i8);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -308,8 +337,18 @@ pub fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &
     let n = from.len();
     assert!(from.end <= a.rows() && n > 0 && out.len() % n == 0);
     assert!(a.wide.len() == a.codes.len() || !matches!(kind, Kind::Q2K | Kind::Q3K), "Q2_K and Q3_K take the rounding by 256");
+    assert!(a.fixed == kind.is_whole(), "{kind:?} takes the other rounding");
     let rb = kind.row_bytes(a.cols).expect("rows of whole blocks");
     let w = &w[first * rb..][..out.len() / n * rb];
+    if kind.is_whole() {
+        assert!(first % 8 == 0 && out.len() % (8 * n) == 0, "weights of whole numbers go eight rows together");
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: the CPU has dotprod, and the slices above bound every row read.
+            return unsafe { neon::rows_whole(out, a, from, w, kind) };
+        }
+        return rows_whole(out, a, from, w, kind);
+    }
     if kind.is_float() {
         return rows_float(out, a, from, w, kind);
     }
@@ -322,6 +361,79 @@ pub fn rows(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &
     return avx2::rows(out, a, from, w, kind);
     #[allow(unreachable_code)]
     rows_scalar(out, a, from, w, kind);
+}
+
+/// What eight rows of whole numbers start with: the multiplier of each, the scale that the activations
+/// are rounded with, that of the outputs, and zeros to the end of a line of the cache.
+const HEAD: usize = 64;
+
+/// Number `i` of a head.
+fn head(w: &[u8], i: usize) -> f32 {
+    f32::from_le_bytes(w[4 * i..][..4].try_into().expect("4 bytes"))
+}
+
+/// The scale that weights of whole numbers want their activations rounded with.
+pub(crate) fn input_scale(w: &[u8]) -> f32 {
+    head(w, 8)
+}
+
+/// Eight rows of whole numbers, one after another in `codes`, as W4a8 and W8a8 have them: a head, and
+/// then four bytes of each row in turn. In W4a8 each 16 bytes of a row are 32 values, the first 16 in
+/// their low halves. So a pass over the weights is one run of memory, and one product adds up four rows.
+pub fn eight_whole(kind: Kind, codes: &[i8], scales: &[f32; 8], input: f32, output: f32, out: &mut [u8]) {
+    let cols = codes.len() / 8;
+    assert!(kind.is_whole() && Some(out.len()) == kind.row_bytes(cols).map(|b| 8 * b));
+    let (head, out) = out.split_at_mut(HEAD);
+    let multipliers = scales.iter().map(|&s| (input as f64 * s as f64 / output as f64) as f32);
+    let numbers = multipliers.chain([input, output]).chain(std::iter::repeat(0.0));
+    head.chunks_exact_mut(4).zip(numbers).for_each(|(h, v)| h.copy_from_slice(&v.to_le_bytes()));
+    for (g, out) in out.chunks_exact_mut(32).enumerate() {
+        for (r, out) in out.chunks_exact_mut(4).enumerate() {
+            let row = &codes[r * cols..][..cols];
+            for (k, out) in out.iter_mut().enumerate() {
+                *out = match kind {
+                    Kind::W4a8 => {
+                        let i = g / 4 * 32 + g % 4 * 4 + k;
+                        row[i] as u8 & 15 | (row[i + 16] as u8) << 4
+                    }
+                    _ => row[4 * g + k] as u8,
+                };
+            }
+        }
+    }
+}
+
+/// `rows` of W4a8 and W8a8: each sum is a whole number, rounded once to a float if it is not below 2^24,
+/// so its order does not matter and any processor gives the same bits.
+///
+/// shortcut: x86 has only this one, which the compiler vectorises as it can; a kernel of its own when
+/// someone writes with these weights there.
+fn rows_whole(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+    let n = from.len();
+    let bytes = 8 * kind.row_bytes(a.cols).expect("rows of whole blocks");
+    for (y, w) in out.chunks_exact_mut(8 * n).zip(w.chunks_exact(bytes)) {
+        let (h, w) = w.split_at(HEAD);
+        for (s, r) in from.clone().enumerate() {
+            let (x, mut sums) = (&a.codes[r * a.stride..][..a.cols], [0i32; 8]);
+            let mut add = |w: &[u8], x: &[i8], value: fn(u8) -> i32| {
+                for (sum, w) in sums.iter_mut().zip(w.chunks_exact(4)) {
+                    *sum += w.iter().zip(x).map(|(&w, &x)| value(w) * x as i32).sum::<i32>();
+                }
+            };
+            for (g, w) in w.chunks_exact(32).enumerate() {
+                if kind == Kind::W8a8 {
+                    add(w, &x[4 * g..][..4], |w| w as i8 as i32);
+                } else {
+                    let i = g / 4 * 32 + g % 4 * 4;
+                    add(w, &x[i..][..4], |w| ((w << 4) as i8 >> 4) as i32);
+                    add(w, &x[i + 16..][..4], |w| (w as i8 >> 4) as i32);
+                }
+            }
+            for (r, sum) in sums.into_iter().enumerate() {
+                y[r * n + s] = (sum as f32 * head(h, r)).round_ties_even().clamp(-128.0, 127.0) * head(h, 9);
+            }
+        }
+    }
 }
 
 fn rows_float(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
@@ -365,13 +477,13 @@ fn block_sum(d: f32, dmin: f32, s1: i32, s2: i32, scale: f32) -> f64 {
     (d as f64 * s1 as f64 - dmin as f64 * s2 as f64) * scale as f64
 }
 
-/// Q4_K, Q5_K and Q6_K, whose scales are small integers too: each 32 values' sum is exact, and
-/// becomes a float against its activations' own scale.
+/// Q4_K, Q5_K and Q6_K, whose scales are small integers too, and Q2F, which has none: each 32 values'
+/// sum is exact, and becomes a float against its activations' own scale.
 fn by_32(kind: Kind) -> bool {
-    matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K)
+    matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Q2F)
 }
 
-/// 32 values of Q4_K, Q5_K or Q6_K added to `acc`: `s`, their exact sum of scale x code x activation
+/// 32 values of a kind that goes `by_32` added to `acc`: `s`, their exact sum of scale x code x activation
 /// code, times `da`, d times the activations' scale; then, for the kinds with mins, less `dm`, dmin
 /// times the min, times `off`, the activations' sum. Every kernel takes these two steps, 32 values
 /// after 32 from 0.
@@ -386,6 +498,9 @@ fn add_32(acc: f32, s: i32, da: f32, dm: f32, off: f32, min: bool) -> f32 {
 pub fn rows_scalar(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
     if kind.is_float() {
         return rows_float(out, a, from, w, kind);
+    }
+    if kind.is_whole() {
+        return rows_whole(out, a, from, w, kind);
     }
     let n = from.len();
     if matches!(kind, Kind::Q2K | Kind::Q3K) {
@@ -539,6 +654,7 @@ const fn pieces(kind: Kind) -> &'static [(usize, usize, usize)] {
     match kind {
         Kind::Q4K => &[(0, 2, 2), (2, 2, 2), (4, 12, 1), (16, 128, 4)],
         Kind::Q5K => &[(0, 2, 2), (2, 2, 2), (4, 12, 1), (16, 32, 4), (48, 128, 4)],
+        Kind::Q2F => &[(0, 4, 4), (4, 64, 4)],
         _ => &[(0, 128, 4), (128, 64, 4), (192, 16, 1), (208, 2, 2)],
     }
 }
@@ -555,7 +671,7 @@ fn eight_places(kind: Kind) -> Vec<(usize, usize, usize)> {
     places
 }
 
-/// Reorders a matrix of `rows` rows of Q4_K, Q5_K or Q6_K in place, eight rows at a time, as
+/// Reorders a matrix of `rows` rows of Q4_K, Q5_K, Q6_K or Q2F in place, eight rows at a time, as
 /// llama.cpp reorders its own when it loads them, where the CPU's kernels take them so: a block of
 /// eight rows is then one run of memory, and four codes of each of four rows are 16 bytes together.
 /// Whether it did; `matmul_eights` multiplies them then, and `eight_row` gives a row back.
@@ -1283,6 +1399,8 @@ mod neon {
                 Kind::Q4K => rows_k::<Q4>(out, a, from, w, kind),
                 Kind::Q5K => rows_k::<Q5>(out, a, from, w, kind),
                 Kind::Q6K => rows_k::<Q6>(out, a, from, w, kind),
+                // shortcut: one at a time, as every vocabulary goes by eights; a kernel if some other does not
+                Kind::Q2F => rows_scalar(out, a, from, w, kind),
                 _ => for_kind!(kind, rows_any(out, a, from, w)),
             }
         }
@@ -2088,6 +2206,191 @@ mod neon {
         }
     }
 
+    /// `s` += the four bytes of `w` in each lane . lane `q` of `x`. Written out for the same reason as
+    /// `sums16`.
+    macro_rules! sdot_lane {
+        ($s:expr, $w:expr, $x:expr, $q:literal) => {
+            std::arch::asm!(
+                concat!("sdot {s:v}.4s, {w:v}.16b, {x:v}.4b[", $q, "]"),
+                s = inout(vreg) $s, w = in(vreg) $w, x = in(vreg) $x,
+                options(pure, nomem, nostack, preserves_flags)
+            )
+        };
+    }
+
+    /// Eight weight rows of whole numbers, as `eight_whole` has them after their head, against N
+    /// activation rows, `stride` apart: the exact sums of rows 0-3 and of 4-7 for each. G vectors take
+    /// turns to hold them, as an `sdot` cannot wait for the one before it. The sums of W4a8, `FOUR`, are 16
+    /// times as large: so are its numbers in the high half of a byte.
+    #[inline(always)]
+    unsafe fn whole<const FOUR: bool, const N: usize, const G: usize>(
+        w: *const u8,
+        x: *const i8,
+        stride: usize,
+        cols: usize,
+    ) -> [[int32x4_t; 2]; N] {
+        unsafe {
+            let (zero, high) = (vdupq_n_s32(0), vdupq_n_s8(-16));
+            let (mut sums, each) = ([[[zero; 2]; N]; G], if FOUR { 32 } else { 16 });
+            for b in 0..cols / each {
+                let a: [int8x16_t; N] = std::array::from_fn(|n| vld1q_s8(x.add(n * stride + each * b)));
+                let c: [int8x16_t; N] = std::array::from_fn(|n| if FOUR { vld1q_s8(x.add(n * stride + each * b + 16)) } else { a[n] });
+                macro_rules! quarter {
+                    ($q:literal) => {
+                        for h in 0..2 {
+                            let v = vld1q_s8(w.add(128 * b + 32 * $q + 16 * h).cast());
+                            let (lo, hi) = if FOUR { (vshlq_n_s8::<4>(v), vandq_s8(v, high)) } else { (v, v) };
+                            for n in 0..N {
+                                sdot_lane!(sums[$q % G][n][h], lo, a[n], $q);
+                                if FOUR {
+                                    sdot_lane!(sums[$q % G][n][h], hi, c[n], $q);
+                                }
+                            }
+                        }
+                    };
+                }
+                quarter!(0);
+                quarter!(1);
+                quarter!(2);
+                quarter!(3);
+            }
+            std::array::from_fn(|n| {
+                std::array::from_fn(|h| {
+                    let sum = sums.iter().fold(zero, |sum, s| vaddq_s32(sum, s[n][h]));
+                    if FOUR { vshrq_n_s32::<4>(sum) } else { sum }
+                })
+            })
+        }
+    }
+
+    /// The outputs of eight weight rows for the N activation rows from `x`, a row of `y` each, `n` apart.
+    #[inline(always)]
+    unsafe fn eight_wholes<const FOUR: bool, const N: usize, const G: usize>(
+        y: &mut [f32],
+        n: usize,
+        w: &[u8],
+        x: &[i8],
+        stride: usize,
+        cols: usize,
+    ) {
+        assert!(x.len() >= (N - 1) * stride + cols && w.len() == HEAD + if FOUR { 4 * cols } else { 8 * cols });
+        unsafe {
+            let sums = whole::<FOUR, N, G>(w[HEAD..].as_ptr(), x.as_ptr(), stride, cols);
+            let scale = vdupq_n_f32(head(w, 9));
+            for h in 0..2 {
+                let m = vld1q_f32(w.as_ptr().add(16 * h).cast());
+                for (s, sums) in sums.iter().enumerate() {
+                    let v = vrndnq_f32(vmulq_f32(vcvtq_f32_s32(sums[h]), m));
+                    let v = vmulq_f32(vminq_f32(vmaxq_f32(v, vdupq_n_f32(-128.0)), vdupq_n_f32(127.0)), scale);
+                    let mut four = [0.0; 4];
+                    vst1q_f32(four.as_mut_ptr(), v);
+                    four.iter().enumerate().for_each(|(r, v)| y[(4 * h + r) * n + s] = *v);
+                }
+            }
+        }
+    }
+
+    /// The reference's steps for eight weight rows and up to four activation rows at a time. Three take
+    /// little more than two or one: the weights, that come from memory, go past once for all of them.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn rows_whole(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        unsafe {
+            match kind {
+                Kind::W4a8 => rows_whole_of::<true>(out, a, from, w, kind),
+                _ => rows_whole_of::<false>(out, a, from, w, kind),
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rows_whole_of<const FOUR: bool>(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
+        let (n, bytes) = (from.len(), 8 * kind.row_bytes(a.cols).expect("rows of whole blocks"));
+        for (y, w) in out.chunks_exact_mut(8 * n).zip(w.chunks_exact(bytes)) {
+            for (s, some) in up_to_four(n) {
+                let (y, x) = (&mut y[s..], &a.codes[(from.start + s) * a.stride..]);
+                each!(N in [1, 2, 3, 4] if N == some {
+                    unsafe { eight_wholes::<FOUR, N, { if N == 1 { 4 } else { 2 } }>(y, n, w, x, a.stride, a.cols) }
+                });
+            }
+        }
+    }
+
+    /// `n` rows in parts of up to four, and none of one if there are more: where each starts, and its rows.
+    fn up_to_four(n: usize) -> impl Iterator<Item = (usize, usize)> {
+        let some = |left: usize| if matches!(left, 5 | 6 | 9) { 3 } else { left.min(4) };
+        std::iter::successors(Some((0, some(n))), move |&(s, m)| (s + m < n).then(|| (s + m, some(n - s - m))))
+    }
+
+    /// Eight weight rows of Q2F that `eights` reordered, against the N activation rows from `r`: what
+    /// `add_32` gives each, for weight rows 0-3 and 4-7. The sums are of 64 times the codes, as those are at
+    /// the top of a byte.
+    #[inline(always)]
+    unsafe fn eight_two<const N: usize>(w: *const u8, a: &Activations, r: usize, blocks: usize) -> [[float32x4_t; 2]; N] {
+        unsafe {
+            let (mut acc, top) = ([[vdupq_n_f32(0.0); 2]; N], vdupq_n_s8(-64));
+            for b in 0..blocks {
+                let p = w.add(b * 8 * 68);
+                let d = [vld1q_f32(p.cast()), vld1q_f32(p.add(16).cast())];
+                for q in 0..4 {
+                    // 16 bytes of a row are 64 values, the first 32 of them in the low half of each byte
+                    macro_rules! half {
+                        ($at:literal, $first:expr, $second:expr) => {
+                            let at: [usize; N] = std::array::from_fn(|n| (r + n) * a.stride + 256 * b + 64 * q + $at);
+                            let x = at.map(|at| [0, 16].map(|i| vld1q_s8(a.codes.as_ptr().add(at + i))));
+                            let mut sums = [[vdupq_n_s32(0); 2]; N];
+                            macro_rules! quarter {
+                                ($k:literal) => {
+                                    for h in 0..2 {
+                                        let v = vld1q_s8(p.add(32 + 128 * q + 32 * $k + 16 * h).cast());
+                                        let (first, second) = ($first(v), $second(v));
+                                        for n in 0..N {
+                                            sdot_lane!(sums[n][h], first, x[n][0], $k);
+                                            sdot_lane!(sums[n][h], second, x[n][1], $k);
+                                        }
+                                    }
+                                };
+                            }
+                            quarter!(0);
+                            quarter!(1);
+                            quarter!(2);
+                            quarter!(3);
+                            for n in 0..N {
+                                let scale = *a.scale.as_ptr().add(at[n] / 16);
+                                for h in 0..2 {
+                                    let sum = vcvtq_n_f32_s32::<6>(sums[n][h]);
+                                    acc[n][h] = vfmaq_f32(acc[n][h], sum, vmulq_n_f32(d[h], scale));
+                                }
+                            }
+                        };
+                    }
+                    half!(0, |v| vshlq_n_s8::<6>(v), |v| vandq_s8(vshlq_n_s8::<4>(v), top));
+                    half!(32, |v| vandq_s8(vshlq_n_s8::<2>(v), top), |v| vandq_s8(v, top));
+                }
+            }
+            acc
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn rows_eights_two(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8]) {
+        let (n, blocks) = (from.len(), a.stride / 256);
+        for (y, w) in out.chunks_exact_mut(8 * n).zip(w.chunks_exact(8 * 68 * blocks)) {
+            for (s, some) in up_to_four(n) {
+                each!(N in [1, 2, 3, 4] if N == some {
+                    // SAFETY: eight weight rows of `blocks` blocks, and activation rows up to `from`'s end, of
+                    // so many blocks each; and two vectors of four are eight.
+                    let made = unsafe {
+                        let v = eight_two::<N>(w.as_ptr(), a, from.start + s, blocks);
+                        std::mem::transmute::<[[float32x4_t; 2]; N], [[f32; 8]; N]>(v)
+                    };
+                    for (s, made) in (s..).zip(made) {
+                        made.into_iter().enumerate().for_each(|(e, v)| y[e * n + s] = v);
+                    }
+                });
+            }
+        }
+    }
+
     /// The `sdot`s of a vector of weights with a lane of `x` each, onto the sums `to`0, `to`1... of as
     /// many activation rows.
     macro_rules! sdots {
@@ -2230,6 +2533,7 @@ mod neon {
             match kind {
                 Kind::Q4K => rows_eights_k::<Q4>(out, a, from, w, kind),
                 Kind::Q5K => rows_eights_k::<Q5>(out, a, from, w, kind),
+                Kind::Q2F => rows_eights_two(out, a, from, w),
                 _ => rows_eights_k::<Q6>(out, a, from, w, kind),
             }
         }

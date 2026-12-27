@@ -1,7 +1,7 @@
 //! The formats that GGUFs hold weights in, and all of them as one: 256 values in 16 groups, each
 //! value a small integer times its group's scale, less its group's min.
 
-/// ggml's names.
+/// ggml's names, and three of phoenix's own at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     F32,
@@ -32,11 +32,19 @@ pub enum Kind {
     Nvfp4,
     Q1_0,
     Q2_0,
+    /// 256 values of 2 bits, from -2 to 1, and a scale in f32: `two_bits`.
+    Q2F,
+    /// Whole numbers of 4 bits, for activations of 8 bits rounded with one scale for all, and outputs too:
+    /// every product is a whole number times its row's scale. Eight rows go together, as
+    /// `kernels::eight_whole` has them.
+    W4a8,
+    /// The same with 8 bits.
+    W8a8,
 }
 
 impl Kind {
-    /// With their numbers in the files.
-    pub const ALL: [(u32, Kind); 28] = [
+    /// With their numbers in the files; phoenix's own from 1000 on.
+    pub const ALL: [(u32, Kind); 31] = [
         (0, Kind::F32),
         (1, Kind::F16),
         (2, Kind::Q4_0),
@@ -65,13 +73,21 @@ impl Kind {
         (40, Kind::Nvfp4),
         (41, Kind::Q1_0),
         (42, Kind::Q2_0),
+        (1002, Kind::Q2F),
+        (1004, Kind::W4a8),
+        (1008, Kind::W8a8),
     ];
 
     pub fn from_ggml(id: u32) -> Option<Kind> {
         Kind::ALL.iter().find(|k| k.0 == id).map(|k| k.1)
     }
 
-    /// Values in a block, and the block's bytes.
+    /// Its number in the files.
+    pub(crate) fn id(self) -> u32 {
+        Kind::ALL.iter().find(|k| k.1 == self).expect("they are all there").0
+    }
+
+    /// Values in a block, and the block's bytes. Rows of whole numbers have 8 more each.
     pub const fn block(self) -> (usize, usize) {
         match self {
             Kind::F32 => (1, 4),
@@ -98,13 +114,22 @@ impl Kind {
             Kind::Iq4Xs => (256, 136),
             Kind::Iq1M => (256, 56),
             Kind::Tq1_0 => (256, 54),
+            Kind::Q2F => (256, 68),
+            Kind::W4a8 => (32, 16),
+            Kind::W8a8 => (32, 32),
         }
     }
 
     /// Bytes of a row, or None if the row is not whole blocks.
     pub fn row_bytes(self, cols: usize) -> Option<usize> {
         let (n, b) = self.block();
-        if cols.is_multiple_of(n) { (cols / n).checked_mul(b) } else { None }
+        let bytes = if cols.is_multiple_of(n) { (cols / n).checked_mul(b) } else { None };
+        bytes?.checked_add(if self.is_whole() { 8 } else { 0 })
+    }
+
+    /// Weights and activations are whole numbers, with a scale for a row and one for all.
+    pub const fn is_whole(self) -> bool {
+        matches!(self, Kind::W4a8 | Kind::W8a8)
     }
 
     /// Kept as floats, not in blocks.
@@ -127,7 +152,7 @@ impl Kind {
 /// of each format apart, several times faster than ones that ask which it is.
 macro_rules! for_kind {
     ($kind:expr, $f:ident($($arg:expr),*)) => {
-        crate::formats::for_kind!(@ $kind, $f($($arg),*), 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27)
+        crate::formats::for_kind!(@ $kind, $f($($arg),*), 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 22 23 24 25 26 27 28)
     };
     (@ $kind:expr, $f:ident $args:tt, $($n:literal)*) => {
         match $kind {
@@ -239,7 +264,8 @@ pub(crate) fn six_bits(b: &[u8]) -> ([u8; 8], [u8; 8]) {
 }
 
 /// d, dmin, and the 16 groups' scales and mins as the integers they are, of a block of a K kind
-/// (Q3_K's and Q6_K's mins and dmin are zeros; Q4_K's and Q5_K's groups go two to a scale).
+/// (Q3_K's and Q6_K's mins and dmin are zeros; Q4_K's and Q5_K's groups go two to a scale), or of Q2F,
+/// which has d alone.
 #[inline(always)]
 pub(crate) fn small_k(kind: Kind, b: &[u8]) -> (f32, f32, [i32; 16], [i32; 16]) {
     let (mut s, mut m) = ([0; 16], [0; 16]);
@@ -263,6 +289,7 @@ pub(crate) fn small_k(kind: Kind, b: &[u8]) -> (f32, f32, [i32; 16], [i32; 16]) 
             }
             return (f16_at(b, 208), 0.0, s, m);
         }
+        Kind::Q2F => return (f32::from_bits(u32_at(b, 0)), 0.0, [1; 16], m),
         _ => debug_assert_eq!(kind, Kind::Q3K),
     }
     let sc = &b[96..108];
@@ -319,6 +346,17 @@ fn half_step(d: f32, level: u32, unit: f32) -> f32 {
     d * (0.5 + level as f32) * unit
 }
 
+/// 256 values from -2 to 1 and their scale, as Q2F: the scale, and 16 bytes for each 64 values, whose
+/// lowest two bits are the first 16, and so on.
+pub fn two_bits(codes: &[i8], scale: f32, out: &mut [u8]) {
+    out[..4].copy_from_slice(&scale.to_le_bytes());
+    for (codes, out) in codes.chunks_exact(64).zip(out[4..68].chunks_exact_mut(16)) {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = (0..4).fold(0, |b, k| b | (codes[16 * k + i] as u8 & 3) << (2 * k));
+        }
+    }
+}
+
 /// Unpacks 256 values into `u`, which was `Block::ZERO` or the same kind's. At the end of a row
 /// there may be fewer: the rest are zeros.
 #[inline(always)]
@@ -361,6 +399,15 @@ pub(crate) fn unpack(kind: Kind, b: &[u8], u: &mut Block) {
             if kind == Kind::Tq2_0 {
                 u.scales = [f16_at(b, 64); 16];
             }
+        }
+        Kind::Q2F => {
+            for (c, q) in c.chunks_exact_mut(64).zip(b[4..].chunks_exact(16)) {
+                for (k, c) in c.chunks_exact_mut(16).enumerate() {
+                    // the two bits at the top, and then down with their sign
+                    c.iter_mut().zip(q).for_each(|(c, q)| *c = ((q << (6 - 2 * k)) as i8 >> 6) as u8);
+                }
+            }
+            u.scales = [f32::from_bits(u32_at(b, 0)); 16];
         }
         Kind::Q4K | Kind::Q5K => {
             let at = if kind == Kind::Q4K { 16 } else { 48 };

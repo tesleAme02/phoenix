@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod protocol;
 pub mod reader;
 pub mod reply;
+mod safetensors;
 pub mod sample;
 mod schema;
 pub mod serve;

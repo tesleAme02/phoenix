@@ -3,7 +3,7 @@
 //!
 //! It is there for speed alone. Without a GPU, until its program is ready, or if the program does not
 //! give what the CPU does, the CPU makes all the products.
-// shortcut: Q4_K and Q6_K, those of the usual Q4_K_M files; the other kinds, once a model wants them
+// shortcut: Q4_K and Q6_K, those of the usual Q4_K_M files, and W4a8; the other kinds, once a model wants them
 #![allow(unsafe_code)]
 
 use crate::formats::Kind;
@@ -216,7 +216,13 @@ struct Program {
 fn program(kind: Kind, cols: usize) -> Option<&'static Program> {
     type Made = Vec<((Kind, usize), Option<&'static Program>)>;
     static MADE: Mutex<Made> = Mutex::new(Vec::new());
-    if !matches!(kind, Kind::Q4K | Kind::Q6K | Kind::Bf16) || cols % 16 != 0 {
+    let fits = match kind {
+        Kind::Q4K | Kind::Q6K | Kind::Bf16 => cols % 16 == 0,
+        // its sums, of products up to 2^10, have to fit in a float
+        Kind::W4a8 => cols % 32 == 0 && cols <= 1 << 14,
+        _ => false,
+    };
+    if !fits {
         return None;
     }
     let find = move |made: &Made| made.iter().position(|m| m.0 == (kind, cols));
@@ -241,7 +247,7 @@ fn program(kind: Kind, cols: usize) -> Option<&'static Program> {
 /// Whether this Mac's GPU gives the CPU's bits, for `doctor`.
 pub(crate) fn works() -> bool {
     static WORKS: OnceLock<bool> = OnceLock::new();
-    *WORKS.get_or_init(|| [Kind::Q4K, Kind::Q6K, Kind::Bf16].iter().all(|&kind| pooled(|| Program::new(kind, 256)).is_some()))
+    *WORKS.get_or_init(|| [Kind::Q4K, Kind::Q6K, Kind::W4a8, Kind::Bf16].iter().all(|&kind| pooled(|| Program::new(kind, 256)).is_some()))
 }
 
 /// Random numbers of 24 bits.
@@ -265,7 +271,18 @@ fn sample(kind: Kind, rows: usize, cols: usize, n: usize) -> (Vec<f32>, Activati
         let w = floats(rows * cols).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
         return (x, a, w);
     }
-    let mut w: Vec<u8> = (0..rows * kind.row_bytes(cols).expect("whole blocks")).map(|_| random() as u8).collect();
+    let row = kind.row_bytes(cols).expect("whole blocks");
+    let mut w: Vec<u8> = (0..rows * row).map(|_| random() as u8).collect();
+    if kind.is_whole() {
+        // some of the outputs past the ends of 8 bits
+        let (input, output) = (0.07, 0.1234f32);
+        a.set_fixed(&x, cols, input);
+        for eight in w.chunks_exact_mut(8 * row) {
+            let head = (0..8).map(|_| (random() % 1000 + 1) as f32 * 1e-5).chain([input, output]);
+            eight.chunks_exact_mut(4).zip(head).for_each(|(w, v)| w.copy_from_slice(&v.to_le_bytes()));
+        }
+        return (x, a, w);
+    }
     for block in w.chunks_exact_mut(kind.span()) {
         for at in if kind == Kind::Q4K { 0..4 } else { 208..210 }.step_by(2) {
             let d = f16::from_f32((random() % 1000 + 1) as f32 * 1e-5);
@@ -286,6 +303,7 @@ impl Program {
         let (name, tile) = match kind {
             Kind::Q4K => (c"q4k", (ROWS, TILE)),
             Kind::Q6K => (c"q6k", (ROWS, TILE)),
+            Kind::W4a8 => (c"w4a8", (ROWS, TILE)),
             _ => (c"bf16", (12, 8)),
         };
         let name = msg!(class(c"NSString"), c"stringWithUTF8String:", name.as_ptr() => *const c_char; Id);
@@ -413,7 +431,9 @@ fn shared(ws: &[&Weight], by: By, y: &mut [Room], mut quota: usize) -> bool {
     let (mut parts, mut firsts) = (Vec::new(), Vec::new());
     for (w, y) in ws.iter().zip(y.iter_mut()) {
         assert_eq!(y.len(), n * w.rows);
-        let program = if w.eights || w.kind.is_float() { program(w.kind, cols) } else { None };
+        // eight rows together where it is not of floats, and rows with nothing to fill up
+        let takes = (w.eights || w.kind.is_float() || w.kind.is_whole()) && w.kind.row_bytes(cols) == Some(w.data().len() / w.rows);
+        let program = if takes { program(w.kind, cols) } else { None };
         let rows = if program.is_some() { quota.min(w.rows) / ROWS * ROWS } else { 0 };
         firsts.push((rows, y.as_mut_ptr() as usize));
         if let Some(program) = program.filter(|_| rows > 0) {
@@ -480,7 +500,7 @@ mod tests {
     #[test]
     fn the_gpu_and_the_cpu_share_products_to_the_bit() {
         for cols in [256, 2560] {
-            if ![Kind::Q4K, Kind::Q6K, Kind::Bf16].iter().all(|&kind| ready(kind, cols)) {
+            if ![Kind::Q4K, Kind::Q6K, Kind::Bf16, Kind::W4a8].iter().all(|&kind| ready(kind, cols)) {
                 return;
             }
             for n in [48, 49, 130] {
@@ -493,7 +513,14 @@ mod tests {
                 });
                 let ints = [Weight::of(Kind::Q4K, 200, &w), Weight::of(Kind::Q6K, 64, &v)];
                 let floats = [Weight::of(Kind::Bf16, 131, &sample(Kind::Bf16, 131, cols, 1).2)];
-                for (ws, by) in [(&ints[..], By::Codes(&a)), (&floats, By::Floats(&x, cols))] {
+                // and here too: rows of the least code there is, some against activations all at an end
+                let (mut far, _, mut v) = sample(Kind::W4a8, 200, cols, n);
+                far[..cols].fill(-9.0);
+                v[8 * Kind::W4a8.row_bytes(cols).unwrap() + 64..][..4 * cols].fill(0x88);
+                let mut fixed = Activations::default();
+                fixed.set_fixed(&far, cols, 0.07);
+                let whole = [Weight::of(Kind::W4a8, 200, &v), Weight::of(Kind::W8a8, 64, &sample(Kind::W8a8, 64, cols, 1).2)];
+                for (ws, by) in [(&ints[..], By::Codes(&a)), (&floats, By::Floats(&x, cols)), (&whole, By::Codes(&fixed))] {
                     let ws: Vec<&Weight> = ws.iter().collect();
                     let empty = || ws.iter().map(|w| Room::new(n * w.rows)).collect::<Vec<_>>();
                     let mut want = empty();

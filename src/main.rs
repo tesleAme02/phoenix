@@ -16,6 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const USAGE: &str = "phoenix runs large mixture-of-experts models in little memory.
 
   phoenix import <model.gguf> [directory]   prepare a downloaded model
+  phoenix import <folder> <directory>       the same, for Google's mobile Gemma 4
   phoenix chat <directory>                  talk with it
   phoenix serve <directory>                 an OpenAI- and Anthropic-compatible server
   phoenix key new <name>                    a key for who uses it; also: key list, key revoke <name>
@@ -123,6 +124,7 @@ fn main() {
 fn import() -> Result<()> {
     let args = Args::read(&[])?;
     let (source, dir) = match &args.plain[..] {
+        [source] if Path::new(source).is_dir() => (Path::new(source), source.into()),
         [source] => (Path::new(source), Path::new(source).with_extension("")),
         [source, dir] => (Path::new(source), dir.into()),
         _ => return Err(usage()),
@@ -136,7 +138,7 @@ fn import() -> Result<()> {
         }
     })?;
     eprintln!();
-    println!("The model is ready. The GGUF is no longer needed. Talk with it:\n  phoenix chat {}", dir.display());
+    println!("The model is ready. What it was made from is no longer needed. Talk with it:\n  phoenix chat {}", dir.display());
     Ok(())
 }
 

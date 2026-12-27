@@ -299,7 +299,12 @@ impl Raw {
     pub fn read(path: &Path, keep: impl Fn(&str) -> bool) -> Result<Raw> {
         let file = File::open(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let size = file.metadata()?.len();
-        let mut h = Header { r: BufReader::with_capacity(1 << 20, file), left: size };
+        Self::parse(BufReader::with_capacity(1 << 20, file), size, path, keep)
+    }
+
+    /// `read` of the `size` bytes that `r` gives, of the file at `path`.
+    pub fn parse(r: impl Read, size: u64, path: &Path, keep: impl Fn(&str) -> bool) -> Result<Raw> {
+        let mut h = Header { r, left: size };
         if &h.bytes::<4>()? != b"GGUF" {
             return Err(bad(format!("{}: not a GGUF file", path.display())));
         }

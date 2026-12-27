@@ -136,6 +136,46 @@ typedef decltype(product<Q4K>) Product;
 template [[host_name("q4k")]] [[kernel]] Product product<Q4K>;
 template [[host_name("q6k")]] [[kernel]] Product product<Q6K>;
 
+// W4a8, which `eight_whole` lays out: the sum over a whole row is an exact integer up to 2^24, so the
+// matrix unit adds all of it, and the CPU's steps come after.
+[[kernel]] void w4a8(device const uchar *w [[buffer(0)]],
+                     device const char *codes [[buffer(1)]],
+                     device float *y [[buffer(4)]],
+                     constant uint &of [[buffer(5)]],
+                     uint3 group [[threadgroup_position_in_grid]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    const ushort row = ((lane >> 1) & 3) + 4 * (lane >> 4), col = 2 * (lane & 1) + 4 * ((lane >> 3) & 1);
+    const uint r0 = group.y * 8 * NR, s0 = group.z * 8 * NS + row, eight = 64 + 4 * COLS;
+    device const uchar *head = w + group.y * NR * eight, *b = head + 64;
+    device const char *a = codes + s0 * COLS + col;
+    simdgroup_float8x8 sums[NS * NR];
+    UNROLL for (ushort i = 0; i < NS * NR; i++) sums[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint n = 0; n < COLS / 32; n++, a += 32, b += 128) {
+        UNROLL for (ushort e = 0; e < 4; e++) {
+            const ushort v = 8 * e + row;
+            simdgroup_half8x8 x[NS], f[NR];
+            UNROLL for (ushort i = 0; i < NS; i++)
+                *(thread half2 *)&x[i] = half2(*(device const char2 *)(a + i * 8 * COLS + 8 * e));
+            UNROLL for (ushort j = 0; j < NR; j++) {
+                // up to the top of an int, and down with its sign
+                const int2 c = *(device const int2 *)(b + j * eight + 32 * ((v >> 2) & 3) + 4 * col);
+                *(thread half2 *)&f[j] = half2((c << (28 - 8 * (v & 3) - 4 * (v >> 4))) >> 28);
+            }
+            UNROLL for (ushort i = 0; i < NS * NR; i++)
+                simdgroup_multiply_accumulate(sums[i], x[i / NR], f[i % NR], sums[i]);
+        }
+    }
+    UNROLL for (ushort j = 0; j < NR; j++) {
+        device const float *h = (device const float *)(head + j * eight);
+        const float2 m = *(device const float2 *)(h + col);
+        const float output = h[9];
+        UNROLL for (ushort i = 0; i < NS; i++) {
+            const float2 sum = *(thread float2 *)&sums[NR * i + j];
+            *(device packed_float2 *)(y + (s0 + 8 * i) * of + r0 + 8 * j + col) = clamp(rint(sum * m), -128, 127) * output;
+        }
+    }
+}
+
 // The same for weights of BF16 and rows of floats as they are: `dot`, which adds the products of every
 // sixteenth value together, rounding each product and each sum, and then the sixteen sums. Each half of
 // the 32 threads takes FR weight rows, and each thread of it one of the sums, of FS rows at once.

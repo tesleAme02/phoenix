@@ -4,14 +4,13 @@
 //! over the weights, so what it writes does not change; only how soon.
 
 use super::{Gemma, Input, head, products};
-use crate::gguf::{Config, Kind};
+use crate::Result;
+use crate::gguf::Config;
 use crate::kernels as k;
 use crate::model::{Embedding, Weight, add, normed};
+use crate::safetensors::Tensors;
 use crate::team::{Member, Slots, team};
-use crate::{Error, Result, reader};
-use serde_json::Value;
 use std::cell::Cell;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// How likely the first guess has to be, the first two together and the three, no more. On an M1 a
@@ -63,91 +62,7 @@ pub(crate) fn bytes(model: &Path) -> u64 {
     std::fs::metadata(path(model)).map_or(0, |m| (m.len() / 64 + 1) * 34)
 }
 
-/// A file of tensors as Hugging Face's safetensors writes them: the length of the header, the header,
-/// in JSON, and the values.
-struct Tensors {
-    file: File,
-    path: PathBuf,
-    header: Value,
-    /// Where the values start, and end.
-    data: u64,
-    size: u64,
-}
-
 impl Tensors {
-    fn open(path: PathBuf) -> Result<Tensors> {
-        let bad = |why: &str| Error::Format(format!("{}: {why}", path.display()));
-        let file = File::open(&path)?;
-        let size = file.metadata()?.len();
-        let mut n = [0; 8];
-        reader::read(&file, 0, &mut n, 8).map_err(|_| bad("the file is cut short"))?;
-        let n = u64::from_le_bytes(n);
-        if n > size - 8 {
-            return Err(bad("this is no safetensors file, or it is cut short"));
-        }
-        let mut header = vec![0; n as usize];
-        reader::read(&file, 8, &mut header, n as usize)?;
-        let header: Value = serde_json::from_slice(&header).map_err(|_| bad("this is no safetensors file"))?;
-        if !header.is_object() {
-            return Err(bad("this is no safetensors file"));
-        }
-        Ok(Tensors { file, path, header, data: 8 + n, size })
-    }
-
-    fn bad(&self, why: String) -> Error {
-        Error::Format(format!("{}: {why}", self.path.display()))
-    }
-
-    /// The rows and columns of a tensor.
-    fn shape(&self, name: &str) -> Result<[usize; 2]> {
-        let shape = self.header[name]["shape"].as_array().ok_or_else(|| self.bad(format!("no {name}")))?;
-        let n = |i: usize| shape[i].as_u64().map(|n| n as usize);
-        match shape.len() {
-            1 => n(0).map(|cols| [1, cols]),
-            2 => n(0).zip(n(1)).map(|(rows, cols)| [rows, cols]),
-            _ => None,
-        }
-        .filter(|s| s[0] > 0 && s[1] > 0)
-        .ok_or_else(|| self.bad(format!("{name} is no matrix")))
-    }
-
-    /// Where a tensor of this type and shape is in the file.
-    fn find(&self, name: &str, ty: &str, value: usize, [rows, cols]: [usize; 2]) -> Result<u64> {
-        let shape = self.shape(name)?;
-        let t = &self.header[name];
-        if shape != [rows, cols] || t["dtype"] != ty {
-            let [r, c] = shape;
-            return Err(self.bad(format!("{name} is {r} x {c} of {}, not {rows} x {cols} of {ty}", t["dtype"])));
-        }
-        let [from, to] = [0, 1].map(|i| t["data_offsets"][i].as_u64().unwrap_or(0));
-        if to.checked_sub(from) != Some((rows * cols * value) as u64) || self.data.checked_add(to).is_none_or(|to| to > self.size) {
-            return Err(self.bad(format!("the file is cut short: {name} ends after it")));
-        }
-        Ok(self.data + from)
-    }
-
-    /// `each` of the rows of a matrix, with its number, read some 1 MB at a time.
-    fn rows(&self, name: &str, [rows, cols]: [usize; 2], mut each: impl FnMut(usize, &[f32])) -> Result<()> {
-        let (at, row) = (self.find(name, "BF16", 2, [rows, cols])?, 2 * cols);
-        let some = ((1 << 20) / row).clamp(1, rows);
-        let (mut buf, mut x) = (vec![0; some * row], vec![0.0; cols]);
-        for first in (0..rows).step_by(some) {
-            let n = some.min(rows - first) * row;
-            reader::read(&self.file, at + (first * row) as u64, &mut buf, n)?;
-            for (r, b) in buf[..n].chunks_exact(row).enumerate() {
-                k::dequantize(Kind::Bf16, b, &mut x)?;
-                each(first + r, &x);
-            }
-        }
-        Ok(())
-    }
-
-    fn floats(&self, name: &str, cols: usize) -> Result<Vec<f32>> {
-        let mut v = Vec::new();
-        self.rows(name, [1, cols], |_, x| v.extend_from_slice(x))?;
-        Ok(v)
-    }
-
     /// A matrix with its row r at `place(r)`. As Q8_0 it takes half the memory, and guesses as well.
     fn weight(&self, name: &str, shape: [usize; 2], place: impl Fn(usize) -> usize) -> Result<Weight> {
         let mut w = Weight::q8(shape[0], shape[1])?;
@@ -167,10 +82,11 @@ impl Drafter {
 
         // the groups' tokens, a group after another: every token once
         let order = "masked_embedding.token_ordering";
-        let mut buf = vec![0; 8 * c.vocab];
-        reader::read(&t.file, t.find(order, "I64", 8, [1, c.vocab])?, &mut buf, 8 * c.vocab)?;
-        let tokens: Vec<u32> =
-            buf.chunks_exact(8).map(|b| b.try_into().map_or(0, u64::from_le_bytes).min(u32::MAX as u64) as u32).collect();
+        let mut tokens = Vec::new();
+        t.bytes(order, ("I64", 8), [1, c.vocab], |_, b| {
+            tokens.extend(b.chunks_exact(8).map(|b| b.try_into().map_or(0, u64::from_le_bytes).min(u32::MAX as u64) as u32));
+            Ok(())
+        })?;
         let mut place = vec![usize::MAX; c.vocab];
         for (i, &id) in tokens.iter().enumerate() {
             match place.get_mut(id as usize) {
@@ -182,7 +98,7 @@ impl Drafter {
         let mut layers = Vec::new();
         while layers.is_empty() || t.header.get(format!("model.layers.{}.layer_scalar", layers.len())).is_some() {
             let n = |s: &str| format!("model.layers.{}.{s}", layers.len());
-            let norm = |s: &str| t.floats(&n(&format!("{s}_layernorm.weight")), d);
+            let norm = |s: &str| t.floats(&n(&format!("{s}_layernorm.weight")), [1, d]);
             let ([_, hd], [heads, _]) = (t.shape(&n("self_attn.q_norm.weight"))?, t.shape(&n("self_attn.q_proj.weight"))?);
             // the keys are Gemma's: the heads are as its local layers' or as the others', and some for each
             if ![g.head_dim_local, c.head_dim].contains(&hd) || heads % (c.kv_heads * hd) != 0 {
@@ -192,7 +108,7 @@ impl Drafter {
             layers.push(Layer {
                 norm: norm("input")?,
                 q: weight(&n("self_attn.q_proj"), heads, d)?,
-                q_norm: t.floats(&n("self_attn.q_norm.weight"), hd)?,
+                q_norm: t.floats(&n("self_attn.q_norm.weight"), [1, hd])?,
                 out: weight(&n("self_attn.o_proj"), d, heads)?,
                 post_attention: norm("post_attention")?,
                 ffn_norm: norm("pre_feedforward")?,
@@ -200,13 +116,13 @@ impl Drafter {
                 up: weight(&n("mlp.up_proj"), inner, d)?,
                 down: weight(&n("mlp.down_proj"), d, inner)?,
                 post_ffw: norm("post_feedforward")?,
-                scale: t.floats(&n("layer_scalar"), 1)?[0],
+                scale: t.floats(&n("layer_scalar"), [1, 1])?[0],
             });
         }
         Ok(Drafter {
             pre: weight("pre_projection", d, 2 * c.hidden)?,
             layers,
-            norm: t.floats("model.norm.weight", d)?,
+            norm: t.floats("model.norm.weight", [1, d])?,
             post: weight("post_projection", c.hidden, d)?,
             groups: weight("masked_embedding.centroids", groups, d)?,
             embed: t.weight("model.embed_tokens.weight", [c.vocab, d], |id| place[id])?,
