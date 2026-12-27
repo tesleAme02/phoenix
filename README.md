@@ -128,8 +128,13 @@ An agent asks for an address, a key and the name of a model:
      "providers": {
        "phoenix": {
          "package": "@opencode/ai/providers/openai-compatible",
-         "settings": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "sk-phoenix-..."},
-         "models": {"local": {"limit": {"context": 16384, "output": 4096}}}
+         "settings": {
+           "baseURL": "http://127.0.0.1:8000/v1",
+           "apiKey": "sk-phoenix-..."
+         },
+         "models": {
+           "local": {"limit": {"context": 16384, "output": 4096}}
+         }
        }
      }
    }
