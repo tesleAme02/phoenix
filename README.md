@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="#start">Start</a> ·
-  <a href="docs/agents.md">Agents and chatbots</a> ·
-  <a href="docs/api-keys.md">API keys</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#models">Models</a> ·
+  <a href="#use-it-in-opencode-or-another-agent">API key for opencode and other agents</a> ·
   <a href="#the-server">Server</a> ·
   <a href="#speed">Speed</a> ·
   <a href="docs/roadmap.md">Roadmap</a>
@@ -37,25 +37,41 @@ The memory is the limit given to the whole program, and it keeps to it.
 It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
 [roadmap](docs/roadmap.md), in Spanish. It needs neither colibri, nor Python, nor a graphics card.
 
-## Start
+## Install
 
-```sh
-git clone https://github.com/tesleAme02/phoenix && cd phoenix
-cargo install --locked --path .   # with Rust 1.98 or later; it leaves phoenix in ~/.cargo/bin
+1. Get [Rust](https://rustup.rs), 1.98 or later, and what it links programs with: on a Mac,
+   `xcode-select --install`; on Debian or Ubuntu, `sudo apt install build-essential`; on Windows, the C++ build
+   tools that Rust's installer offers.
+2. Install phoenix. It takes a minute or two:
 
-# once: pack the GGUF so that each expert is one read. The GGUF is not needed afterwards.
-phoenix import Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf model
+   ```sh
+   cargo install --locked --git https://github.com/tesleAme02/phoenix
+   ```
 
-phoenix doctor model        # can this machine run it, and how well
-phoenix chat model          # talk with it
-phoenix serve model         # http://127.0.0.1:8000/v1
-```
+3. Download [a model](#models), prepare it once, and talk with it. With Gemma 4, the fastest:
 
-`phoenix help` lists the options. `--ram 2.8` sets the memory for the whole program, in GB; without
-it, phoenix uses what is free. The model is a GGUF that you download, in one file or in parts, with
-weights in any of ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats.
+   ```sh
+   curl -LO https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf
+   phoenix import gemma-4-E4B-it-Q4_K_M.gguf gemma    # into the directory gemma; then the GGUF can be deleted
+   phoenix chat gemma --ram 3.8                       # :q leaves
+   ```
+
+`--ram` is the memory for the whole program, in GB; without it, phoenix uses what is free. `phoenix doctor gemma`
+says whether this machine can run a model, and `phoenix help` lists the options. The same `cargo install` brings a
+newer phoenix, and `cargo uninstall phoenix` removes it.
 
 ## Models
+
+These three have been used and measured:
+
+| Model | The file to download | Size | `--ram` | Good for |
+|---|---|---|---|---|
+| Gemma 4 E4B | [gemma-4-E4B-it-Q4_K_M.gguf](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) | 5.0 GB | 3.8 | talking, and quick tasks: the fastest |
+| Qwen3.6-35B-A3B | [Qwen3.6-35B-A3B-UD-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | 16.6 GB | 3.5 | hard tasks, and agents: it solves more than Gemma 4 |
+| Qwen3-Coder-30B-A3B | [Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF) | 11.3 GB | 2.8 | code, in the least memory |
+
+Other models of these families work too, from a GGUF in one file or in parts, with weights in any of ggml's
+formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats:
 
 | Models | GGUF architecture | |
 |---|---|---|
@@ -67,22 +83,79 @@ weights in any of ggml's formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NV
 
 Only the experts come from the disk, and the embedding when a model has an output of its own, as
 Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
-memory, in models without experts too.
+memory, in models without experts too. Other families are still to come, and `phoenix import` says so.
 
 ### A drafter for Gemma 4
 
 Google publishes with gemma-4-E4B-it a small model that guesses what it will write next. phoenix checks up
 to three guesses in the step of one token, and keeps those that Gemma would have written: **the same text,
-1.4 to 2.2 times as fast**. Download `model.safetensors`, of 159 MB, from
-[google/gemma-4-E4B-it-assistant](https://huggingface.co/google/gemma-4-E4B-it-assistant), and leave it in a
-directory `drafter` inside the model's:
+1.4 to 2.2 times as fast**. Leave [its file](https://huggingface.co/google/gemma-4-E4B-it-assistant), of 159 MB, in
+a directory `drafter` inside the model's:
 
-```
-model/drafter/model.safetensors
+```sh
+mkdir gemma/drafter
+curl -Lo gemma/drafter/model.safetensors https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/main/model.safetensors
 ```
 
 There is nothing to set. It takes 85 MB of `--ram`; if they do not fit, phoenix works without it, and says how
 much is missing.
+
+## Use it in opencode or another agent
+
+An agent asks for an address, a key and the name of a model:
+
+1. **Make a key**, with a name that says who will use it. It is shown only this once: copy it.
+
+   ```sh
+   phoenix key new opencode
+   ```
+
+2. **Serve the model**, and leave it open. `--name` is what the agent will call it, and `--ctx` how many tokens a
+   conversation may have.
+
+   ```sh
+   phoenix serve gemma --name local --ctx 16384 --ram 3.8
+   ```
+
+3. **Tell the agent.** For [opencode](https://opencode.ai), write this in the file
+   `~/.config/opencode/opencode.json`, and make it if it is not there, with your key in the place of
+   `sk-phoenix-...`:
+
+   ```json
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "model": "phoenix/local",
+     "providers": {
+       "phoenix": {
+         "package": "@opencode/ai/providers/openai-compatible",
+         "settings": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "sk-phoenix-..."},
+         "models": {"local": {"limit": {"context": 16384, "output": 4096}}}
+       }
+     }
+   }
+   ```
+
+   Now `opencode`, in the folder of your project, works with your model.
+
+**Any other agent or program** has the same three things in its settings, under "OpenAI compatible" or "custom
+provider", or takes them from the environment:
+
+| | With OpenAI's API | With Anthropic's API |
+|---|---|---|
+| Address | `OPENAI_BASE_URL=http://127.0.0.1:8000/v1` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000` |
+| Key | `OPENAI_API_KEY=sk-phoenix-...` | `ANTHROPIC_API_KEY=sk-phoenix-...` |
+| Model | `local` | `local` |
+
+- **The first answer takes a while**, as an agent starts with some 5000 tokens of instructions: on a Mac M1, 20
+  seconds with Gemma 4 and a minute and a half with the others. The next ones take seconds.
+- **Qwen3-Coder needs `--ram 3.3`** for a `--ctx` of 16384. Qwen3.6 has enough with its 3.5.
+- **From the first key on, every request needs one**, from this machine too. `phoenix key list` shows their names,
+  and `phoenix key revoke opencode` takes one back at once.
+
+**[The guide to the keys](docs/api-keys.md)** has examples to copy, how to use the server from [another
+machine](docs/api-keys.md#from-another-machine) or [from the internet](docs/api-keys.md#from-the-internet), and what
+each refusal means. **[The guide for agents](docs/agents.md)** has a chatbot and an agent in a few lines each, how
+long a conversation may be with each model, and how not to make it wait.
 
 ## The server
 
@@ -109,34 +182,7 @@ makes it call, or not. Of a schema, it keeps the types, the fields and which are
 Images, log probabilities and the tools that run at those companies, as their web search, get an error
 that says so.
 
-### Agents and chatbots
-
-What works with OpenAI's API or Anthropic's works with a model of yours, once it is told the address. Their
-libraries for Python have been tried, with tools, schemas and streaming, and
-[opencode](https://opencode.ai), an agent for code. **[The guide](docs/agents.md)** has a chatbot and an
-agent in a few lines each, how long a conversation may be with each model, and how not to make it wait.
-
-### API keys
-
-Each program, machine or person can have a key of its own:
-
-```sh
-phoenix key new phone       # makes a key and shows it, only this once
-phoenix key list
-phoenix key revoke phone    # refused from its next request on
-```
-
-They use it as they would use OpenAI's or Anthropic's: that key, `http://127.0.0.1:8000/v1` as the
-address (for Anthropic's API, without `/v1`), and the model's name, which phoenix says when it starts.
-
-```python
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-phoenix-...")
-```
-
-From the first key on, every request needs one, from this machine too. **[The guide to the
-keys](docs/api-keys.md)** has examples to copy, how to use the server from
-[another machine](docs/api-keys.md#from-another-machine) or
-[from the internet](docs/api-keys.md#from-the-internet), and what each refusal means.
+The libraries for Python of both companies have been tried, with tools, schemas and streaming, and opencode 2.4.5.
 
 ### Behind colibri's server
 

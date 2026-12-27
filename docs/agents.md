@@ -151,23 +151,8 @@ budget is spent, phoenix closes the thoughts and the model answers with what it 
 ## A program that exists already
 
 Look in its settings for "OpenAI compatible" or "custom provider": it will ask for the address, the key and
-the name of the model. This is a file `opencode.json` for [opencode](https://opencode.ai), an agent for
-code, in the folder of the project:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "phoenix": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "phoenix",
-      "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "sk-phoenix-..."},
-      "models": {"local": {"name": "local", "limit": {"context": 16384, "output": 4096}}}
-    }
-  },
-  "model": "phoenix/local"
-}
-```
+the name of the model. [For opencode](../README.md#use-it-in-opencode-or-another-agent), an agent for code, it is a
+file `opencode.json`, in `~/.config/opencode` for all your projects or in the folder of one.
 
 `limit.context` is the number given to `--ctx`: with it, the program shortens the conversation before it is
 too long. phoenix answers with an error, `context_length_exceeded`, to one that is.
