@@ -1,7 +1,9 @@
 //! Gemma 4: what its local layers, which keep a ring of positions, and its layers that use others'
 //! keys ask of the model.
 mod common;
-use common::{Edited, family};
+use common::{Edited, after, family};
+use half::f16;
+use phoenix::gguf::Gguf;
 use phoenix::model::{Model, Options};
 
 const PROMPT: [u32; 9] = [2, 3, 11, 29, 7, 41, 19, 23, 5];
@@ -12,6 +14,36 @@ fn load(dir: &Edited, chunk: usize) -> Model {
 
 fn go(m: &mut Model, ids: &[u32], pos: usize) -> Vec<f32> {
     m.forward(ids, pos, &mut || false).unwrap().unwrap()
+}
+
+/// The tiny model with the weights of its attention and its FFN as Q8_0 and not as floats: where these
+/// were, as they take less.
+fn of_int8(test: &str) -> Edited {
+    let d = family("gemma4", test);
+    let path = d.0.join("model.colibri.gguf");
+    let (g, mut b) = (Gguf::open(&d.0).unwrap(), std::fs::read(&path).unwrap());
+    let mut weights = 0;
+    for l in 0..g.config().layers {
+        for name in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+            let name = format!("blk.{l}.{name}.weight");
+            let Ok(t) = g.tensor(&name) else { continue };
+            let at = t.offset as usize;
+            let x: Vec<f32> = b[at..][..4 * t.rows * t.cols].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            for (x, out) in x.chunks_exact(32).zip(b[at..].chunks_exact_mut(34)) {
+                let scale = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                out[..2].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
+                out[2..].iter_mut().zip(x).for_each(|(o, x)| *o = (x / scale).round() as i8 as u8);
+            }
+            // its kind is after how many dimensions it has, and those two
+            let kind = after(&b, &name) + 4 + 2 * 8;
+            assert_eq!(b[kind..][..4], [0; 4]);
+            b[kind] = 8;
+            weights += 1;
+        }
+    }
+    assert!(weights > 5);
+    std::fs::write(&path, b).unwrap();
+    d
 }
 
 /// The window is 4: parts of 4 and 3 cut through it.
@@ -48,25 +80,31 @@ fn gemma_one_row_with_any_number_of_threads() {
 
 /// A few tokens at a time, as when guesses are checked, with any number of threads: the scores after
 /// each token are those of the whole text. Parts of 8 are twice the window, and 300 tokens go round
-/// the local layers' rings.
+/// the local layers' rings. With weights of floats, and with weights that round the rows to int8.
 #[test]
 fn gemma_few_rows_with_any_number_of_threads() {
-    let d = family("gemma4", "few");
     let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
-    let want = load(&d, 300).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
-    for threads in [1, 3, 4] {
-        let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads, readers: threads }).unwrap();
-        let (mut pos, mut sizes) = (0, (1..=8).cycle());
-        while pos < ids.len() {
-            let part = &ids[pos..ids.len().min(pos + sizes.next().unwrap())];
-            let got = m.forward_each(part, pos, &mut || false).unwrap().unwrap();
-            assert!(got == want[pos * 512..][..got.len()], "{} tokens after {pos}, {threads} threads", part.len());
-            pos += part.len();
+    for d in [family("gemma4", "few"), of_int8("few-int8")] {
+        let want = load(&d, 300).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
+        for threads in [1, 3, 4] {
+            let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads, readers: threads }).unwrap();
+            let (mut pos, mut sizes) = (0, (1..=8).cycle());
+            while pos < ids.len() {
+                let part = &ids[pos..ids.len().min(pos + sizes.next().unwrap())];
+                let got = m.forward_each(part, pos, &mut || false).unwrap().unwrap();
+                assert!(got == want[pos * 512..][..got.len()], "{} tokens after {pos}, {threads} threads", part.len());
+                pos += part.len();
+            }
+        }
+        // and only the last one's scores, or none, as in reading the end of a prompt
+        let mut m = load(&d, 8);
+        assert_eq!(go(&mut m, &ids[..13], 0), want[12 * 512..][..512]);
+        // or those of the last two, of the four members' rows
+        for n in 3..=8 {
+            let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads: 4, readers: 1 }).unwrap();
+            assert_eq!(go(&mut m, &ids[..n], 0), want[(n - 1) * 512..][..512], "the last of {n}");
         }
     }
-    // and only the last one's scores, or none, as in reading the end of a prompt
-    let mut m = load(&d, 8);
-    assert_eq!(go(&mut m, &ids[..13], 0), want[12 * 512..][..512]);
 }
 
 /// A part of 590 rows goes through the FFN in blocks of 256: the same as in parts of 7 or 100.

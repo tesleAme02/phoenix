@@ -227,7 +227,8 @@ fn conversations_with_a_drafter() {
 
 /// Against a plain version, in floats and a product at a time, which was tried first: with the real
 /// drafter, its first guess after each token of eight texts by the real Gemma came right 72 times in
-/// 100. The weights' 8 bits change what a drafter of random numbers guesses at a few steps.
+/// 100. The weights' 8 bits change what a drafter of random numbers guesses at a few steps, and at a
+/// few more on which side of `SURE` its last guess falls.
 #[test]
 fn guesses_what_a_plain_version_does() {
     let d = family("gemma4", "plain");
@@ -235,13 +236,14 @@ fn guesses_what_a_plain_version_does() {
     let (_, steps) = write(&mut load(&d, 2), 24, Some(5));
     #[rustfmt::skip]
     let plain: [&[u32]; 23] = [
-        &[386, 254], &[418, 402], &[280, 293, 286], &[94, 409, 174], &[274, 3, 69, 443], &[184, 375, 44, 392],
-        &[498, 405, 183, 485], &[483, 350], &[355, 271], &[355, 88], &[155, 55], &[136, 431, 253], &[428, 409],
-        &[49, 33], &[411, 182], &[164, 201], &[408, 406], &[40, 491, 443, 402], &[407, 281], &[261], &[24, 244],
-        &[444, 11], &[14],
+        &[386, 254, 319], &[418, 402, 149], &[280, 293, 286, 486], &[94, 409, 174], &[274, 3, 69, 443],
+        &[184, 375, 44, 392], &[498, 405, 183, 485], &[483, 350, 62], &[355, 271], &[355, 88, 26], &[155, 55],
+        &[136, 431, 253, 486], &[428, 409, 55], &[49, 33, 351], &[411, 182], &[164, 201, 402, 115],
+        &[408, 406, 402, 115], &[40, 491, 443, 402], &[407, 281, 130], &[261, 504], &[24, 244], &[444, 11], &[14],
     ];
     assert_eq!(steps.len(), plain.len());
-    let same = steps.iter().zip(plain).filter(|(got, want)| got == want).count();
+    let alike = |got: &[u32], want: &[u32]| got.len().abs_diff(want.len()) < 2 && got.iter().zip(want).all(|(a, b)| a == b);
+    let same = steps.iter().zip(plain).filter(|(got, want)| alike(got, want)).count();
     assert!(same >= 20, "{same} of {}: {steps:?}", plain.len());
 }
 

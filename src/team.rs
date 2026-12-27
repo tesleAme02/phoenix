@@ -21,9 +21,10 @@ struct Team {
     broken: AtomicBool,
 }
 
-/// A member of the team, and where the parts of its next share start.
+/// A member of the team, which one, and where the parts of its next share start.
 pub(crate) struct Member<'a> {
     team: &'a Team,
+    index: usize,
     next: Cell<usize>,
 }
 
@@ -52,7 +53,7 @@ pub(crate) fn team<R: Send>(f: impl Fn(&Member) -> R + Sync) -> Vec<R> {
     rayon::broadcast(|ctx| {
         assert_eq!(ctx.num_threads(), members);
         let _fail = Fail(&t.broken);
-        f(&Member { team: &t, next: Cell::new(0) })
+        f(&Member { team: &t, index: ctx.index(), next: Cell::new(0) })
     })
 }
 
@@ -72,6 +73,11 @@ impl Member<'_> {
         // the parts, and one ticket too many for each member
         self.next.set(first + parts + self.team.members);
         self.wait();
+    }
+
+    /// Those of `0..n` that are this member's, always the same: s is of member s % members.
+    pub(crate) fn mine(&self, n: usize) -> impl Iterator<Item = usize> + use<> {
+        (self.index..n).step_by(self.team.members)
     }
 
     /// Waits for every member: spinning, and after a while giving the core away.
@@ -149,6 +155,16 @@ mod tests {
             });
             assert!(taken.iter().flatten().all(|n| n.load(Relaxed) == 1), "{members} members");
             assert_eq!((by.len(), by.iter().sum::<usize>()), (members, shares.iter().sum::<usize>()));
+        }
+    }
+
+    #[test]
+    fn each_row_is_of_one_member() {
+        for (members, rows) in [(1, 3), (3, 8), (4, 2)] {
+            let by = pool(members).install(|| team(|m| m.mine(rows).collect::<Vec<_>>()));
+            // row s is of member s % members: who puts them together counts on it
+            let want: Vec<Vec<usize>> = (0..members).map(|i| (0..rows).filter(|s| s % members == i).collect()).collect();
+            assert_eq!(by, want);
         }
     }
 

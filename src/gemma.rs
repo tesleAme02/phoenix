@@ -16,6 +16,7 @@ use crate::{Error, Result};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
@@ -107,10 +108,41 @@ fn in_parts(n: usize, some: usize) -> Vec<Range<usize>> {
 }
 
 /// Rows of `cols` floats, and the same rows as int8 for the weights that are not of floats.
+#[derive(Default)]
 struct Input<'a> {
-    x: &'a [f32],
+    x: Cow<'a, [f32]>,
+    rows: usize,
     cols: usize,
     a: Option<Activations>,
+}
+
+/// The few rows that some weights multiply next, as the members of a team write them.
+struct Shared {
+    floats: Slots,
+    codes: k::Rounded,
+    /// As `Gemma::wide`: the rounding by 256 is for each member to make, of the floats.
+    wide: bool,
+}
+
+impl Shared {
+    fn new(values: usize, wide: bool) -> Shared {
+        Shared { floats: Slots::new(values), codes: k::Rounded::new(values), wide }
+    }
+    /// Whether the members have to share the floats, for these weights, and whether the codes.
+    fn kinds(&self, ws: &[(&Weight, usize)]) -> (bool, bool) {
+        let floats = |(w, _): &(&Weight, usize)| w.kind.is_float();
+        (self.wide || ws.iter().any(floats), !self.wide && !ws.iter().all(floats))
+    }
+    /// The values from `at` on, one row after another: whole 32s for weights that are not of floats.
+    fn put(&self, ws: &[(&Weight, usize)], at: usize, x: &[f32]) {
+        let (floats, codes) = self.kinds(ws);
+        if floats {
+            self.floats.put(at, x);
+        }
+        if codes {
+            self.codes.put(at, x);
+        }
+    }
 }
 
 impl<'a> Input<'a> {
@@ -123,13 +155,32 @@ impl<'a> Input<'a> {
             a.set_with(x, cols, wide);
             a
         });
-        Input { x, cols, a }
+        Input { x: Cow::Borrowed(x), rows: x.len() / cols, cols, a }
+    }
+    /// The rows that the members wrote in `from` for the weights `ws`, once all of them have, in the room
+    /// of the rows before.
+    fn take(&mut self, m: &Member, from: &Shared, rows: usize, cols: usize, ws: &[(&Weight, usize)]) {
+        m.wait();
+        (self.rows, self.cols) = (rows, cols);
+        let (floats, codes) = from.kinds(ws);
+        let a = self.a.get_or_insert_default();
+        if floats {
+            let x = self.x.to_mut();
+            x.resize(rows * cols, 0.0);
+            from.floats.get(0, x);
+            if from.wide && ws.iter().any(|(w, _)| !w.kind.is_float()) {
+                a.set_with(x, cols, true);
+            }
+        }
+        if codes {
+            from.codes.get(rows, cols, a);
+        }
     }
     /// Rows of w from `first` . every row of x, each row's products together, on this thread: those
     /// of `mul`.
     fn part(&self, w: &Weight, first: usize, y: &mut [f32]) {
         match &self.a {
-            _ if w.kind.is_float() => k::floats_rows(y, self.x, self.cols, w.data(), w.kind, first),
+            _ if w.kind.is_float() => k::floats_rows(y, &self.x, self.cols, w.data(), w.kind, first),
             Some(a) => w.rows(y, a, first),
             None => unreachable!("an input made for weights of floats only"),
         }
@@ -143,7 +194,7 @@ impl<'a> Input<'a> {
         match &self.a {
             Some(a) if !ws.iter().any(|w| w.kind.is_float()) => crate::model::products(ws, a),
             _ if ws.len() > 1 => ws.par_iter().map(|w| self.mul(w)).collect(),
-            _ => vec![float_products(ws[0], self.x, self.cols)],
+            _ => vec![float_products(ws[0], &self.x, self.cols)],
         }
     }
 }
@@ -154,7 +205,7 @@ type NewKv = (Vec<f16>, Vec<f16>);
 /// The rows of each weight of `ws` . the few rows of `input`, one of these after another from the
 /// weight's place in `into`: in parts of `k::GRAIN` rows that the team shares.
 fn products(m: &Member, input: &Input, ws: &[(&Weight, usize)], into: &Slots) {
-    let n = input.x.len() / input.cols;
+    let n = input.rows;
     let parts: Vec<usize> = ws.iter().map(|(w, _)| w.rows.div_ceil(k::GRAIN)).collect();
     m.share(parts.iter().sum(), |mut t| {
         let mut i = 0;
@@ -532,21 +583,24 @@ impl Gemma {
         let (rows, all) = (x.len() / d, c.layers * p);
         let widest = (0..c.layers).map(|l| c.head_dim_of(l)).max().unwrap_or(0);
         let inner_rows = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        let longest = d.max(p).max(c.heads * widest);
         // what the members write in parts and read whole: queries, keys and values; what attention
-        // gives; the products as wide as x, the FFN's inside, the layer's own embedding
+        // gives; the products as wide as x, the layer's own embedding; and the rows that the weights
+        // multiply next, the FFN's inside apart, as some still read those before when others write it
         let qkv = Slots::new(rows * (c.heads + 2 * c.kv_heads) * widest);
-        let (att, inner) = (Slots::new(rows * c.heads * widest), Slots::new(rows * inner_rows));
-        let (wide_x, e) = (Slots::new(rows * d), Slots::new(rows * p));
+        let (att, wide_x, e) = (Slots::new(rows * c.heads * widest), Slots::new(rows * d), Slots::new(rows * p));
+        let (next, inner) = (Shared::new(rows * longest, wide), Shared::new(rows * inner_rows, wide));
         let scores = Slots::new(rows * c.heads * (pos + rows));
         // the layers that keep no keys are left out if no scores are asked for
         let layers = if outputs == 0 { g.own_kv } else { c.layers };
         let mut done = team(|m| {
+            // of x's rows, only this member's go on from layer to layer: the steps of each row by itself,
+            // its norms, its sums and its rounding, are one member's
             let mut x = x.clone();
             let mut new: Vec<Option<NewKv>> = vec![None; c.layers];
             // made once for the step and not for each layer: four threads making and dropping them
             // layer after layer left the allocator holding 100 MB more
-            let (mut y, mut q, mut a) = (vec![0.0; rows * d], vec![0.0; rows * c.heads * widest], vec![0.0; rows * c.heads * widest]);
-            let (mut v, mut t) = (vec![0.0; rows * inner_rows], vec![0.0; rows * p]);
+            let (mut q, mut h, mut input) = (vec![0.0; rows * c.heads * widest], vec![0.0; longest], Input::default());
             let (mut turned, mut held) = (Vec::new(), Vec::new());
             // the rows that go on are the last `n`: all but in the layers that keep no keys
             let mut n = rows;
@@ -565,14 +619,26 @@ impl Gemma {
                         }
                     }
                 };
+                let mine = || m.mine(rows).filter_map(|s| s.checked_sub(skip));
+                // adds row s of the last product to x's, after its norm
+                let add = |x: &mut [f32], h: &mut [f32], s: usize, norm: &[f32]| {
+                    wide_x.get(s * d, h);
+                    k::rms_norm(h, norm, c.eps);
+                    x.iter_mut().zip(h).for_each(|(x, h)| *x += *h);
+                };
 
-                let h = normed(&x, &layer.norm, c.eps);
                 let mut ws = vec![(&layer.q, 0)];
                 if let Some((wk, wv)) = &layer.kv {
                     ws.push((wk, n * qn));
                     ws.extend(wv.as_ref().map(|w| (w, n * (qn + kv))));
                 }
-                let input = Input::new(&h, d, wide, &ws.iter().map(|(w, _)| *w).collect::<Vec<_>>());
+                for s in mine() {
+                    let h = &mut h[..d];
+                    h.copy_from_slice(&x[s * d..][..d]);
+                    k::rms_norm(h, &layer.norm, c.eps);
+                    next.put(&ws, s * d, h);
+                }
+                input.take(m, &next, n, d, &ws);
                 products(m, &input, &ws, &qkv);
                 let q = &mut q[..n * qn];
                 qkv.get(0, q);
@@ -650,47 +716,70 @@ impl Gemma {
                         att.put(((i / per * c.kv_heads + h) * per + i % per) * hd + r.start, o);
                     }
                 });
-                let a = &mut a[..n * qn];
-                att.get(0, a);
-                let y = &mut y[..n * d];
-                products(m, &Input::new(a, qn, wide, &[&layer.out]), &[(&layer.out, 0)], &wide_x);
-                wide_x.get(0, y);
-                add(&mut x, &normed(y, &layer.post_attention, c.eps));
+                let ws = [(&layer.out, 0)];
+                for s in mine() {
+                    let h = &mut h[..qn];
+                    att.get(s * qn, h);
+                    next.put(&ws, s * qn, h);
+                }
+                input.take(m, &next, n, qn, &ws);
+                products(m, &input, &ws, &wide_x);
 
-                // the FFN: each part of gate's outputs, of up's and their product at once
-                let (f, wr) = (normed(&x, &layer.ffn_norm, c.eps), layer.gate.rows);
-                let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
+                // the FFN: each part of gate's outputs, of up's, their product and its rounding at once
+                let (ws, down, wr) = ([(&layer.gate, 0), (&layer.up, 0)], [(&layer.down, 0)], layer.gate.rows);
+                for s in mine() {
+                    let (x, h) = (&mut x[s * d..][..d], &mut h[..d]);
+                    add(x, h, s, &layer.post_attention);
+                    h.copy_from_slice(x);
+                    k::rms_norm(h, &layer.ffn_norm, c.eps);
+                    next.put(&ws, s * d, h);
+                }
+                input.take(m, &next, n, d, &ws);
                 m.share(wr.div_ceil(k::GRAIN), |t| {
                     let first = t * k::GRAIN;
-                    let part = ..n * k::GRAIN.min(wr - first);
+                    let part = k::GRAIN.min(wr - first);
                     let (mut g, mut u) = ([0.0; k::FEW * k::GRAIN], [0.0; k::FEW * k::GRAIN]);
-                    input.part(&layer.gate, first, &mut g[part]);
-                    input.part(&layer.up, first, &mut u[part]);
-                    k::gelu_mul(&mut g[part], &u[part]);
-                    inner.put_rows(first, wr, &g[part], n);
+                    input.part(&layer.gate, first, &mut g[..n * part]);
+                    input.part(&layer.up, first, &mut u[..n * part]);
+                    k::gelu_mul(&mut g[..n * part], &u[..n * part]);
+                    for s in 0..n {
+                        let row: [f32; k::GRAIN] = std::array::from_fn(|i| g[i * n + s]);
+                        inner.put(&down, s * wr + first, &row[..part]);
+                    }
                 });
-                let v = &mut v[..n * wr];
-                inner.get(0, v);
-                products(m, &Input::new(v, wr, wide, &[&layer.down]), &[(&layer.down, 0)], &wide_x);
-                wide_x.get(0, y);
-                add(&mut x, &normed(y, &layer.post_ffw, c.eps));
+                input.take(m, &inner, n, wr, &down);
+                products(m, &input, &down, &wide_x);
 
                 // the layer's own embedding
-                let t = &mut t[..n * p];
-                products(m, &Input::new(&x, d, wide, &[&layer.inp_gate]), &[(&layer.inp_gate, 0)], &e);
-                e.get(0, t);
-                k::gelu(t);
-                for (t, ple) in t.chunks_exact_mut(p).zip(ple.chunks_exact(all).skip(skip)) {
-                    t.iter_mut().zip(&ple[l * p..][..p]).for_each(|(t, w)| *t *= w);
+                let (ws, proj) = ([(&layer.inp_gate, 0)], [(&layer.proj, 0)]);
+                for s in mine() {
+                    let x = &mut x[s * d..][..d];
+                    add(x, &mut h[..d], s, &layer.post_ffw);
+                    next.put(&ws, s * d, x);
                 }
-                products(m, &Input::new(t, p, wide, &[&layer.proj]), &[(&layer.proj, 0)], &wide_x);
-                wide_x.get(0, y);
-                add(&mut x, &normed(y, &layer.post_norm, c.eps));
-                x.iter_mut().for_each(|v| *v *= layer.scale);
+                input.take(m, &next, n, d, &ws);
+                products(m, &input, &ws, &e);
+                for s in mine() {
+                    let t = &mut h[..p];
+                    e.get(s * p, t);
+                    k::gelu(t);
+                    t.iter_mut().zip(&ple[(skip + s) * all + l * p..]).for_each(|(t, w)| *t *= w);
+                    next.put(&proj, s * p, t);
+                }
+                input.take(m, &next, n, p, &proj);
+                products(m, &input, &proj, &wide_x);
+                for s in mine() {
+                    let x = &mut x[s * d..][..d];
+                    add(x, &mut h[..d], s, &layer.post_norm);
+                    x.iter_mut().for_each(|v| *v *= layer.scale);
+                }
             }
             (x, new)
         });
-        done.swap_remove(0)
+        // each row from its member
+        let skip = rows - done[0].0.len() / d;
+        let x = (skip..rows).flat_map(|s| &done[s % done.len()].0[(s - skip) * d..][..d]).copied().collect();
+        (x, done.swap_remove(0).1)
     }
 
     /// Layer `l`'s queries `q`, of the `n` positions from `first`, over the keys and values that it
@@ -705,5 +794,61 @@ impl Gemma {
         let keys: Vec<_> = (0..c.kv_heads).map(|h| view(&src.keys, h)).collect();
         let values: Vec<_> = (0..c.kv_heads).map(|h| view(&src.values, h)).collect();
         k::attention(q, &keys, &values, 1.0, n, window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows that the members write in parts give the products of the same rows made whole: for
+    /// weights of floats, of int8, of both kinds at once, and for those that take the rounding by 256;
+    /// and as well in the room of other rows, wider or fewer.
+    #[test]
+    fn rows_written_in_parts_are_those_rows() {
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 * 1e-6 - 8.0
+        };
+        let mut weight = |kind: Kind, cols: usize| {
+            let mut bytes: Vec<u8> = (0..32 * kind.row_bytes(cols).unwrap()).map(|_| random().to_bits() as u8).collect();
+            if kind.is_float() {
+                bytes.chunks_exact_mut(4).for_each(|b| b.copy_from_slice(&random().to_le_bytes()));
+            }
+            Weight::of(kind, 32, &bytes)
+        };
+        use Kind::*;
+        let cases: [(&[Kind], usize); 7] =
+            [(&[F32], 8), (&[Q4K, Q6K], 512), (&[Q8_0], 96), (&[Q8_0], 64), (&[Q4K, F32], 256), (&[Q3K, Q4K], 512), (&[Q3K, F32], 256)];
+        let cases = cases.map(|(kinds, cols)| (kinds.iter().map(|&kind| weight(kind, cols)).collect::<Vec<_>>(), cols));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        for wide in [false, true] {
+            let cases: Vec<_> = cases.iter().filter(|(ws, _)| wide || ws.iter().all(|w| w.kind != Q3K)).collect();
+            let shared = Shared::new(8 * 512, wide);
+            pool.install(|| {
+                team(|m| {
+                    let mut input = Input::default();
+                    for (i, (ws, cols)) in cases.iter().enumerate() {
+                        for n in [4, 1, 8] {
+                            let x: Vec<f32> = (0..n * cols).map(|j| ((i * n + j) * 7919 % 2001) as f32 * 1e-3 - 1.0).collect();
+                            let ws: Vec<(&Weight, usize)> = ws.iter().map(|w| (w, 0)).collect();
+                            let part = 32.min(*cols);
+                            m.share(n * cols / part, |t| shared.put(&ws, t * part, &x[t * part..][..part]));
+                            input.take(m, &shared, n, *cols, &ws);
+                            let whole = Input::new(&x, *cols, wide, &ws.iter().map(|w| w.0).collect::<Vec<_>>());
+                            for (w, _) in &ws {
+                                let (mut got, mut want) = (vec![1.0; 32 * n], vec![0.0; 32 * n]);
+                                input.part(w, 0, &mut got);
+                                whole.part(w, 0, &mut want);
+                                let bits = |y: Vec<f32>| y.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                                assert_eq!(bits(got), bits(want), "{:?}, {n} rows of {cols}, wide: {wide}", w.kind);
+                            }
+                            m.wait();
+                        }
+                    }
+                })
+            });
+        }
     }
 }

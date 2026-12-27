@@ -16,6 +16,7 @@ use crate::{Error, Result};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Whole weight rows a thread takes at a time.
 pub const GRAIN: usize = 32;
@@ -97,22 +98,9 @@ impl Activations {
 
     /// `set`, and the rounding by 256 that only Q2_K and Q3_K take if `wide`.
     pub fn set_with(&mut self, x: &[f32], cols: usize, wide: bool) {
-        assert!(cols > 0 && cols % 32 == 0 && x.len() % cols == 0);
-        let stride = cols.next_multiple_of(256);
-        if (self.cols, self.stride) != (cols, stride) {
-            // what is past the end of the rows has to be zero
-            *self = Activations { cols, stride, ..Default::default() };
-        }
-        let (n, g) = (x.len() / cols * stride, stride / 16);
-        let w = if wide { n } else { 0 };
-        self.codes.resize(n, 0);
-        self.wide.resize(w, 0);
-        for v in [&mut self.scale, &mut self.offset] {
-            v.resize(n / 16, 0.0);
-        }
-        self.sum.resize(n / 16, 0);
-        self.wide_sum.resize(w / 16, 0);
-        self.wide_scale.resize(w / 256, 0.0);
+        assert!(cols > 0 && x.len() % cols == 0);
+        self.resize(x.len() / cols, cols, wide);
+        let (stride, g) = (self.stride, self.stride / 16);
         let rows = (x.par_chunks_exact(cols), self.codes.par_chunks_exact_mut(stride), self.scale.par_chunks_exact_mut(g));
         let sums = (self.sum.par_chunks_exact_mut(g), self.offset.par_chunks_exact_mut(g));
         (rows, sums).into_par_iter().with_min_len(8).for_each(|((x, codes, scales), (sums, offsets))| {
@@ -143,6 +131,27 @@ impl Activations {
         }
         self.split_sums();
         self.mix();
+    }
+
+    /// Room for so many rows, in that of the rows before.
+    fn resize(&mut self, rows: usize, cols: usize, wide: bool) {
+        assert!(cols % 32 == 0);
+        let stride = cols.next_multiple_of(256);
+        if self.cols != cols && stride != cols {
+            // what is past the end of the rows has to be zero
+            *self = Activations::default();
+        }
+        (self.cols, self.stride) = (cols, stride);
+        let n = rows * stride;
+        let w = if wide { n } else { 0 };
+        self.codes.resize(n, 0);
+        self.wide.resize(w, 0);
+        for v in [&mut self.scale, &mut self.offset] {
+            v.resize(n / 16, 0.0);
+        }
+        self.sum.resize(n / 16, 0);
+        self.wide_sum.resize(w / 16, 0);
+        self.wide_scale.resize(w / 256, 0.0);
     }
 
     /// `mixed` and `few` from `codes`.
@@ -217,6 +226,51 @@ impl Activations {
     }
     pub fn rows(&self) -> usize {
         self.codes.len().checked_div(self.stride).unwrap_or(0)
+    }
+}
+
+/// Rows of activations that a team rounds in parts, as `set_with` does without the rounding by 256: in
+/// atomics, so that no member writes what another reads. For each 32 values, their codes, eight in each
+/// of four, and in the last their scale and the sums of each 16.
+pub(crate) struct Rounded(Vec<[AtomicU64; 5]>);
+
+impl Rounded {
+    /// For so many values in all.
+    pub(crate) fn new(values: usize) -> Rounded {
+        Rounded(std::iter::repeat_with(Default::default).take(values / 32).collect())
+    }
+    /// The values from `at` on, whole 32s.
+    pub(crate) fn put(&self, at: usize, x: &[f32]) {
+        assert!(at % 32 == 0 && x.len() % 32 == 0);
+        for (x, to) in x.as_chunks::<32>().0.iter().zip(&self.0[at / 32..][..x.len() / 32]) {
+            let (mut codes, mut sums) = ([0; 32], [0; 2]);
+            let scale = quantize(x, &mut codes, &mut sums);
+            for (to, codes) in to.iter().zip(codes.as_chunks::<8>().0) {
+                to.store(u64::from_le_bytes(codes.map(|c| c as u8)), Relaxed);
+            }
+            // a sum of 16 codes fits in 16 bits
+            to[4].store((scale.to_bits() as u64) << 32 | (sums[0] as u16 as u64) << 16 | sums[1] as u16 as u64, Relaxed);
+        }
+    }
+    /// The first `rows` rows of `cols`.
+    pub(crate) fn get(&self, rows: usize, cols: usize, a: &mut Activations) {
+        a.resize(rows, cols, false);
+        for r in 0..rows {
+            let (at, g) = (r * a.stride, r * a.stride / 16);
+            let codes = a.codes[at..][..cols].as_chunks_mut::<8>().0.as_chunks_mut::<4>().0;
+            let [scale, offset] = [&mut a.scale, &mut a.offset].map(|v| v[g..][..cols / 16].as_chunks_mut::<2>().0);
+            let sums = a.sum[g..][..cols / 16].as_chunks_mut::<2>().0;
+            let parts = self.0[r * cols / 32..].iter().zip(codes).zip(scale.iter_mut().zip(offset).zip(sums));
+            for ((from, codes), ((scale, offset), sums)) in parts {
+                let [c0, c1, c2, c3, rest] = from.each_ref().map(|v| v.load(Relaxed));
+                *codes = [c0, c1, c2, c3].map(|c| c.to_le_bytes().map(|c| c as i8));
+                let s = f32::from_bits((rest >> 32) as u32);
+                *sums = [(rest >> 16) as i16 as i32, rest as i16 as i32];
+                (*scale, *offset) = ([s; 2], sums.map(|sum| s * sum as f32));
+            }
+        }
+        a.split_sums();
+        a.mix();
     }
 }
 
@@ -1060,6 +1114,7 @@ mod neon {
     use crate::formats::six_bits;
     use std::arch::aarch64::*;
 
+    #[inline(always)]
     pub fn quantize(x: &[f32], codes: &mut [i8], sums: &mut [i32]) -> f32 {
         assert!(x.len() == codes.len() && x.len() == 16 * sums.len());
         // SAFETY: NEON is part of aarch64; every load and store is inside the slices, whose
@@ -1848,34 +1903,12 @@ mod neon {
 
     type Lanes = [int32x4_t; 2];
 
-    /// Eight f16 at `p` as f32, four to a vector, exactly: their bits moved into an f32's and the
-    /// f32 times 2^112, which is exact for every f16 but the infinities and NaNs, whose bits are
-    /// made by hand.
-    #[inline(always)]
-    unsafe fn f16x8(p: *const u8) -> [float32x4_t; 2] {
-        unsafe {
-            let h = vld1q_u16(p.cast());
-            [vmovl_u16(vget_low_u16(h)), vmovl_high_u16(h)].map(|x| {
-                let sign = vshlq_n_u32::<16>(vandq_u32(x, vdupq_n_u32(0x8000)));
-                let body = vreinterpretq_f32_u32(vshlq_n_u32::<13>(vandq_u32(x, vdupq_n_u32(0x7FFF))));
-                let scaled = vreinterpretq_u32_f32(vmulq_n_f32(body, f32::from_bits(0x7780_0000)));
-                let special = vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7C00)), vdupq_n_u32(0x7C00));
-                let wide = vorrq_u32(vdupq_n_u32(0x7F80_0000), vshlq_n_u32::<13>(vandq_u32(x, vdupq_n_u32(0x3FF))));
-                vreinterpretq_f32_u32(vorrq_u32(vbslq_u32(special, wide, scaled), sign))
-            })
-        }
-    }
-
     /// The scales of a block of eight rows that `eights` reordered, a lane a row, rows 0-3 and 4-7:
     /// each group's and each 32 values' min as i32, as `six_bits` makes them, and d and dmin.
     #[inline(always)]
     unsafe fn scales8<const K: u8>(p: *const u8) -> ([Lanes; 16], [Lanes; 8], [float32x4_t; 2], [float32x4_t; 2]) {
         unsafe {
-            let halves = |v: uint8x8_t| {
-                let w = vmovl_u8(v);
-                [vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w))), vreinterpretq_s32_u32(vmovl_high_u16(w))]
-            };
-            let f16s = |at: usize| f16x8(p.add(at));
+            let f16s = |at: usize| [halves(p.add(at).cast()), halves(p.add(at + 8).cast())];
             if K == Q6 {
                 let s = std::array::from_fn(|g| {
                     let w = vmovl_s8(vld1_s8(p.add(1536 + 8 * g).cast()));
@@ -1883,15 +1916,20 @@ mod neon {
                 });
                 return (s, [[vdupq_n_s32(0); 2]; 8], f16s(1664), [vdupq_n_f32(0.0); 2]);
             }
-            // byte i of the twelve of six-bit scales and mins, eight rows at once
-            let b = |i: usize| vld1_u8(p.add(32 + 8 * i));
-            let (six, four, two) = (vdup_n_u8(0x3F), vdup_n_u8(0x0F), vdup_n_u8(0x30));
-            let high = |i: usize| vand_u8(vshr_n_u8::<2>(b(i)), two);
-            let s: [uint8x8_t; 8] =
-                std::array::from_fn(|j| if j < 4 { vand_u8(b(j), six) } else { vorr_u8(vand_u8(b(4 + j), four), high(j - 4)) });
-            let m: [uint8x8_t; 8] =
-                std::array::from_fn(|j| if j < 4 { vand_u8(b(4 + j), six) } else { vorr_u8(vshr_n_u8::<4>(b(4 + j)), high(j)) });
-            (std::array::from_fn(|g| halves(s[g / 2])), m.map(halves), f16s(0), f16s(16))
+            // two of the twelve bytes of six-bit scales and mins, of eight rows each, to a vector
+            let [x0, x1, y0, y1, z0, z1]: [uint8x16_t; 6] = std::array::from_fn(|i| vld1q_u8(p.add(32 + 16 * i)));
+            let (six, four, two) = (vdupq_n_u8(0x3F), vdupq_n_u8(0x0F), vdupq_n_u8(0x30));
+            let high = |v| vandq_u8(vshrq_n_u8::<2>(v), two);
+            let s = [vandq_u8(x0, six), vandq_u8(x1, six), vorrq_u8(vandq_u8(z0, four), high(x0)), vorrq_u8(vandq_u8(z1, four), high(x1))];
+            let m =
+                [vandq_u8(y0, six), vandq_u8(y1, six), vorrq_u8(vshrq_n_u8::<4>(z0), high(y0)), vorrq_u8(vshrq_n_u8::<4>(z1), high(y1))];
+            // four bytes from `at` on, a lane each
+            let lanes = |v: uint8x16_t, at: u32| {
+                let to = [at, at + 1, at + 2, at + 3].map(|i| 0xFFFF_FF00 | i);
+                vreinterpretq_s32_u8(vqtbl1q_u8(v, vreinterpretq_u8_u32(vld1q_u32(to.as_ptr()))))
+            };
+            let eight = |v: &[uint8x16_t; 4], j: usize| [lanes(v[j / 2], j as u32 % 2 * 8), lanes(v[j / 2], j as u32 % 2 * 8 + 4)];
+            (std::array::from_fn(|g| eight(&s, g / 2)), std::array::from_fn(|j| eight(&m, j)), f16s(0), f16s(16))
         }
     }
 
@@ -1990,81 +2028,59 @@ mod neon {
         a.few = few;
     }
 
-    /// Eight weight rows that `eights` reordered, against the R activation rows from `r0` that `f`
-    /// has, a block each: what `one_k` gives each, by the same steps, for weight rows 0-3 and 4-7.
-    /// The eight rows are one run of memory, which goes past once and in order.
+    /// The body with each number as the constant: unrolled, whatever the compiler thinks.
+    macro_rules! each {
+        ($i:ident in [$($n:literal),*] $body:expr) => {
+            $({
+                const $i: usize = $n;
+                $body
+            })*
+        };
+    }
+
+    /// Eight weight rows that `eights` reordered, against the R activation rows that `f` has, a block
+    /// each: what `one_k` gives each, by the same steps, for weight rows 0-3 and 4-7. The eight rows are
+    /// one run of memory, which goes past once and in order.
     #[inline(always)]
-    unsafe fn few_k<const K: u8, const R: usize>(
-        w: *const u8,
-        span: usize,
-        f: &[Four],
-        a: &Activations,
-        r0: usize,
-    ) -> [[float32x4_t; 4]; 2] {
+    unsafe fn few_k<const K: u8, const R: usize>(w: *const u8, span: usize, f: &[Four]) -> [[float32x4_t; 4]; 2] {
         unsafe {
-            let zero = vdupq_n_s32(0);
-            let sums: [*const i32; R] = std::array::from_fn(|r| a.sum.as_ptr().add((r0 + r) * a.stride / 16));
             let mut acc = [[vdupq_n_f32(0.0); 4]; 2];
             for (b, f) in f.iter().enumerate() {
                 let p = w.add(b * 8 * span);
+                let x = |g: usize| f.x.as_ptr().add(g).cast::<int8x16_t>();
                 let (s, m, d, dmin) = scales8::<K>(p);
                 if K == Q6 {
-                    let m6 = vdupq_n_u8(0x3F);
                     for q in 0..2 {
                         for h in 0..2 {
-                            let mut t = [[zero; 4]; 4];
-                            for c in 0..2 {
-                                let mut dots = [[zero; 4]; 4];
-                                for k in 0..4 {
-                                    let at = |at: usize| vld1q_u8(p.add(8 * at + 32 * k + 16 * h));
-                                    let (l0, l1, hi) = (at(64 * q + 16 * c), at(64 * q + 32 + 16 * c), at(128 + 32 * q + 16 * c));
-                                    let hi2 = vshrq_n_u8::<2>(hi);
-                                    let w = [
-                                        vandq_u8(vsliq_n_u8::<4>(l0, hi), m6),
-                                        vandq_u8(vsliq_n_u8::<4>(l1, hi2), m6),
-                                        vandq_u8(vsriq_n_u8::<4>(hi, l0), m6),
-                                        vandq_u8(vsriq_n_u8::<4>(hi2, l1), m6),
-                                    ];
-                                    for j in 0..4 {
-                                        dot_lanes::<R, 4>(&mut dots, j, vreinterpretq_s8_u8(w[j]), f.x[8 * q + 2 * j + c][k]);
-                                    }
-                                }
-                                for j in 0..4 {
-                                    let g = 8 * q + 2 * j + c;
-                                    for r in 0..R {
-                                        // the codes are 32 more than the weights
-                                        let more = vdupq_n_s32(32 * *sums[r].add(16 * b + g));
-                                        t[j][r] = vmlaq_s32(t[j][r], vsubq_s32(dots[r][j], more), s[g][h]);
-                                    }
-                                }
-                            }
-                            for (j, t) in t.into_iter().enumerate() {
-                                add_few::<K, R>(&mut acc[h], t, (d[h], d[h]), (f.a[4 * q + j], f.off[4 * q + j]));
-                            }
+                            let low = p.add(512 * q + 16 * h);
+                            let high = p.add(1024 + 256 * q + 16 * h);
+                            let dots = [dots_q6::<R>(low, high, x(8 * q)), dots_q6::<R>(low.add(128), high.add(128), x(8 * q + 1))];
+                            each!(J in [0, 1, 2, 3] {
+                                let g = 8 * q + 2 * J;
+                                each!(L in [0, 1, 2, 3] if L < R {
+                                    let t = vmlaq_s32(vmulq_s32(dots[0][J][L], s[g][h]), dots[1][J][L], s[g + 1][h]);
+                                    let d = vmulq_laneq_f32::<{ L as i32 }>(d[h], f.a[g / 2]);
+                                    // the weights were four times theirs
+                                    acc[h][L] = vfmaq_f32(acc[h][L], vcvtq_n_f32_s32::<2>(t), d);
+                                });
+                            });
                         }
                     }
                 } else {
-                    let m4 = vdupq_n_u8(15);
                     for q in 0..4 {
-                        let mut dots = [[[zero; 2]; 4]; 2];
-                        for c in 0..2 {
-                            for k in 0..4 {
-                                let (x0, x1) = (f.x[4 * q + c][k], f.x[4 * q + c + 2][k]);
-                                for h in 0..2 {
-                                    let v = vld1q_u8(p.add(128 + 256 * q + 128 * c + 32 * k + 16 * h));
-                                    dot_lanes::<R, 2>(&mut dots[h], 0, vreinterpretq_s8_u8(vandq_u8(v, m4)), x0);
-                                    dot_lanes::<R, 2>(&mut dots[h], 1, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v)), x1);
-                                }
-                            }
-                        }
-                        for h in 0..2 {
-                            for j in 0..2 {
-                                let g = 2 * q + j;
-                                let t = dots[h].map(|d| vmulq_s32(d[j], s[2 * g][h]));
-                                let dm = vmulq_f32(dmin[h], vcvtq_f32_s32(m[g][h]));
-                                add_few::<K, R>(&mut acc[h], t, (d[h], dm), (f.a[g], f.off[g]));
-                            }
-                        }
+                        let dots = dots_q4::<R>(p.add(128 + 256 * q), x(4 * q));
+                        each!(J in [0, 1] {
+                            let g = 2 * q + J;
+                            each!(H in [0, 1] {
+                                let less = vmulq_f32(vnegq_f32(dmin[H]), vcvtq_f32_s32(m[g][H]));
+                                each!(L in [0, 1, 2, 3] if L < R {
+                                    let t = vmulq_s32(dots[2 * J + H][L], s[2 * g][H]);
+                                    let d = vmulq_laneq_f32::<{ L as i32 }>(d[H], f.a[g]);
+                                    acc[H][L] = vfmaq_f32(acc[H][L], vcvtq_f32_s32(t), d);
+                                    acc[H][L] = vfmaq_laneq_f32::<{ L as i32 }>(acc[H][L], less, f.off[g]);
+                                });
+                            });
+                        });
                     }
                 }
             }
@@ -2072,55 +2088,138 @@ mod neon {
         }
     }
 
-    /// dots[r][j] += w . lane r of x, four sums. Written out as the instruction it is: the compiler
-    /// makes a vector of each lane first otherwise, and runs out of registers.
-    #[inline(always)]
-    unsafe fn dot_lanes<const R: usize, const N: usize>(dots: &mut [[int32x4_t; N]; 4], j: usize, w: int8x16_t, x: int8x16_t) {
-        macro_rules! row {
-            ($r:literal) => {
-                if R > $r {
-                    unsafe {
-                        std::arch::asm!(
-                            concat!("sdot {d:v}.4s, {w:v}.16b, {x:v}.4b[", $r, "]"),
-                            d = inout(vreg) dots[$r][j],
-                            w = in(vreg) w,
-                            x = in(vreg) x,
-                            options(pure, nomem, nostack, preserves_flags)
-                        )
-                    }
-                }
-            };
-        }
-        row!(0);
-        row!(1);
-        row!(2);
-        row!(3);
+    /// The `sdot`s of a vector of weights with a lane of `x` each, onto the sums `to`0, `to`1... of as
+    /// many activation rows.
+    macro_rules! sdots {
+        (1, $to:literal, $w:literal, $x:literal) => {
+            concat!("sdot {", $to, "0:v}.4s, {", $w, ":v}.16b, {", $x, ":v}.4b[0]\n")
+        };
+        (2, $to:literal, $w:literal, $x:literal) => {
+            concat!(sdots!(1, $to, $w, $x), "sdot {", $to, "1:v}.4s, {", $w, ":v}.16b, {", $x, ":v}.4b[1]\n")
+        };
+        (3, $to:literal, $w:literal, $x:literal) => {
+            concat!(sdots!(2, $to, $w, $x), "sdot {", $to, "2:v}.4s, {", $w, ":v}.16b, {", $x, ":v}.4b[2]\n")
+        };
+        (4, $to:literal, $w:literal, $x:literal) => {
+            concat!(sdots!(3, $to, $w, $x), "sdot {", $to, "3:v}.4s, {", $w, ":v}.16b, {", $x, ":v}.4b[3]\n")
+        };
     }
 
-    /// The 32 values j of a block of eight weight rows, their sums of code x activation x scale in
-    /// `t`, a row of activations each, added to rows 4h..4h + 4's `acc` by the steps of `one_k`.
+    /// Sixteen sums from zero, a0-a3, b0-b3, c0-c3 and d0-d3, by four times the instructions given: all
+    /// in registers, and enough of them for four `sdot`s a cycle. Written out, as the compiler makes a
+    /// vector of each lane first otherwise, and runs out of registers.
+    macro_rules! sums16 {
+        ([$($step:expr),* $(,)?], $($operands:tt)*) => {{
+            let mut s = [[vdupq_n_s32(0); 4]; 4];
+            std::arch::asm!(
+                "movi {a0:v}.2d, #0", "movi {a1:v}.2d, #0", "movi {a2:v}.2d, #0", "movi {a3:v}.2d, #0",
+                "movi {b0:v}.2d, #0", "movi {b1:v}.2d, #0", "movi {b2:v}.2d, #0", "movi {b3:v}.2d, #0",
+                "movi {c0:v}.2d, #0", "movi {c1:v}.2d, #0", "movi {c2:v}.2d, #0", "movi {c3:v}.2d, #0",
+                "movi {d0:v}.2d, #0", "movi {d1:v}.2d, #0", "movi {d2:v}.2d, #0", "movi {d3:v}.2d, #0",
+                concat!($($step, "\n",)* $($step, "\n",)* $($step, "\n",)* $($step, "\n",)*),
+                a0 = out(vreg) s[0][0], a1 = out(vreg) s[0][1], a2 = out(vreg) s[0][2], a3 = out(vreg) s[0][3],
+                b0 = out(vreg) s[1][0], b1 = out(vreg) s[1][1], b2 = out(vreg) s[1][2], b3 = out(vreg) s[1][3],
+                c0 = out(vreg) s[2][0], c1 = out(vreg) s[2][1], c2 = out(vreg) s[2][2], c3 = out(vreg) s[2][3],
+                d0 = out(vreg) s[3][0], d1 = out(vreg) s[3][1], d2 = out(vreg) s[3][2], d3 = out(vreg) s[3][3],
+                $($operands)*
+                options(pure, readonly, nostack, preserves_flags)
+            );
+            s
+        }};
+    }
+
+    /// The exact sums of 32 values each, codes x activations, of eight Q4_K rows that `eights`
+    /// reordered: those of rows 0-3 and of 4-7 for the 32 values at `x`, and for the 32 after them, with
+    /// each of R activation rows.
     #[inline(always)]
-    unsafe fn add_few<const K: u8, const R: usize>(
-        acc: &mut [float32x4_t; 4],
-        t: [int32x4_t; 4],
-        (d, dm): (float32x4_t, float32x4_t),
-        (a, off): (float32x4_t, float32x4_t),
-    ) {
+    unsafe fn dots_q4<const R: usize>(w: *const u8, x: *const int8x16_t) -> [[int32x4_t; 4]; 4] {
+        macro_rules! step {
+            ($r:tt) => {
+                concat!(
+                    "ldp {w0:q}, {w1:q}, [{w}], #32\n",
+                    "ldr {x1:q}, [{x}, #128]\n",
+                    "ldr {x0:q}, [{x}], #16\n",
+                    "and {l0:v}.16b, {w0:v}.16b, {low:v}.16b\n",
+                    "and {l1:v}.16b, {w1:v}.16b, {low:v}.16b\n",
+                    "ushr {w0:v}.16b, {w0:v}.16b, #4\n",
+                    "ushr {w1:v}.16b, {w1:v}.16b, #4\n",
+                    sdots!($r, "a", "l0", "x0"),
+                    sdots!($r, "b", "l1", "x0"),
+                    sdots!($r, "c", "w0", "x1"),
+                    sdots!($r, "d", "w1", "x1")
+                )
+            };
+        }
+        macro_rules! go {
+            ($r:tt) => {
+                sums16!(
+                    [step!($r), step!($r)],
+                    w = inout(reg) w => _, x = inout(reg) x => _, low = in(vreg) vdupq_n_u8(15),
+                    w0 = out(vreg) _, w1 = out(vreg) _, l0 = out(vreg) _, l1 = out(vreg) _,
+                    x0 = out(vreg) _, x1 = out(vreg) _,
+                )
+            };
+        }
         unsafe {
-            macro_rules! row {
-                ($r:literal) => {
-                    if R > $r {
-                        acc[$r] = vfmaq_f32(acc[$r], vcvtq_f32_s32(t[$r]), vmulq_laneq_f32::<$r>(d, a));
-                        if K != Q6 {
-                            acc[$r] = vfmsq_laneq_f32::<$r>(acc[$r], dm, off);
-                        }
-                    }
-                };
+            match R {
+                1 => go!(1),
+                2 => go!(2),
+                3 => go!(3),
+                _ => go!(4),
             }
-            row!(0);
-            row!(1);
-            row!(2);
-            row!(3);
+        }
+    }
+
+    /// The exact sums of 16 values each, weights x activations, of four Q6_K rows that `eights`
+    /// reordered, whose codes' low bits are at `w` and high bits at `hi`: for the 16 values at `x` and
+    /// for those 32, 64 and 96 after them, with each of R activation rows. The weights are four times
+    /// theirs: a code of six bits at the top of its byte and its first bit turned, which takes the 32
+    /// off. With them nothing is left to take off the sums, and those of 32 values, times their scales,
+    /// still fit in an i32 and lose nothing as a float.
+    #[inline(always)]
+    unsafe fn dots_q6<const R: usize>(w: *const u8, hi: *const u8, x: *const int8x16_t) -> [[int32x4_t; 4]; 4] {
+        macro_rules! go {
+            ($r:tt) => {
+                sums16!(
+                    [
+                        "ldr {l1:q}, [{w}, #256]",
+                        "ldr {l0:q}, [{w}], #32",
+                        "ldr {w3:q}, [{hi}], #32",
+                        "ldr {x1:q}, [{x}, #128]",
+                        "ldr {x2:q}, [{x}, #256]",
+                        "ldr {x3:q}, [{x}, #384]",
+                        "ldr {x0:q}, [{x}], #16",
+                        "eor {w3:v}.16b, {w3:v}.16b, {sign:v}.16b",
+                        "shl {w0:v}.16b, {l0:v}.16b, #2",
+                        "shl {w1:v}.16b, {l1:v}.16b, #2",
+                        "ushr {h1:v}.16b, {w3:v}.16b, #2",
+                        "shl {w2:v}.16b, {w3:v}.16b, #2",
+                        "sli {w0:v}.16b, {w3:v}.16b, #6",
+                        "sli {w1:v}.16b, {h1:v}.16b, #6",
+                        "and {l0:v}.16b, {l0:v}.16b, {high:v}.16b",
+                        "and {l1:v}.16b, {l1:v}.16b, {high:v}.16b",
+                        "sri {w2:v}.16b, {l0:v}.16b, #2",
+                        "sri {w3:v}.16b, {l1:v}.16b, #2",
+                        sdots!($r, "a", "w0", "x0"),
+                        sdots!($r, "b", "w1", "x1"),
+                        sdots!($r, "c", "w2", "x2"),
+                        sdots!($r, "d", "w3", "x3"),
+                    ],
+                    w = inout(reg) w => _, hi = inout(reg) hi => _, x = inout(reg) x => _,
+                    sign = in(vreg) vdupq_n_u8(0xAA), high = in(vreg) vdupq_n_u8(0xF0),
+                    l0 = out(vreg) _, l1 = out(vreg) _, h1 = out(vreg) _,
+                    w0 = out(vreg) _, w1 = out(vreg) _, w2 = out(vreg) _, w3 = out(vreg) _,
+                    x0 = out(vreg) _, x1 = out(vreg) _, x2 = out(vreg) _, x3 = out(vreg) _,
+                )
+            };
+        }
+        unsafe {
+            match R {
+                1 => go!(1),
+                2 => go!(2),
+                3 => go!(3),
+                _ => go!(4),
+            }
         }
     }
 
@@ -2156,10 +2255,10 @@ mod neon {
                     for (t, f) in a.few.chunks_exact(blocks).enumerate() {
                         let (r, w) = (4 * t, group(e));
                         let v = match n - r {
-                            1 => few_k::<K, 1>(w, span, f, a, r),
-                            2 => few_k::<K, 2>(w, span, f, a, r),
-                            3 => few_k::<K, 3>(w, span, f, a, r),
-                            _ => few_k::<K, 4>(w, span, f, a, r),
+                            1 => few_k::<K, 1>(w, span, f),
+                            2 => few_k::<K, 2>(w, span, f),
+                            3 => few_k::<K, 3>(w, span, f),
+                            _ => few_k::<K, 4>(w, span, f),
                         };
                         (r..n.min(r + 4)).for_each(|s| put(out, e, s, [v[0][s - r], v[1][s - r]]));
                     }

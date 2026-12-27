@@ -386,7 +386,14 @@ fn eights_give_the_same_bits() {
                 b[2..4].copy_from_slice(&(0x8000 | (3 + i as u16 * 11 % 1023)).to_le_bytes());
             }
         }
-        for (w, (rows, cols)) in [(&w, (16, 256)), (&w, (32, 1024)), (&tiny, (32, 1024))] {
+        // and blocks whose codes are all the least or the most, and so their scales: the largest sums
+        let mut most = w.clone();
+        for (i, b) in most.chunks_exact_mut(span).enumerate() {
+            let (codes, scales) = if kind == Kind::Q6K { (0..192, 192..208) } else { (16..span, 4..16) };
+            b[codes].fill([0, 0xFF][i % 2]);
+            b[scales].fill(if kind == Kind::Q6K { [0x80, 0x7F][i / 2 % 2] } else { 0xFF });
+        }
+        for (w, (rows, cols)) in [(&w, (16, 256)), (&w, (32, 1024)), (&tiny, (32, 1024)), (&most, (16, 512))] {
             let plain: Vec<u8> =
                 (0..rows).flat_map(|r| (0..cols / 256).flat_map(move |b| w[(r + 3 * b) % 16 * span..][..span].to_vec())).collect();
             let mut by8 = plain.clone();
@@ -398,7 +405,11 @@ fn eights_give_the_same_bits() {
                 assert!(row == plain[r * rb..][..rb], "{kind:?}, row {r} of {rows}");
             }
             for n in [1, 2, 3, 4, 5, 6, 7, 8, 33, 70, 129] {
-                let a = activations(&noise(n * cols, 23 + n as u32), cols);
+                let mut x = noise(n * cols, 23 + n as u32);
+                // rows whose codes are all 127, and all -127
+                x.chunks_exact_mut(cols).skip(1).step_by(3).for_each(|x| x.fill(0.7));
+                x.chunks_exact_mut(cols).skip(2).step_by(3).for_each(|x| x.fill(-1.1));
+                let a = activations(&x, cols);
                 let (mut want, mut got) = (vec![0.0; n * rows], vec![1.0; n * rows]);
                 matmul(&mut want, &a, &plain, kind);
                 matmul_eights(&mut got, &a, &by8, kind);

@@ -15,9 +15,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// How likely the first guess has to be, the first two together and the three, no more. On an M1 a
-/// pass of Gemma over two, three and four tokens takes 1.1, 1.3 and 1.6 times what it takes over one,
-/// and over five 2.2 times; and guesses that it calls less than 0.9 likely come right less often.
-const SURE: [f32; 3] = [0.3, 0.6, 0.75];
+/// pass of Gemma over two, three and four tokens takes 1.1, 1.2 and 1.5 times what it takes over one,
+/// and over five twice as long; and guesses that it calls less than 0.9 likely come right less often.
+const SURE: [f32; 3] = [0.2, 0.35, 0.5];
 /// The groups of tokens it looks for the next one in: `centroid_intermediate_top_k` in its config.json.
 const GROUPS: usize = 32;
 const EPS: f32 = 1e-6;
