@@ -1,21 +1,36 @@
 //! Guesses at the tokens that follow, from the text so far, to check several in one step. The
 //! experts they share are read once, so copying a long passage is much faster.
 
-/// Guesses checked at once.
-const MOST: usize = 31;
-/// Tokens that must repeat before anything is guessed. Checking a guess costs over half of what
-/// a token does, so it pays only while a passage is being copied.
+/// Tokens that must repeat before anything is guessed.
 const LEAST: usize = 16;
-/// The guesses after the shortest match: few, as that is where most are wrong.
-const FIRST: usize = 4;
 
-/// What followed the longest earlier match of the end of `text`: the longer the match, the more.
-pub fn draft(text: &[u32], most: usize) -> &[u32] {
-    let cap = LEAST + MOST;
+/// How many guesses follow a repetition.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// After the shortest.
+    first: usize,
+    /// More, for each token more that repeats.
+    each: usize,
+    /// Checked at once.
+    most: usize,
+}
+
+/// For a model by itself. Checking a guess costs over half of what a token does, so it pays only
+/// while a passage is being copied; and few after a short match, as that is where most are wrong.
+pub const ALONE: Limits = Limits { first: 4, each: 1, most: 31 };
+/// For Gemma 4, when its drafter guesses the same: most are right then, and each of a hundred tokens
+/// at once costs a sixth of one by itself.
+pub const WITH_DRAFTER: Limits = Limits { first: 15, each: 2, most: 95 };
+
+/// What followed the longest earlier match of the end of `text`, `left` tokens at most: the longer
+/// the match, the more.
+pub fn draft(text: &[u32], left: usize, l: Limits) -> &[u32] {
+    let cap = LEAST + l.most;
     let matched = |end: usize| text[..end].iter().rev().zip(text.iter().rev()).take(cap).take_while(|(a, b)| a == b).count();
     // among equals, one with enough after it, and then the latest
-    let best = (LEAST..text.len()).map(|end| (matched(end), (text.len() - end).min(MOST), end)).max();
-    best.filter(|b| b.0 >= LEAST).map_or(&[], |(n, _, end)| &text[end..text.len().min(end + (n - LEAST + FIRST).min(MOST).min(most))])
+    let best = (LEAST..text.len()).map(|end| (matched(end), (text.len() - end).min(l.most), end)).max();
+    let guesses = |n: usize| (l.first + (n - LEAST) * l.each).min(l.most).min(left);
+    best.filter(|b| b.0 >= LEAST).map_or(&[], |(n, _, end)| &text[end..text.len().min(end + guesses(n))])
 }
 
 /// A text being written, and how much of it the model holds.
@@ -52,8 +67,8 @@ impl Draft {
 
     /// What to compute to write `left` tokens more, and after how many: the last token, and
     /// guesses.
-    pub fn step(&self, left: usize) -> (Vec<u32>, usize) {
-        let guesses = draft(&self.text, left.saturating_sub(1));
+    pub fn step(&self, left: usize, limits: Limits) -> (Vec<u32>, usize) {
+        let guesses = draft(&self.text, left.saturating_sub(1), limits);
         (self.text.last().into_iter().chain(guesses).copied().collect(), self.held)
     }
 

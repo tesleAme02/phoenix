@@ -206,7 +206,6 @@ impl Engine {
 
         let (start, read) = (Instant::now(), model.stats());
         let (mut made, mut limited, mut steps) = (0, false, 1);
-        let vocab = model.config().vocab;
         let most = r.max_tokens.min(context - n);
         let mut seeded = r.seed.map(Sampler::new);
         let sampler = seeded.as_mut().unwrap_or(&mut self.sampler);
@@ -218,7 +217,7 @@ impl Engine {
         // what the guide says to write, whatever the model would
         let mut due = VecDeque::new();
         while control.is_none() {
-            let scores_now = &mut scores[draft.row() * vocab..][..vocab];
+            let scores_now = model.scores(&mut scores, draft.row());
             for (&id, times) in &written {
                 scores_now[id as usize] -= r.sampling.presence + r.sampling.frequency * times;
             }
@@ -255,7 +254,9 @@ impl Engine {
             if draft.push(next) {
                 continue;
             }
-            let (ids, pos) = model.step(&draft, most - made);
+            let (ids, pos) = model.step(&draft, most - made, self.text.stops());
+            // the memory of the scores before goes to the new ones
+            drop(std::mem::take(&mut scores));
             match step(model, &ids, pos, true, sink) {
                 Ok(Step::Scores(x)) => scores = x,
                 Ok(Step::Stopped(c)) => {

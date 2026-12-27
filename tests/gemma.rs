@@ -1,7 +1,7 @@
 //! Gemma 4: what its local layers, which keep a ring of positions, and its layers that use others'
 //! keys ask of the model.
 mod common;
-use common::{Edited, after, family};
+use common::{Edited, after, each, family};
 use half::f16;
 use phoenix::gguf::Gguf;
 use phoenix::model::{Model, Options};
@@ -85,7 +85,7 @@ fn gemma_one_row_with_any_number_of_threads() {
 fn gemma_few_rows_with_any_number_of_threads() {
     let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
     for d in [family("gemma4", "few"), of_int8("few-int8")] {
-        let want = load(&d, 300).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
+        let want = each(&mut load(&d, 300), &ids, 0);
         for threads in [1, 3, 4] {
             let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads, readers: threads }).unwrap();
             let (mut pos, mut sizes) = (0, (1..=8).cycle());
@@ -112,7 +112,7 @@ fn gemma_few_rows_with_any_number_of_threads() {
 fn gemma_blocks_of_rows_change_nothing() {
     let d = family("gemma4", "blocks");
     let ids: Vec<u32> = (0..590u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
-    let whole = load(&d, 590).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
+    let whole = each(&mut load(&d, 590), &ids, 0);
     for chunk in [7, 100] {
         let mut m = load(&d, chunk);
         go(&mut m, &ids[..589], 0);

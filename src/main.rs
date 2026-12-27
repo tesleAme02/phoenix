@@ -338,11 +338,10 @@ fn run() -> Result<()> {
     let (read, start) = (model.stats(), Instant::now());
     let (mut made, mut steps) = (0, 0);
     let mut draft = Draft::new(ids.clone());
-    let vocab = model.config().vocab;
     let tokens = tokens.min(model.context() + 1 - ids.len());
     let mut out = std::io::stdout().lock();
     loop {
-        let next = likeliest(&scores[draft.row() * vocab..][..vocab]);
+        let next = likeliest(model.scores(&mut scores, draft.row()));
         if text.stops().contains(&next) {
             break;
         }
@@ -353,7 +352,8 @@ fn run() -> Result<()> {
             break;
         }
         if !draft.push(next) {
-            let (step, pos) = model.step(&draft, tokens - made);
+            let (step, pos) = model.step(&draft, tokens - made, text.stops());
+            drop(std::mem::take(&mut scores));
             scores = model.forward_each(&step, pos, &mut || false)?.unwrap_or_default();
             draft.computed(step);
             steps += 1;

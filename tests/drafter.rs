@@ -1,7 +1,7 @@
 //! Gemma 4's drafter, src/gemma/drafter.rs: tiny ones, made here, beside the tiny Gemma of
 //! tests/families.
 mod common;
-use common::{Edited, family};
+use common::{Edited, each, family};
 use half::bf16;
 use phoenix::draft::Draft;
 use phoenix::engine::{Control, Engine, Request, Sink};
@@ -146,13 +146,13 @@ fn write(m: &mut Model, n: usize, seed: Option<u64>) -> (Vec<u32>, Vec<Vec<u32>>
     let (mut draft, mut made, mut steps) = (Draft::new(PROMPT.to_vec()), Vec::new(), Vec::new());
     let mut scores = m.forward(&PROMPT, 0, &mut || false).unwrap().unwrap();
     loop {
-        let next = sampler.pick(&scores[draft.row() * VOCAB..][..VOCAB], &sampling);
+        let next = sampler.pick(m.scores(&mut scores, draft.row()), &sampling);
         made.push(next);
         if made.len() == n {
             return (made, steps);
         }
         if !draft.push(next) {
-            let (ids, pos) = m.step(&draft, n - made.len());
+            let (ids, pos) = m.step(&draft, n - made.len(), &[]);
             scores = m.forward_each(&ids, pos, &mut || false).unwrap().unwrap();
             draft.computed(ids.clone());
             steps.push(ids);
@@ -259,7 +259,69 @@ fn guesses_only_what_it_is_sure_of() {
     m.forward(&PROMPT, 0, &mut || false).unwrap();
     let mut draft = Draft::new(PROMPT.to_vec());
     draft.push(7);
-    assert_eq!([1, 2, 3, 4, 9].map(|left| m.step(&draft, left).0.len()), [1, 2, 3, 4, 4]);
+    assert_eq!([1, 2, 3, 4, 9].map(|left| m.step(&draft, left, &[]).0.len()), [1, 2, 3, 4, 4]);
+}
+
+/// 250 tokens, none of them twice, one of others, and `matched` that repeat from the fifth on.
+fn repeated(matched: usize) -> Vec<u32> {
+    let passage: Vec<u32> = (0..250).map(|i| (i * 211 + 7) % 512).collect();
+    [&passage[..], &[1], &passage[5..5 + matched]].concat()
+}
+
+/// A passage is copied, many tokens at once, if it guesses the same tokens; but not past the end of
+/// the turn. Otherwise its own guesses count.
+#[test]
+fn copies_what_it_guesses_too() {
+    let d = family("gemma4", "copies");
+    let step = |matched: usize, left: usize, stops: &[u32]| {
+        let (mut m, text) = (load(&d, 2), repeated(matched));
+        let (last, before) = text.split_last().unwrap();
+        m.forward(before, 0, &mut || false).unwrap();
+        let mut draft = Draft::new(before.to_vec());
+        draft.push(*last);
+        let ids = m.step(&draft, left, stops).0;
+        let copied = ids == text[5 + matched - 1..][..ids.len()];
+        (ids.len(), copied)
+    };
+    let text = repeated(100);
+    assert_eq!([15, 20, 50].map(|matched| step(matched, 200, &[])), [(1, true), (1 + 8, true), (1 + 31, true)]);
+    File::of_text(&d, &text[..250]).put(&d);
+    // before 16 repeat, those that it is sure of
+    assert_eq!(step(15, 200, &[]), (1 + 3, true));
+    assert_eq!([16, 20, 56].map(|matched| step(matched, 200, &[])), [(1 + 15, true), (1 + 23, true), (1 + 95, true)]);
+    assert_eq!([1, 2, 6, 40].map(|left| step(56, left, &[])), [(1, true), (2, true), (6, true), (40, true)]);
+    // the last of the 56 is the 60th of the text
+    assert_eq!([60, 61, 90].map(|end| step(56, 200, &[text[end]])), [(1 + 95, true), (1, true), (1 + 29, true)]);
+    // wrong, whether it is sure or not
+    File::random(1, 1000.0).put(&d);
+    assert_eq!(step(56, 200, &[]), (1 + 3, false));
+    File::random(1, 0.01).put(&d);
+    assert_eq!(step(56, 200, &[]), (1, true));
+}
+
+/// A passage copied up to its middle, and then other tokens: the scores after each token are those of
+/// the text read at once, whatever went wrong before.
+#[test]
+fn a_copy_that_ends_halfway() {
+    let d = family("gemma4", "halfway");
+    let text = [repeated(150), (0..60).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect()].concat();
+    let want = each(&mut load_with(&d, 2, 500), &text, 0);
+    File::of_text(&d, &text[..250]).put(&d);
+    for threads in [1, 3] {
+        let mut m = load_with(&d, threads, 1);
+        let (mut draft, mut steps) = (Draft::new(text[..260].to_vec()), Vec::new());
+        let mut scores = m.forward(&text[..260], 0, &mut || false).unwrap().unwrap();
+        for (i, &next) in text.iter().enumerate().skip(260) {
+            assert!(*m.scores(&mut scores, draft.row()) == want[(i - 1) * VOCAB..][..VOCAB], "after {i} tokens");
+            if !draft.push(next) {
+                let (ids, pos) = m.step(&draft, 180, &[]);
+                scores = m.forward_each(&ids, pos, &mut || false).unwrap().unwrap();
+                steps.push(ids.len());
+                draft.computed(ids);
+            }
+        }
+        assert!(steps.contains(&96) && steps.len() < 80, "{steps:?}");
+    }
 }
 
 /// The memory it takes is within the limit, or it is left out.

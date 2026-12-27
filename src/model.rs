@@ -2,7 +2,7 @@
 
 use crate::cache::{self, Cache};
 use crate::delta::{self, Gates, State};
-use crate::draft::Draft;
+use crate::draft::{self, Draft};
 use crate::gemma::{self, Drafter, Gemma};
 use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
 use crate::kernels::{self as k, Activations};
@@ -22,6 +22,8 @@ pub(crate) const KV_STEP: usize = 256;
 /// Prompt tokens computed at once. A longer chunk reads each expert fewer times, and needs about
 /// 100 bytes more a token for each value of the hidden state: see `scratch`.
 const CHUNK: usize = 1024;
+/// Rows of scores made at once: those that the GPU takes (`metal`), and 50 MB with Gemma 4's vocabulary.
+const SCORED: usize = 48;
 /// Two fill the M1's disk. With more, what was guessed wrong slows what is needed.
 pub(crate) const READ_THREADS: usize = 2;
 
@@ -532,15 +534,19 @@ impl Model {
     }
 
     /// What to compute to write `left` tokens more after those of `draft`, and after how many: its
-    /// last token, and guesses at what follows from the text itself or, without any, the drafter's.
-    pub fn step(&self, draft: &Draft, left: usize) -> (Vec<u32>, usize) {
+    /// last token, and guesses at what follows, from the text itself or the drafter's. They go no further
+    /// than one of `stops`, as nothing is written after it.
+    pub fn step(&self, draft: &Draft, left: usize, stops: &[u32]) -> (Vec<u32>, usize) {
         // a wrong guess has to be undone, which these cannot
         let left = if self.one_way() { 1 } else { left };
-        let (mut ids, pos) = draft.step(left);
-        if let (Some(g), Some(drafter), &[last]) = (&self.gemma, &self.drafter, &ids[..]) {
-            let (c, embed) = (&self.c, (&self.embed, &self.output));
+        let (mut ids, pos) = draft.step(left, if self.drafter.is_some() { draft::WITH_DRAFTER } else { draft::ALONE });
+        if let (Some(g), Some(drafter), Some(&last)) = (&self.gemma, &self.drafter, ids.first()) {
+            let (c, embed, copy) = (&self.c, (&self.embed, &self.output), ids.split_off(1));
             let h = &self.states[draft.row() * c.hidden..][..c.hidden];
-            ids.extend(self.pool.install(|| drafter.guess(c, g, embed, h, last, pos, left.saturating_sub(1))));
+            ids.extend(self.pool.install(|| drafter.guess(c, g, embed, h, last, pos, left.saturating_sub(1), &copy)));
+        }
+        if let Some(guesses) = ids.iter().skip(1).position(|id| stops.contains(id)) {
+            ids.truncate(1 + guesses);
         }
         (ids, pos)
     }
@@ -696,9 +702,23 @@ impl Model {
         self.compute(ids, pos, self.chunk, 1, stop)
     }
 
-    /// As `forward`, with the scores after every one of `ids`, which are few.
+    /// As `forward`, with the scores after every one of `ids`, for `scores` to give them.
     pub fn forward_each(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
         self.compute(ids, pos, ids.len().max(1), ids.len(), stop)
+    }
+
+    /// The scores after the `row`-th of the tokens that `forward_each` computed, each row in its turn.
+    /// `batch` is what it gave, the scores after the first `SCORED`: those after the next ones take its
+    /// place when the first of them is asked for.
+    pub fn scores<'a>(&self, batch: &'a mut Vec<f32>, row: usize) -> &'a mut [f32] {
+        let (c, output, i) = (&self.c, &self.output, row % SCORED);
+        if row > 0 && i == 0 {
+            drop(std::mem::take(batch));
+            let states = &self.states[row * c.hidden..];
+            *batch = self.readers.install(|| logits(c, output, states));
+            sys::clear_rooms();
+        }
+        &mut batch[i * c.vocab..][..c.vocab]
     }
 
     fn compute(
@@ -737,7 +757,7 @@ impl Model {
             }
             Ok(last.map(|mut x| {
                 self.states = normed(&x.split_off(x.len() - rows * self.c.hidden), &self.norm, self.c.eps).to_vec();
-                self.logits(&self.states, rows)
+                logits(&self.c, &self.output, &self.states)
             }))
         });
         if ids.len() > k::FEW {
@@ -780,30 +800,6 @@ impl Model {
             cache.resize(slots);
         }
         Ok(())
-    }
-
-    /// The scores after each of the `rows` states.
-    fn logits(&self, x: &[f32], rows: usize) -> Vec<f32> {
-        let (d, softcap) = (self.c.hidden, self.c.gemma.as_ref().map_or(0.0, |g| g.softcap));
-        let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
-        let mut scores = match self.gemma.is_some() && self.output.kind.is_float() {
-            true => float_products(&self.output, x, d).to_vec(),
-            false => {
-                let mut a = Activations::default();
-                a.set(x, d);
-                if rows == 1 && softcap > 0.0 {
-                    // one row, as in writing: each part of the scores capped as soon as it is made
-                    let mut y = vec![0.0; self.output.rows];
-                    self.output.matvec_then(&mut y, &a, |_, y| cap(y));
-                    return y;
-                }
-                self.output.mul(&a).to_vec()
-            }
-        };
-        if softcap > 0.0 {
-            scores.par_chunks_mut(4096).for_each(cap);
-        }
-        scores
     }
 
     /// Gemma's layers over a part, as `layers`: the last `outputs` rows.
@@ -958,6 +954,31 @@ impl Model {
 /// A head's keys or values so far: a row of halves a position, where the conversation keeps them.
 fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[half::f16]> {
     (0..len).map(|t| &blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd]).collect()
+}
+
+/// The scores after each of these states of the last layer, or after the first `SCORED`.
+fn logits(c: &Config, output: &Weight, states: &[f32]) -> Vec<f32> {
+    let (d, softcap) = (c.hidden, c.gemma.as_ref().map_or(0.0, |g| g.softcap));
+    let x = &states[..states.len().min(SCORED * d)];
+    let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
+    let mut scores = match c.gemma.is_some() && output.kind.is_float() {
+        true => float_products(output, x, d).to_vec(),
+        false => {
+            let mut a = Activations::default();
+            a.set(x, d);
+            if a.rows() == 1 && softcap > 0.0 {
+                // one row, as in writing: each part of the scores capped as soon as it is made
+                let mut y = vec![0.0; output.rows];
+                output.matvec_then(&mut y, &a, |_, y| cap(y));
+                return y;
+            }
+            output.mul(&a).to_vec()
+        }
+    };
+    if softcap > 0.0 {
+        scores.par_chunks_mut(4096).for_each(cap);
+    }
+    scores
 }
 
 fn sigmoid(x: f32) -> f32 {

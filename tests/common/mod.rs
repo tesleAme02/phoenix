@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use phoenix::model::Model;
 use std::path::{Path, PathBuf};
 
 pub fn fixture() -> PathBuf {
@@ -45,4 +46,10 @@ pub fn family(arch: &str, test: &str) -> Edited {
     let gguf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families").join(format!("{arch}.gguf"));
     phoenix::import::import(&gguf, &dir, |_, _| ()).unwrap();
     Edited(dir)
+}
+
+/// The scores after each of `ids`, which go on after `pos` tokens.
+pub fn each(m: &mut Model, ids: &[u32], pos: usize) -> Vec<f32> {
+    let mut scores = m.forward_each(ids, pos, &mut || false).unwrap().unwrap();
+    (0..ids.len()).flat_map(|row| m.scores(&mut scores, row).to_vec()).collect()
 }

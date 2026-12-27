@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 /// pass of Gemma over two, three and four tokens takes 1.1, 1.2 and 1.5 times what it takes over one,
 /// and over five twice as long; and guesses that it calls less than 0.9 likely come right less often.
 const SURE: [f32; 3] = [0.2, 0.35, 0.5];
+/// How many of its guesses have to be a copy's first tokens for the whole copy to be checked.
+const SAME: usize = 8;
 /// The groups of tokens it looks for the next one in: `centroid_intermediate_top_k` in its config.json.
 const GROUPS: usize = 32;
 const EPS: f32 = 1e-6;
@@ -212,7 +214,8 @@ impl Drafter {
         })
     }
 
-    /// The tokens that likely follow `last`, up to `most`: none that is not sure enough. Gemma, `g`,
+    /// The tokens that likely follow `last`: `copy`, which followed the same words before, if it guesses
+    /// so too; otherwise its own guesses, up to `most`, and none that is not sure enough. Gemma, `g`,
     /// holds the `pos` tokens before `last`, and `h` is the state that gave it. `embed` and `output` are
     /// for Gemma's embedding. By a team of the pool's threads, as `Gemma::few`: what each member does on
     /// its own is little, and gives them all the same.
@@ -226,6 +229,7 @@ impl Drafter {
         last: u32,
         pos: usize,
         most: usize,
+        copy: &[u32],
     ) -> Vec<u32> {
         // the last token's position is that of every guess: it was trained so
         let angles = [false, true].map(|local| g.angles(c, local, pos));
@@ -236,7 +240,9 @@ impl Drafter {
         let mut done = team(|m| {
             let t = Turns { m, slots: &slots, turn: Cell::new(0) };
             let (mut h, mut last, mut sure, mut ids) = (h.to_vec(), last, 1.0, Vec::new());
-            for least in SURE.into_iter().take(most) {
+            // of its guesses, those that it is sure of; and of the copy's, those to compare
+            let (mut enough, same) = (SURE.len().min(most), SAME.min(copy.len()));
+            while ids.len() < enough || ids.len() < same && copy.starts_with(&ids) {
                 let mut x = t.whole(c.hidden, |into| {
                     m.share(1, |_| {
                         let mut x = vec![0.0; c.hidden];
@@ -272,12 +278,16 @@ impl Drafter {
                 k::softmax(&mut p);
                 let top = (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0);
                 sure *= p[top];
-                if sure < least || sure.is_nan() {
-                    break;
+                if ids.len() < enough && (sure < SURE[ids.len()] || sure.is_nan()) {
+                    enough = ids.len();
                 }
                 last = self.tokens[best[top / group] * group + top % group];
                 ids.push(last);
             }
+            if copy.len() > enough && ids.starts_with(&copy[..same]) {
+                return copy.to_vec();
+            }
+            ids.truncate(enough);
             ids
         });
         done.swap_remove(0)
