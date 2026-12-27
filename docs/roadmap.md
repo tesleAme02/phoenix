@@ -1,6 +1,6 @@
 # Hoja de ruta: phoenix, colibri entero en Rust
 
-Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-26.
+Aprobada el 2026-12-20. Fase 1 terminada el mismo día. Al día el 2026-12-27.
 
 **Meta:** todo lo que hace colibri, en un solo programa en Rust, más rápido y con más capacidades.
 **La regla que no cambia:** primero el límite de memoria (4 GB como caso de referencia), después los
@@ -13,11 +13,11 @@ colibri `ee60884e`, sin sus tests ni documentos, son unas 410.000 líneas:
 | Parte | Líneas | Hecho en phoenix |
 |---|---|---|
 | Motores y código común de CPU: 15 familias, tokenizadores, formatos de pesos | 200.000 | Qwen3, Qwen3-Coder, Qwen3.5 y Qwen3.6 (solo texto); además Gemma 4, que colibri no tiene |
-| GPU: CUDA, Vulkan, Metal | 131.000 | Metal, para leer y con tres tipos de pesos |
-| Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias |
+| GPU: CUDA, Vulkan, Metal | 131.000 | Metal, para leer y con cuatro tipos de pesos |
+| Importar, convertir y medir modelos | 43.000 | importar los GGUF de esas familias, y el Gemma 4 de Google para móviles |
 | Servidor, chat, instalador, planificador, diagnóstico, clúster, MCP | 35.000 | API, chat y diagnóstico |
 
-Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 14.053.
+Además hay 6.600 líneas de interfaz web y aplicación de escritorio. phoenix tiene 15.181.
 
 No se traduce línea a línea. colibri repite caché, lectura, atención y GPU en cada motor; phoenix
 tiene un núcleo común y cada familia aporta solo lo que la distingue.
@@ -89,6 +89,12 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    segundo, de un 6 a un 12 % más, y un 4 % tras el prompt largo. Al copiar o corregir un archivo comprueba hasta
    95 tokens de una vez si el ayudante propone lo mismo: un 10 % más de media en 25 peticiones, de un 9 % menos a
    un 35 % más. Sin más memoria ([medidas](benchmark.md#few-tokens-at-once-again)).
+   **Gemma 4 en 2,9 GB (2026-12-27):** Google volvió a entrenar el E4B para móviles, con pesos de 4 bits enteros y
+   su vocabulario de 2. `phoenix import` toma esa carpeta sin pasar por un GGUF. Ocupa 0,57 GB menos, lee 1,5 veces
+   más rápido y escribe entre 30 y 51 tokens por segundo, un 18 % más de media en las ocho peticiones y un 24 % más
+   tras el prompt largo. No da las mismas respuestas que el Q4_K_M: en 25 tareas cortas acierta 21, y el otro 22
+   ([medidas](benchmark.md#googles-mobile-format)). **Falta** su examen de 81 tareas; que el ayudante acierte tanto
+   como con el Q4_K_M, porque se entrenó con él; y un núcleo para x86.
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es

@@ -29,6 +29,7 @@ passage, as in an edit of code, it checks many tokens in one step.
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 66 | 7 to 9 |
 | Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 19 |
 | the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 45 |
+| Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 320 to 420 | 30 to 51 |
 
 Measured on a Mac M1 with 8 GB. It writes with the four fast cores of the CPU; to read a prompt the slow ones
 help, and Gemma 4 has the GPU too: [how, and when](docs/benchmark.md).
@@ -62,11 +63,12 @@ newer phoenix, and `cargo uninstall phoenix` removes it.
 
 ## Models
 
-These three have been used and measured:
+These have been used and measured:
 
 | Model | The file to download | Size | `--ram` | Good for |
 |---|---|---|---|---|
-| Gemma 4 E4B | [gemma-4-E4B-it-Q4_K_M.gguf](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) | 5.0 GB | 3.8 | talking, and quick tasks: the fastest |
+| Gemma 4 E4B | [gemma-4-E4B-it-Q4_K_M.gguf](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) | 5.0 GB | 3.8 | talking, and quick tasks |
+| Gemma 4 E4B, mobile | [a folder](#gemma-4-in-29-gb) | 3.5 GB | 2.9 | the same, faster and in less memory |
 | Qwen3.6-35B-A3B | [Qwen3.6-35B-A3B-UD-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) | 16.6 GB | 3.5 | hard tasks, and agents: it solves more than Gemma 4 |
 | Qwen3-Coder-30B-A3B | [Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF) | 11.3 GB | 2.8 | code, in the least memory |
 
@@ -79,11 +81,29 @@ formats from 1 to 8 bits (`Q`, `IQ`, `TQ`, `MXFP4`, `NVFP4`) or in floats:
 | Qwen3 | `qwen3` | used: Qwen3-0.6B |
 | Qwen3.5 and Qwen3.6 | `qwen35` | used: Qwen3.5-0.8B; text only |
 | Qwen3.5 and Qwen3.6 with experts | `qwen35moe` | used and measured: Qwen3.6-35B-A3B; text only |
-| Gemma 4 | `gemma4` | used and measured: gemma-4-E4B-it; text only |
+| Gemma 4 | `gemma4` | used and measured: gemma-4-E4B-it, also as Google's mobile folder; text only |
 
 Only the experts come from the disk, and the embedding when a model has an output of its own, as
 Gemma 4's embedding of each token for every layer: a token reads its row. All the rest stays in
 memory, in models without experts too. Other families are still to come, and `phoenix import` says so.
+
+### Gemma 4 in 2.9 GB
+
+Google also trained gemma-4-E4B-it for phones: whole numbers of 4 bits, and of 2 in its vocabulary. phoenix takes
+[that folder](https://huggingface.co/google/gemma-4-E4B-it-qat-mobile-transformers) as it is, without a GGUF:
+
+```sh
+mkdir gemma-hf
+for f in config.json generation_config.json tokenizer.json tokenizer_config.json chat_template.jinja model.safetensors; do
+  curl -Lo gemma-hf/$f https://huggingface.co/google/gemma-4-E4B-it-qat-mobile-transformers/resolve/main/$f
+done
+phoenix import gemma-hf gemma-mobile    # then the folder gemma-hf can be deleted
+phoenix chat gemma-mobile --ram 2.9
+```
+
+It writes 1.2 times as fast as the Q4_K_M, reads 1.5 times as fast, and takes 0.6 GB less. It is another
+model, and its answers are others: in 25 short tasks it got 21 right and the Q4_K_M 22, and it has yet to take
+[the longer exam](docs/benchmark.md#the-exam). It is for conversations: it continues a plain text worse.
 
 ### A drafter for Gemma 4
 
@@ -98,8 +118,8 @@ mkdir gemma/drafter
 curl -Lo gemma/drafter/model.safetensors https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/main/model.safetensors
 ```
 
-There is nothing to set. It takes 85 MB of `--ram`; if they do not fit, phoenix works without it, and says how
-much is missing.
+There is nothing to set, and the mobile Gemma 4 takes the same file. It takes 85 MB of `--ram`; if they do not fit,
+phoenix works without it, and says how much is missing.
 
 ## Use it in opencode or another agent
 

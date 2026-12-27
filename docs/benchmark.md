@@ -732,6 +732,69 @@ the drafter room, 3.25.
   average on the nine requests that the rule was chosen on, but 3 % on the next eight, and 21 % less in one of them.
 - Going on with a copy a few tokens after a change, before 16 repeat again: no better, replayed on the seventeen.
 
+### Google's mobile format
+
+2026-12-27. Google trained gemma-4-E4B-it again for phones, and publishes it as
+[gemma-4-E4B-it-qat-mobile-transformers](https://huggingface.co/google/gemma-4-E4B-it-qat-mobile-transformers): whole
+numbers of 4 bits with a scale for each row, of 8 in two small matrices of each layer, and of 2 in the vocabulary
+and in the table of an embedding for every layer. Each product rounds its inputs and its outputs to 8 bits, with
+scales that were fixed in training. A token reads 2.25 GB of weights and not 2.99, and a product is a sum of whole
+numbers with one step in floats at its end, so any processor and the GPU give the same bits in whatever order they
+add. `phoenix import` keeps the weights as they are, eight rows together. A tiny model of the same shape gives the
+scores that a pass written apart in Python gives, from the formulas of transformers.
+
+After 200 tokens, ms, the medians of twelve passes:
+
+| Tokens in the step | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| Q4_K_M | 52.0 | 56.7 | 63.0 | 74.4 | 102.4 | 114.6 | 141.6 |
+| Mobile | 40.6 | 43.8 | 47.5 | 52.7 | 69.3 | 76.5 | 92.2 |
+
+The eight requests of [the drafter's section](#with-its-drafter), 200 tokens after each, both with the drafter and
+`--ram 3.8`, in turns, the Mac plugged in; and the long prompt and 100, twice:
+
+| Request | Q4_K_M, tok/s | Mobile | | Peak, GB |
+|---|---|---|---|---|
+| JSON: eight capitals | 37.4 | 50.6 | +35 % | 3.09 to 2.53 |
+| a change in a file | 34.9 | 45.1 | +29 % | 3.21 to 2.63 |
+| an explanation | 25.2 | 30.0 | +19 % | 3.10 to 2.53 |
+| a summary, in Spanish | 27.3 | 32.1 | +17 % | 3.10 to 2.53 |
+| a Rust function and its tests | 33.9 | 39.6 | +17 % | 3.10 to 2.54 |
+| advice, in Spanish | 27.9 | 31.8 | +14 % | 3.10 to 2.53 |
+| a Python class and its tests | 37.7 | 39.9 | +6 % | 3.11 to 2.53 |
+| a web page | 35.3 | 36.9 | +5 % | 3.10 to 2.53 |
+| after the long prompt | 28.5 28.5 | 35.4 35.4 | +24 % | 3.35 to 2.78 |
+
+The long prompt was read at 261 and 268 tokens a second, and at 415 and 425 with this model, which reads it 1.8 times
+as fast with the GPU as without. The short ones, 1.4 to 1.7 times as fast. With `--ram 2.9`, about the least that leaves the drafter room, the long prompt gives the
+same text in as much time, and the peak is 2.77 GB.
+
+**The drafter guesses worse.** It was trained with the other Gemma: its first guess is right 37 to 76 times of 100 in
+the eight texts, and with the Q4_K_M 50 to 92. Replayed with the times above, its limits for one, two and three
+guesses are still within 1 % of the best of a grid.
+
+**What it answers** is not what the Q4_K_M answers. So far:
+
+- 25 short tasks that a program marks, in Python, SQL, JSON, sums and Spanish: 21 right, and 22 with the Q4_K_M; 112 s
+  and 210. It has yet to take [the exam](#the-exam).
+- How well it foresees 500 tokens of four texts that neither has written, as the answer to a request for them; the
+  mean of -ln p, less is better:
+
+| Text | Q4_K_M | Mobile | The likeliest token is the right one | |
+|---|---|---|---|---|
+| a README, in English | 3.22 | 2.43 | 53 % | 54 % |
+| a roadmap, in Spanish | 4.42 | 3.55 | 36 % | 40 % |
+| a Rust file | 3.03 | 2.49 | 55 % | 55 % |
+| a Python script | 1.99 | 1.73 | 65 % | 67 % |
+
+- The same four on their own, outside a conversation: 3.39, 4.84, 2.95 and 2.28 with the Q4_K_M, and 3.58, 6.82, 4.03 and
+  3.36 with this one. It was trained to converse, and continues a plain text worse.
+
+**Left out:** images and sound, which phoenix does not take; keys and values of 8 bits; and a kernel for x86, where
+these weights go through the reference's steps, to the same bits and slowly.
+
+The file measured has the SHA-256 `391946da2e0bec22288e9fe50a4d31d2401c9570ba3baaf0ba43d644dadeb1d4`.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
