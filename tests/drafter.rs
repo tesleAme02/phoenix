@@ -136,7 +136,7 @@ fn load(dir: &Edited, threads: usize) -> Model {
 }
 
 fn load_with(dir: &Edited, threads: usize, chunk: usize) -> Model {
-    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads }).unwrap()
+    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads, readers: threads }).unwrap()
 }
 
 /// `n` tokens after PROMPT, the likeliest or picked with a seed, and what each step computed.
@@ -200,7 +200,7 @@ fn conversations_with_a_drafter() {
     let (d, alone) = (family("gemma4", "served"), family("gemma4", "served-alone"));
     File::random(1, 8.0).put(&d);
     let new = |d: &Edited| {
-        let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2 };
+        let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2, readers: 2 };
         Engine::new(Model::load(&d.0, &options).unwrap(), Text::load(&d.0).unwrap().into())
     };
     let mut e = new(&d);
@@ -264,7 +264,7 @@ fn guesses_only_what_it_is_sure_of() {
 #[test]
 fn a_drafter_has_to_fit() {
     let d = family("gemma4", "room");
-    let load = |ram| Model::load(&d.0, &Options { ram, context: 600, chunk: 64, threads: 1 }).unwrap();
+    let load = |ram| Model::load(&d.0, &Options { ram, context: 600, chunk: 64, threads: 1, readers: 1 }).unwrap();
     assert_eq!(load(1 << 30).drafter(), None);
     let gguf = Gguf::open(&d.0).unwrap();
     assert_eq!(Model::drafter_bytes(&gguf), 0);
@@ -284,7 +284,8 @@ fn a_file_that_is_no_drafter_of_it() {
     let d = family("gemma4", "wrong");
     let fails = |bytes: &[u8], says: &str| {
         put(&d, bytes);
-        let e = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 1 }).err().expect(says).to_string();
+        let e =
+            Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 1, readers: 1 }).err().expect(says).to_string();
         assert!(e.contains(says) && e.contains("model.safetensors"), "{e}");
     };
     let whole = File::random(1, 8.0).bytes();

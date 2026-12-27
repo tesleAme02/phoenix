@@ -237,6 +237,8 @@ pub struct Model {
     context: usize,
     chunk: usize,
     pool: Arc<rayon::ThreadPool>,
+    /// The threads that read a prompt; `pool`, if there are as many.
+    readers: Arc<rayon::ThreadPool>,
 }
 
 /// What a run may use. `ram` is for the whole process.
@@ -245,13 +247,15 @@ pub struct Options {
     pub context: usize,
     pub chunk: usize,
     pub threads: usize,
+    /// The threads to read prompts with, more than a few tokens at once.
+    pub readers: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
         // what a 4 GB machine can spare its engine; a bigger one has more to give
         let ram = sys::physical_memory().saturating_sub(SYSTEM).min(sys::available_memory());
-        Options { ram, context: 4096, chunk: CHUNK, threads: sys::fast_cores() }
+        Options { ram, context: 4096, chunk: CHUNK, threads: sys::fast_cores(), readers: sys::reading_cores() }
     }
 }
 
@@ -394,7 +398,9 @@ impl Model {
         };
         let norm = l.floats("output_norm.weight", 1, d)?;
         let budget = o.ram - dense - scratch(&c, o.chunk);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build().map_err(|e| Error::OutOfMemory(e.to_string()))?;
+        let team = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().map_err(|e| Error::OutOfMemory(e.to_string()));
+        let pool = Arc::new(team(o.threads)?);
+        let readers = if o.readers == o.threads { pool.clone() } else { Arc::new(team(o.readers)?) };
         let cache = match c.experts {
             0 => None,
             n => Some(Cache::new(gguf.clone(), Reader::new(gguf.path(), READ_THREADS)?, room(&gguf, o.ram, 0, o.chunk).min(n))),
@@ -403,8 +409,26 @@ impl Model {
         let chunk = o.chunk.max(1);
         let lacks = Model::drafter_lacks(&gguf, o);
         let drafter = lacks.filter(|&n| n == 0).map(|_| Drafter::load(gguf.path(), &c)).transpose()?;
-        let (pool, states) = (Arc::new(pool), Vec::new());
-        Ok(Model { c, embed, norm, output, layers, memory, cache, gemma, drafter, lacks, states, budget, context, chunk, pool, gguf })
+        let states = Vec::new();
+        Ok(Model {
+            c,
+            embed,
+            norm,
+            output,
+            layers,
+            memory,
+            cache,
+            gemma,
+            drafter,
+            lacks,
+            states,
+            budget,
+            context,
+            chunk,
+            pool,
+            readers,
+            gguf,
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -652,7 +676,9 @@ impl Model {
         }
         self.reserve(pos + ids.len())?;
         self.memory.at = None;
-        let scores = self.pool.clone().install(|| {
+        // a few tokens at once, as in writing, wait for one another at every product
+        let pool = if ids.len() > k::FEW { &self.readers } else { &self.pool }.clone();
+        let scores = pool.install(|| {
             let mut last = None;
             let parts = ids.len().div_ceil(chunk);
             for (i, part) in ids.chunks(chunk).enumerate() {

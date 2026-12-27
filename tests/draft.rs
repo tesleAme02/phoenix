@@ -64,7 +64,7 @@ fn write(m: &mut Model, prompt: &[u32], tokens: usize, guess: bool) -> (Vec<u32>
 fn guesses_do_not_change_the_text() {
     let (mut slow, mut fast) = (0, 0);
     for (seed, chunk) in [(1, 1024), (2, 1024), (3, 4), (4, 1)] {
-        let load = || Model::load(&fixture(), &Options { ram: 1 << 30, context: 600, chunk, threads: 4 }).unwrap();
+        let load = || Model::load(&fixture(), &Options { ram: 1 << 30, context: 600, chunk, threads: 4, readers: 4 }).unwrap();
         // a passage three times over: some guesses come right and some wrong
         let passage: Vec<u32> = (0..30).map(|i| (i * 37 + seed * 101) % 400).collect();
         let prompt = [&passage[..], &passage[3..], &passage[..20]].concat();

@@ -35,7 +35,7 @@ fn start_as(name: &str, context: usize, settings: Settings, template: &str, gene
 fn start_in(dir: Edited, context: usize, settings: Settings, template: &str, generation: Value) -> SocketAddr {
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
     std::fs::write(dir.0.join("generation_config.json"), generation.to_string()).unwrap();
-    let (mut engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2 }).unwrap();
+    let (mut engine, template) = load(&dir.0, &Options { ram: 1 << 30, context, chunk: 64, threads: 2, readers: 2 }).unwrap();
     engine.shelve(dir.0.join("shelf"), 1 << 30);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -529,7 +529,7 @@ fn thoughts_go_apart() {
     let template = "{{ messages[0].content }}{% if enable_thinking %}<think>\n{% endif %}";
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template}).to_string()).unwrap();
     std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
-    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2 }).unwrap();
+    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2, readers: 2 }).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let to = listener.local_addr().unwrap();
     std::thread::spawn(move || Arc::new(Server::new(engine, template, settings())).run(listener));
@@ -571,7 +571,7 @@ fn gemma_thoughts_go_apart() {
         "{{ bos_token }}{{ messages[0].content }}{% if enable_thinking %}<|channel>thought\n{% endif %}{# '<|tool_call>call:' #}";
     std::fs::write(dir.0.join("tokenizer_config.json"), json!({"chat_template": template, "bos_token": "<bos>"}).to_string()).unwrap();
     std::fs::write(dir.0.join("generation_config.json"), "{}").unwrap();
-    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2 }).unwrap();
+    let (engine, template) = load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2, readers: 2 }).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let to = listener.local_addr().unwrap();
     std::thread::spawn(move || Arc::new(Server::new(engine, template, settings())).run(listener));

@@ -7,7 +7,7 @@ use phoenix::model::{Model, Options};
 const PROMPT: [u32; 9] = [2, 3, 11, 29, 7, 41, 19, 23, 5];
 
 fn load(dir: &Edited, chunk: usize) -> Model {
-    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads: 2 }).unwrap()
+    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads: 2, readers: 2 }).unwrap()
 }
 
 fn go(m: &mut Model, ids: &[u32], pos: usize) -> Vec<f32> {
@@ -34,7 +34,7 @@ fn gemma_one_row_with_any_number_of_threads() {
     let d = family("gemma4", "threads");
     let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
     for threads in [1, 3, 4] {
-        let load = |chunk| Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk, threads }).unwrap();
+        let load = |chunk| Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk, threads, readers: threads }).unwrap();
         let want = go(&mut load(9), &PROMPT, 0);
         let mut m = load(9);
         let last = PROMPT.iter().enumerate().map(|(i, &id)| go(&mut m, &[id], i)).last().unwrap();
@@ -55,7 +55,7 @@ fn gemma_few_rows_with_any_number_of_threads() {
     let ids: Vec<u32> = (0..300u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
     let want = load(&d, 300).forward_each(&ids, 0, &mut || false).unwrap().unwrap();
     for threads in [1, 3, 4] {
-        let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads }).unwrap();
+        let mut m = Model::load(&d.0, &Options { ram: 1 << 30, context: 600, chunk: 8, threads, readers: threads }).unwrap();
         let (mut pos, mut sizes) = (0, (1..=8).cycle());
         while pos < ids.len() {
             let part = &ids[pos..ids.len().min(pos + sizes.next().unwrap())];
@@ -157,7 +157,7 @@ fn gemma_kept_window_goes_with_its_tokens() {
 fn gemma_follows_llama() {
     use serde_json::{Map, Value};
     let dir = std::path::PathBuf::from(std::env::var("PHOENIX_GEMMA4").unwrap());
-    let mut m = Model::load(&dir, &Options { ram: 3_800_000_000, context: 4096, chunk: 1024, threads: 4 }).unwrap();
+    let mut m = Model::load(&dir, &Options { ram: 3_800_000_000, context: 4096, chunk: 1024, threads: 4, readers: 4 }).unwrap();
     let read = |name: &str| -> Map<String, Value> {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families").join(name);
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()

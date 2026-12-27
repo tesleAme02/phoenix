@@ -7,7 +7,7 @@ use phoenix::model::{Model, Options};
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
 
 fn options() -> Options {
-    Options { ram: 1 << 30, context: 600, chunk: 1024, threads: 4 }
+    Options { ram: 1 << 30, context: 600, chunk: 1024, threads: 4, readers: 4 }
 }
 
 fn model(o: Options) -> Model {
@@ -63,7 +63,7 @@ fn cache_size_and_threads_do_not_change_output() {
     let mut small = model(Options { ram: least_ram(), ..options() });
     assert!(small.slots() < 8);
     assert_eq!(rows(&mut small), want);
-    assert_eq!(rows(&mut model(Options { threads: 1, ..options() })), want);
+    assert_eq!(rows(&mut model(Options { threads: 1, readers: 1, ..options() })), want);
 }
 
 #[test]

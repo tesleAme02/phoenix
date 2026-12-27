@@ -27,7 +27,7 @@ fn imported(arch: &str, test: &str) -> Dir {
 }
 
 fn load(dir: &Dir, chunk: usize) -> Model {
-    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads: 2 }).unwrap()
+    Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads: 2, readers: 2 }).unwrap()
 }
 
 fn go(m: &mut Model, ids: &[u32], pos: usize) -> Vec<f32> {
@@ -51,6 +51,28 @@ fn the_same_as_the_c_engine() {
             got = go(&mut m, &[likeliest(want)], PROMPT.len() + i);
         }
         assert!(agree >= 36, "{arch}: {agree} of 40 tokens");
+    }
+}
+
+/// A prompt is read with the readers, the slow cores among them, and written after with the other
+/// threads, whose steps the slow ones would hold back: the same scores as with one team for both.
+#[test]
+fn prompts_have_threads_of_their_own() {
+    for arch in ["qwen35moe", "gemma4"] {
+        let d = imported(arch, "readers");
+        let ids: Vec<u32> = (0..100u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
+        let options = Options { ram: 1 << 30, context: 600, chunk: 64, threads: 2, readers: 3 };
+        let (mut m, mut same) = (Model::load(&d.0, &options).unwrap(), load(&d, 64));
+        for (from, to, threads) in [(0, 90, 3), (90, 91, 2), (91, 100, 3)] {
+            let mut seen = Vec::new();
+            let count = &mut || {
+                seen.push(rayon::current_num_threads());
+                false
+            };
+            let got = m.forward(&ids[from..to], from, count).unwrap().unwrap();
+            assert_eq!(got, go(&mut same, &ids[from..to], from), "{arch}, {} tokens", to - from);
+            assert!(!seen.is_empty() && seen.iter().all(|&n| n == threads), "{arch}, {} tokens: {seen:?}", to - from);
+        }
     }
 }
 
@@ -207,7 +229,7 @@ impl Shelved {
         Shelved { dir, engine }
     }
     fn fresh(dir: &Dir) -> Engine {
-        let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2 };
+        let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2, readers: 2 };
         Engine::new(Model::load(&dir.0, &options).unwrap(), Text::load(&dir.0).unwrap().into())
     }
     fn wrote(&self) -> bool {
@@ -409,7 +431,7 @@ fn a_shelf_has_an_end() {
 #[test]
 fn a_dense_model_needs_all_of_itself() {
     let dir = imported("qwen3", "ram");
-    let e = Model::load(&dir.0, &Options { ram: 50 << 20, context: 600, chunk: 32, threads: 1 }).err().unwrap();
+    let e = Model::load(&dir.0, &Options { ram: 50 << 20, context: 600, chunk: 32, threads: 1, readers: 1 }).err().unwrap();
     assert!(e.to_string().contains("this model needs"), "{e}");
 }
 
@@ -417,7 +439,7 @@ fn a_dense_model_needs_all_of_itself() {
 fn the_doctor_knows_them_all() {
     for arch in FAMILIES {
         let dir = imported(arch, "doctor");
-        let options = |ram| Options { ram, context: 600, chunk: 32, threads: 1 };
+        let options = |ram| Options { ram, context: 600, chunk: 32, threads: 1, readers: 1 };
         assert!(phoenix::doctor::check(Some(&dir.0), &options(1 << 30)).unwrap(), "{arch}");
         assert!(!phoenix::doctor::check(Some(&dir.0), &options(1 << 20)).unwrap(), "{arch}");
     }

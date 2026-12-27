@@ -404,11 +404,27 @@ pub fn fast_cores() -> usize {
     cores().map_or(all, |n| n.clamp(1, all))
 }
 
+/// The cores that read a prompt: the slow ones too, as its products are cut in parts for whoever is
+/// free. An M1's four slow cores take a sixth off the time.
+// shortcut: only on a Mac, where it was measured; elsewhere, once measured on a processor with slow cores
+pub fn reading_cores() -> usize {
+    let fast = fast_cores();
+    #[cfg(target_os = "macos")]
+    return cores_named(c"hw.physicalcpu").map_or(fast, |n| n.max(fast));
+    #[cfg(not(target_os = "macos"))]
+    fast
+}
+
 #[cfg(target_os = "macos")]
 fn cores() -> Option<usize> {
+    cores_named(c"hw.perflevel0.physicalcpu")
+}
+
+#[cfg(target_os = "macos")]
+fn cores_named(name: &std::ffi::CStr) -> Option<usize> {
     let (mut n, mut size) = (0i32, size_of::<i32>());
     // SAFETY: the name is a C string and the result fits in `n`, whose size is given.
-    let r = unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &mut size, std::ptr::null_mut(), 0) };
+    let r = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut n).cast(), &mut size, std::ptr::null_mut(), 0) };
     (r == 0 && n > 0).then_some(n as usize)
 }
 

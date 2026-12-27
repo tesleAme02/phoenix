@@ -24,7 +24,7 @@ const USAGE: &str = "phoenix runs large mixture-of-experts models in little memo
 
   --ram GB         memory for the whole program (what is free, less what the system needs)
   --ctx N          tokens a conversation may have (4096; serve 8192)
-  --threads N      (the fast cores)
+  --threads N      (the fast cores, and the slow ones too to read a prompt)
   chat:   --system TEXT  --temp T (0.7)  --think on (for the models that can)
   serve:  --port N (8000)  --host ADDRESS (127.0.0.1)  --api-key KEY  --name MODEL
           --saved GB: disk for the conversations that wait (4, or a tenth of what is free)
@@ -79,7 +79,10 @@ impl Args {
             o.ram = (self.number("ram", 0.0f64)? * 1e9) as u64;
         }
         o.context = self.number("ctx", self.number("context", o.context)?)?;
-        o.threads = self.number("threads", o.threads)?;
+        if self.get("threads").is_some() {
+            o.threads = self.number("threads", o.threads)?;
+            o.readers = o.threads;
+        }
         o.chunk = self.number("chunk", o.chunk)?;
         Ok(o)
     }
@@ -158,8 +161,16 @@ fn open(args: &Args, context: usize) -> Result<(Engine, Option<phoenix::prompt::
         0 => String::new(),
         _ => format!("{} experts a layer in {:.2} GB, ", engine.model.slots(), o.ram as f64 / 1e9),
     };
-    eprintln!("{experts}{} tokens of context, {} threads{}", engine.model.context(), o.threads, drafter(&engine.model));
+    eprintln!("{experts}{} tokens of context, {}{}", engine.model.context(), threads(&o), drafter(&engine.model));
     Ok((engine, template))
+}
+
+/// The threads that read prompts and those that write, if they are not the same.
+fn threads(o: &Options) -> String {
+    match o.readers == o.threads {
+        true => format!("{} threads", o.threads),
+        false => format!("{} threads to read and {} to write", o.readers, o.threads),
+    }
 }
 
 /// What there is to say of the drafter beside a model, after the rest.
@@ -286,11 +297,11 @@ fn run_server() -> Result<()> {
         let model = Model::load(&dir, &o)?;
         // coli's first argument is a cache size from its own plan, which is for the C engine
         eprintln!(
-            "phoenix: {} experts a layer in {:.2} GB, {} tokens of context, {} threads (--ram and --ctx set them, not --cap)",
+            "phoenix: {} experts a layer in {:.2} GB, {} tokens of context, {} (--ram and --ctx set them, not --cap)",
             model.slots(),
             o.ram as f64 / 1e9,
             model.context(),
-            o.threads
+            threads(&o)
         );
         Ok((Engine::new(model, Text::load(&dir)?.into()), slots))
     };
@@ -319,7 +330,7 @@ fn run() -> Result<()> {
     let ids = text.prompt(&std::fs::read_to_string(prompt)?)?;
     let mut model = Model::load(dir, &o)?;
     let loaded = start.elapsed().as_secs_f64();
-    eprintln!("loaded in {loaded:.1} s: {} experts a layer, {} threads{}", model.slots(), o.threads, drafter(&model));
+    eprintln!("loaded in {loaded:.1} s: {} experts a layer, {}{}", model.slots(), threads(&o), drafter(&model));
 
     let start = Instant::now();
     let mut scores = model.forward(&ids, 0, &mut || false)?.unwrap_or_default();

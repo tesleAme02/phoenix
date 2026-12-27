@@ -207,7 +207,7 @@ mod tests {
             let dir = Dir(std::env::temp_dir().join(format!("phoenix-{}-lost-{arch}", std::process::id())));
             let gguf = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/families/{arch}.gguf"));
             crate::import::import(&gguf, &dir.0, |_, _| ()).unwrap();
-            let load = || Model::load(&dir.0, &Options { ram: 1 << 30, context: 700, chunk: 64, threads: 2 }).unwrap();
+            let load = || Model::load(&dir.0, &Options { ram: 1 << 30, context: 700, chunk: 64, threads: 2, readers: 2 }).unwrap();
             let (text, mut m) = (Text::load(&dir.0).unwrap(), load());
             let mut shelf = Shelf::new(dir.0.join("shelf"), 1 << 30);
             let talk = |i: u32, turn: u32| (0..300 + 20 * turn).map(|t| (t * t * i + t * 7 + i) % 400).collect::<Vec<u32>>();
