@@ -275,6 +275,37 @@ The rest goes to the experts, and Gemma 4 with a context of 8192 tokens starts f
 | Qwen3.6 | 3.5 | 6.96 6.78 | 7.10 6.91 | 3.31 to 3.32 | 3.30 | 3.46 |
 | Gemma 4 E4B | 3.8 | 15.43 15.86 | 15.68 15.84 | 3.32 to 3.35 | 3.17 to 3.18 | 3.23 |
 
+### What loading and reading leave
+
+In [the exam](#the-exam) the mobile Gemma 4 passed `--ram 2.9` by 35 MB, on 2026-12-27. Of its heap, 36 MB were
+in use and 282 empty. macOS's heap takes nothing back of a freed buffer of 16 KB or more, whatever its
+size, and `malloc_zone_pressure_relief`, which asks it to, does nothing. Most of it was from loading: the
+library that reads the tokenizer makes its vocabulary four times over on the way, and leaves from 71 to 205 MB of
+that behind, more or less each time. phoenix now reads the file straight into the vocabulary; and buffers
+over 128 KB, not 1 MB, are pages of their own on macOS.
+
+| Mobile Gemma 4, `--ram 2.9` | Before | Now |
+|---|---|---|
+| Reading the tokenizer | 0.66 s, 322 MB for a moment | 0.38 s, 171 MB |
+| Empty in the heap, once loaded | 71 to 205 MB | 35 MB |
+| Peak serving prompts of 659, 3490 and 212 tokens | 2.80 GB | 2.74 GB |
+| The same after twenty prompts of 151 to 4729 | | 2.78 GB |
+
+The buffers to read a prompt 1024 tokens at a time, 126 MB with Qwen3-Coder and 168 with Qwen3.6, are the experts'
+now while nothing is read. More is set aside for all the rest: serving nine prompts in a row, of 206 to 4571 tokens
+and 120 written after each, had left 16 and 13 MB of the limit, and now leaves 99 and 62. Before and now, in turns after
+some seconds' rest, the same text:
+
+| Model | `--ram` | After | Writing before, tok/s | Now | Experts found in memory |
+|---|---|---|---|---|---|
+| Qwen3-Coder | 2.8 | the long prompt, 40 tokens | 8.85 8.90 | 8.85 9.12 | 73.5 %, now 75.0 % |
+| Qwen3.6 | 3.5 | an explanation, 200 | 8.13 8.01 | 8.38 8.23 | 68.7 %, now 70.9 % |
+| Qwen3.6 | 3.5 | advice, in Spanish, 200 | 8.60 8.60 | 8.68 8.45 | 72.6 %, now 74.8 % |
+
+Reading takes as long: 24.7 s twice with Qwen3-Coder, and 24.8 twice now; 32.3 and 32.4 with Qwen3.6, and 32.8 twice
+now, as it has one expert a layer less for that. The experts' outputs take turns in the same pages: with new ones for
+each, now that those of 128 KB do not come from macOS's heap, reading took 3 % longer.
+
 ## Behind colibri's server
 
 `coli serve` with each engine in turn, the same chat requests, greedy, 100 tokens, three alternated
@@ -776,7 +807,8 @@ guesses are still within 1 % of the best of a grid.
 **What it answers** is not what the Q4_K_M answers. So far:
 
 - 25 short tasks that a program marks, in Python, SQL, JSON, sums and Spanish: 21 right, and 22 with the Q4_K_M; 112 s
-  and 210. It has yet to take [the exam](#the-exam).
+  and 210.
+- [The exam](#the-exam)'s 81: 46 right, and 49 with the Q4_K_M, which may be chance.
 - How well it foresees 500 tokens of four texts that neither has written, as the answer to a request for them; the
   mean of -ln p, less is better:
 
@@ -867,6 +899,19 @@ most.
 
 Qwen3.6's first two rounds, from before [the limit was kept](#keeping-to---ram), passed their 3.8 GB by
 20 and 40 MB.
+
+On 2026-12-27 Google's [mobile Gemma 4](#googles-mobile-format) took it with its drafter and `--ram 2.9`,
+with `b54b527`:
+
+| | Write | Fix | Refactor | Tools | Python web | C | Rust | All | Peak |
+|---|---|---|---|---|---|---|---|---|---|
+| Q4_K_M, `62f52e6` | 8/20 | 13/20 | 9/10 | 8/10 | 1/7 | 5/7 | 5/7 | 49/81 | 3.27 GB |
+| mobile, `b54b527` | 8/20 | 12/20 | 8/10 | 8/10 | 0/7 | 5/7 | 5/7 | 46/81 | 2.94 GB |
+
+It wins 7 tasks and loses 10: by chance alone, 17 changes split as unevenly or more six times in ten. It
+answered the 81 in 15 minutes, and the Q4_K_M had taken 33, with an engine that had no drafter yet and read
+without the GPU. The peak passed the limit by 35 MB, [as the tokenizer left behind what it was read
+with](#what-loading-and-reading-leave).
 
 ### The next turn
 

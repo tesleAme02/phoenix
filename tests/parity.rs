@@ -37,10 +37,10 @@ fn max_difference(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
-/// The least memory the fixture runs in.
-fn least_ram() -> u64 {
+/// `options`, to read `chunk` tokens at a time in the least memory that the fixture does it in, and `more`.
+fn little(chunk: usize, more: u64) -> Options {
     let o = options();
-    Model::least(&Gguf::open(&fixture()).unwrap(), o.context, o.chunk)
+    Options { ram: Model::least(&Gguf::open(&fixture()).unwrap(), o.context, chunk) + more, chunk, ..o }
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn logits_match_c_engine() {
 #[test]
 fn cache_size_and_threads_do_not_change_output() {
     let want = rows(&mut model(options()));
-    let mut small = model(Options { ram: least_ram(), ..options() });
+    let mut small = model(little(2, 0));
     assert!(small.slots() < 8);
     assert_eq!(rows(&mut small), want);
     assert_eq!(rows(&mut model(Options { threads: 1, readers: 1, ..options() })), want);
@@ -76,7 +76,7 @@ fn chunks_do_not_change_output() {
 
 #[test]
 fn a_long_conversation_takes_memory_from_the_experts() {
-    let mut m = model(Options { ram: least_ram() + 300_000, ..options() });
+    let mut m = model(little(100, 300_000));
     let before = m.slots();
     let ids: Vec<u32> = (0..600).map(|i| i * 37 % 500).collect();
     let long = go(&mut m, &ids, 0);
@@ -85,8 +85,33 @@ fn a_long_conversation_takes_memory_from_the_experts() {
     let during = m.slots();
     assert_eq!(go(&mut m, &PROMPT, 0), go(&mut model(options()), &PROMPT, 0));
     assert!(m.slots() > during, "{during} then {}", m.slots());
-    let mut m = model(Options { chunk: 100, ..options() });
+    let mut m = model(options());
     assert_eq!(go(&mut m, &ids, 0), long);
+}
+
+#[test]
+fn what_reading_takes_is_the_experts_while_writing() {
+    let ids: Vec<u32> = (0..200).map(|i| i * 37 % 500).collect();
+    let mut m = model(little(100, 0));
+    let read = go(&mut m, &ids, 0);
+    let reading = m.slots();
+    let wrote = go(&mut m, &[7], 200);
+    assert!(m.slots() > reading, "{reading} then {}", m.slots());
+    // the next prompt has it back
+    assert_eq!(go(&mut m, &ids, 0), read);
+    assert_eq!(m.slots(), reading);
+    let all = go(&mut model(options()), &[&ids[..], &[7]].concat(), 0);
+    assert_eq!(wrote, all);
+}
+
+/// Copying a passage, 32 tokens at once, takes no experts away that the next token would read again.
+#[test]
+fn a_passage_copied_leaves_the_experts() {
+    let mut m = model(little(33, 0));
+    go(&mut m, &[7], 0);
+    let one = m.slots();
+    go(&mut m, &(0..32).collect::<Vec<u32>>(), 1);
+    assert_eq!(m.slots(), one);
 }
 
 #[test]
@@ -96,7 +121,7 @@ fn refuses_what_does_not_fit() {
     assert!(m.forward(&[512], 0, &mut no).is_err());
     assert!(m.forward(&[1; 10], 595, &mut no).is_err());
     assert!(m.forward(&[], 0, &mut no).is_err());
-    let e = Model::load(&fixture(), &Options { ram: least_ram() - 100_000, ..options() });
+    let e = Model::load(&fixture(), &Options { ram: little(1024, 0).ram - 100_000, ..options() });
     assert!(matches!(e, Err(Error::OutOfMemory(m)) if m.contains("GB")));
 }
 

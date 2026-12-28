@@ -282,7 +282,7 @@ pub struct Model {
     lacks: Option<u64>,
     /// The state after each row of the last scores, that the drafter starts from.
     states: Vec<f32>,
-    /// Memory for the conversation and the experts.
+    /// Memory for all but the weights that are always there.
     budget: u64,
     context: usize,
     chunk: usize,
@@ -447,7 +447,7 @@ impl Model {
             Err(_) => (l.weight("token_embd.weight", c.vocab, d)?, Embedding::Output),
         };
         let norm = l.floats("output_norm.weight", 1, d)?;
-        let budget = o.ram - dense - scratch(&c, o.chunk);
+        let budget = o.ram - dense;
         let team = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().map_err(|e| Error::OutOfMemory(e.to_string()));
         let pool = Arc::new(team(o.threads)?);
         let readers = if o.readers == o.threads { pool.clone() } else { Arc::new(team(o.readers)?) };
@@ -643,7 +643,7 @@ impl Model {
     /// what `rewind(len)` gives of them. The blocks before `from` are the same as those it holds.
     pub fn restore(&mut self, file: &File, place: &Place, len: usize, from: usize) -> Result<()> {
         self.memory.at = None;
-        self.reserve(len)?;
+        self.reserve(len, self.chunk)?;
         if let Some(g) = &mut self.gemma {
             g.set_place(&self.c, (place.kept, place.low));
         } else if place.kept.is_some() {
@@ -742,7 +742,7 @@ impl Model {
         if self.one_way() && self.memory.at.unwrap_or(0) != pos {
             return Err(Error::Format(format!("the model holds {:?} tokens and is asked to go on after {pos}", self.memory.at)));
         }
-        self.reserve(pos + ids.len())?;
+        self.reserve(pos + ids.len(), ids.len().min(chunk))?;
         self.memory.at = None;
         // a few tokens at once, as in writing, wait for one another at every product
         let pool = if ids.len() > k::FEW { &self.readers } else { &self.pool }.clone();
@@ -773,21 +773,24 @@ impl Model {
         scores
     }
 
-    /// Room for `len` positions and no more: the experts have the rest of the memory.
-    fn reserve(&mut self, len: usize) -> Result<()> {
+    /// Room for `len` positions, to compute `rows` at a time, and no more: the experts have the rest of the
+    /// memory, and so more of it to write than to read a prompt.
+    fn reserve(&mut self, len: usize, rows: usize) -> Result<()> {
         if let Some(g) = &mut self.gemma {
             return g.reserve(&self.c, len);
         }
         let (c, steps) = (&self.c, len.div_ceil(KV_STEP));
-        let kv = |l: &Layer| if let Mixer::Attention(a) = &l.mixer { Some(a.keys.len()) } else { None };
-        let held = self.layers.iter().find_map(kv).unwrap_or(steps);
         let slots = match c.experts {
             0 => 0,
-            n => ((self.budget.saturating_sub(conversation_bytes(c, len, self.chunk)) / expert_a_layer(&self.gguf).max(1)) as usize)
-                .clamp(1, n),
+            n => {
+                // the most that writing takes at once, for the cache to keep its size from step to step
+                let taken = scratch(c, rows.max(1 + draft::ALONE.most)) + conversation_bytes(c, len, self.chunk);
+                ((self.budget.saturating_sub(taken) / expert_a_layer(&self.gguf).max(1)) as usize).clamp(1, n)
+            }
         };
         let mut cache = self.cache.as_mut().filter(|cache| slots != cache.slots());
-        if let Some(cache) = cache.as_mut().filter(|_| steps > held) {
+        let fewer = cache.as_ref().is_some_and(|cache| slots < cache.slots());
+        if let Some(cache) = cache.as_mut().filter(|_| fewer) {
             cache.resize(slots);
         }
         for l in &mut self.layers {
@@ -800,7 +803,7 @@ impl Model {
                 }
             }
         }
-        if let Some(cache) = cache.filter(|_| steps < held) {
+        if let Some(cache) = cache.filter(|_| !fewer) {
             cache.resize(slots);
         }
         Ok(())
@@ -934,11 +937,11 @@ impl Model {
         let ids: Vec<usize> = (0..c.experts).filter(|&e| !rows[e].0.is_empty()).collect();
         let slot = self.gguf.expert(l, 0);
         // added in the experts' order, whatever order the disk gives them in: floats care
-        let (mut outs, mut next) = (vec![None; ids.len()], 0);
+        let (mut outs, mut next): (Vec<Option<Room>>, _) = (ids.iter().map(|_| None).collect(), 0);
         let guess = self.guess(l + 1, x);
         let Some(cache) = &mut self.cache else { return Ok(()) };
         cache.run(l, &ids, guess.as_ref().map(|(l, ids)| (*l, &ids[..])), |batch| {
-            let done: Vec<(usize, Vec<f32>)> = batch.par_iter().map(|&(i, w)| (i, expert(w, &slot, a, &rows[ids[i]].0, c))).collect();
+            let done: Vec<(usize, Room)> = batch.par_iter().map(|&(i, w)| (i, expert(w, &slot, a, &rows[ids[i]].0, c))).collect();
             for (i, y) in done {
                 outs[i] = Some(y);
             }
@@ -1006,7 +1009,7 @@ impl Mlp {
 }
 
 /// down(silu(gate(x)) * up(x)), for the chosen rows of `a`.
-fn expert(w: &[u8], slot: &ExpertSlot, a: &Activations, rows: &[u32], c: &Config) -> Vec<f32> {
+fn expert(w: &[u8], slot: &ExpertSlot, a: &Activations, rows: &[u32], c: &Config) -> Room {
     let (gate, rest) = w.split_at(slot.parts[0]);
     let (up, down) = rest.split_at(slot.parts[1]);
     let mut some = Activations::default();
@@ -1017,12 +1020,12 @@ fn expert(w: &[u8], slot: &ExpertSlot, a: &Activations, rows: &[u32], c: &Config
         &some
     };
     let n = rows.len();
-    let (mut g, mut u) = (vec![0.0; n * c.inter], vec![0.0; n * c.inter]);
+    let (mut g, mut u) = (Room::new(n * c.inter), Room::new(n * c.inter));
     rayon::join(|| k::matmul(&mut g, a, gate, slot.kinds[0]), || k::matmul(&mut u, a, up, slot.kinds[1]));
     k::silu_mul(&mut g, &u);
     let mut h = Activations::default();
     h.set(&g, c.inter);
-    let mut y = vec![0.0; n * c.hidden];
+    let mut y = Room::new(n * c.hidden);
     k::matmul(&mut y, &h, &down[..slot.parts[2]], slot.kinds[2]);
     y
 }
@@ -1077,14 +1080,19 @@ fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
     kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
 }
 
-/// What the program holds besides the weights, the conversation and the experts while it reads a
-/// prompt `rows` tokens at a time: the tokenizer, the server and a chunk's buffers. With what each
-/// model was measured to need, in the tests, and some 50 MB to spare.
+/// What the program holds besides the weights, the conversation and the experts while it computes `rows`
+/// tokens at a time: the tokenizer, the server, what the system's allocator keeps, and a chunk's buffers. What
+/// each model was measured to need, in the tests, and some 30 MB to spare.
 // shortcut: fitted to two models of 8 experts a token and to gemma-4-E4B-it; measure again a family of another shape
 fn scratch(c: &Config, rows: usize) -> u64 {
-    let text = 64_000_000 + 360 * c.vocab as u64;
-    // Gemma 4 takes the rows of its FFN a block of them at a time
-    let a_row = c.hidden * if c.gemma.is_some() { 60 } else { 80 };
+    let text = 165_000_000 + 100 * c.vocab as u64;
+    // Gemma 4 takes the rows of its FFN a block of them at a time, and linear attention adds buffers of its own
+    let a_row = c.hidden
+        * match (&c.gemma, &c.delta) {
+            (Some(_), _) => 50,
+            (_, Some(_)) => 80,
+            _ => 60,
+        };
     text + (rows.max(1) * a_row) as u64
 }
 
@@ -1175,9 +1183,8 @@ mod tests {
         assert!((needed..needed + spare).contains(&aside), "{:?} in parts of {rows}: {aside} for {needed}", c.arch);
     }
 
-    /// What `serve` held besides the weights, the conversation and the experts, at its peak on
-    /// macOS (2026-12-25): two conversations in turns, prompts of 1100 to 2400 tokens read in parts
-    /// of 256 and 1024.
+    /// What `serve` held besides the weights, the conversation and the experts, at its peak on macOS
+    /// (2026-12-27): nine prompts of 206 to 4571 tokens, while it wrote and while it read in parts of 1024.
     #[test]
     fn scratch_holds_what_the_real_models_needed() {
         use crate::gguf::{Arch, Delta};
@@ -1218,7 +1225,7 @@ mod tests {
             ..coder.clone()
         };
         for (c, rows, needed) in
-            [(&coder, 256, 112_000_000), (&coder, 1024, 227_000_000), (&qwen36, 256, 150_000_000), (&qwen36, 1024, 271_000_000)]
+            [(&coder, 1, 153_000_000), (&coder, 1024, 270_000_000), (&qwen36, 1, 175_000_000), (&qwen36, 1024, 325_000_000)]
         {
             assert_fits(c, rows, needed, 80_000_000);
         }
@@ -1251,13 +1258,11 @@ mod tests {
         }
     }
 
-    /// The same for gemma-4-E4B-it, whose weights are 2,992,418,816 bytes: two turns of two
-    /// conversations up to 1451 tokens, and up to 2756 in parts of 1024. The 110 MB that it saves by
-    /// keeping F32 rows as BF16, which another file of the model may need, are counted.
+    /// The same for gemma-4-E4B-it's mobile version, twenty prompts of 151 to 4729 tokens.
     #[test]
     fn scratch_holds_what_gemma_needed() {
         let c = gemma_e4b();
-        for (rows, needed) in [(256, 131_000_000), (512, 177_000_000), (1024, 240_000_000)] {
+        for (rows, needed) in [(1, 166_000_000), (1024, 266_000_000)] {
             assert_fits(&c, rows, needed, 80_000_000);
         }
         // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the

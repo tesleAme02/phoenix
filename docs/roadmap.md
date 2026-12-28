@@ -92,9 +92,14 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    **Gemma 4 en 2,9 GB (2026-12-27):** Google volvió a entrenar el E4B para móviles, con pesos de 4 bits enteros y
    su vocabulario de 2. `phoenix import` toma esa carpeta sin pasar por un GGUF. Ocupa 0,57 GB menos, lee 1,5 veces
    más rápido y escribe entre 30 y 51 tokens por segundo, un 18 % más de media en las ocho peticiones y un 24 % más
-   tras el prompt largo. No da las mismas respuestas que el Q4_K_M: en 25 tareas cortas acierta 21, y el otro 22
-   ([medidas](benchmark.md#googles-mobile-format)). **Falta** su examen de 81 tareas; que el ayudante acierte tanto
-   como con el Q4_K_M, porque se entrenó con él; y un núcleo para x86.
+   tras el prompt largo. No da las mismas respuestas que el Q4_K_M: en las 81 tareas del
+   [examen](benchmark.md#the-exam) acierta 46, y el otro 49, que puede ser azar; y en 25 cortas, 21 y 22
+   ([medidas](benchmark.md#googles-mobile-format)). **Falta** que el ayudante acierte tanto como con el Q4_K_M,
+   porque se entrenó con él; y un núcleo para x86.
+   **La memoria que nadie usaba (2026-12-27):** el examen enseñó que el motor retenía hasta 280 MB vacíos y pasaba
+   su `--ram` en 35. Ahora lee el vocabulario directamente en su sitio, en la mitad de tiempo y de memoria, y
+   devuelve antes lo que libera. Los Qwen guardan más margen, y aun así escriben un 1 o un 2 % más rápido: mientras
+   no leen, sus expertos usan la memoria de leer ([medidas](benchmark.md#what-loading-and-reading-leave)).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es

@@ -102,8 +102,8 @@ phoenix chat gemma-mobile --ram 2.9
 ```
 
 It writes 1.2 times as fast as the Q4_K_M, reads 1.5 times as fast, and takes 0.6 GB less. It is another
-model, and its answers are others: in 25 short tasks it got 21 right and the Q4_K_M 22, and it has yet to take
-[the longer exam](docs/benchmark.md#the-exam). It is for conversations: it continues a plain text worse.
+model, and its answers are others: of the 81 tasks of [the exam](docs/benchmark.md#the-exam) it did 46 and the
+Q4_K_M 49, which may be chance. It is for conversations: it continues a plain text worse.
 
 ### A drafter for Gemma 4
 

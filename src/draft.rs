@@ -12,7 +12,7 @@ pub struct Limits {
     /// More, for each token more that repeats.
     each: usize,
     /// Checked at once.
-    most: usize,
+    pub(crate) most: usize,
 }
 
 /// For a model by itself. Checking a guess costs over half of what a token does, so it pays only

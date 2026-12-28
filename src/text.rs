@@ -4,7 +4,19 @@ use crate::{Error, Result};
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
-use tokenizers::Tokenizer;
+use tokenizers::models::bpe::BPE;
+use tokenizers::{AddedToken, Tokenizer};
+
+/// A tokenizer's file. The library makes its vocabulary four times over to read it in one go, which takes
+/// 300 MB for a moment, and much of that does not go back to the system.
+#[derive(serde::Deserialize)]
+struct Whole {
+    model: BPE,
+    #[serde(default)]
+    added_tokens: Vec<AddedToken>,
+    #[serde(flatten)]
+    json: serde_json::Value,
+}
 
 pub struct Text {
     tokenizer: Tokenizer,
@@ -21,10 +33,7 @@ impl Text {
     pub fn load(dir: &Path) -> Result<Text> {
         let path = dir.join("tokenizer.json");
         let bad = |e: String| Error::Format(format!("{}: {e}", path.display()));
-        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| bad(e.to_string()))?;
-        if !json.is_object() {
-            return Err(bad("not a tokenizer".into()));
-        }
+        let Whole { model, added_tokens, mut json } = serde_json::from_slice(&std::fs::read(&path)?).map_err(|e| bad(e.to_string()))?;
         // colibri's import does not know the names that GGUFs give these rules and writes GPT-2's,
         // which gives other tokens; phoenix's writes the right one, which has a normalizer
         if json.get("normalizer").is_none_or(serde_json::Value::is_null) {
@@ -34,8 +43,11 @@ impl Text {
             if new { Rules::Qwen35 } else { Rules::Qwen2 }.set(&mut json);
         }
         // SentencePiece's way, Gemma's: a space is ▁ and a byte that the vocabulary lacks <0xXX>
-        let spm = json["model"]["byte_fallback"] == true;
-        let tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
+        let spm = model.byte_fallback;
+        json["model"] = json!({"type": "BPE", "vocab": {}, "merges": []});
+        let mut tokenizer: Tokenizer = serde_json::from_value(json).map_err(|e| bad(e.to_string()))?;
+        // the added tokens after the model, which gives them their ids
+        tokenizer.with_model(model).add_tokens(&added_tokens);
         let added = tokenizer.get_added_tokens_decoder();
         let bytes = byte_chars();
         let piece = |id: u32| match (added.get(&id), tokenizer.id_to_token(id)) {

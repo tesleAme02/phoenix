@@ -14,6 +14,7 @@ httparse = "1.10.1"
 minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "json", "macros", "preserve_order", "adjacent_loop_items", "std_collections"] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
 rayon = "1.11"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 

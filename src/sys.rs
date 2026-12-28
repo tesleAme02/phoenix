@@ -184,8 +184,9 @@ unsafe fn give_back(ptr: *mut u8, len: usize) {
 /// macOS keeps hundreds of MB of them for later, which count as used, and the experts want them.
 pub struct Allocator;
 
-/// The largest that the system's allocator is asked for: what it keeps of these is little.
-const SMALL: usize = 1 << 20;
+/// The largest that the system's allocator is asked for. macOS's keeps all that is freed of 16 KB or more, but
+/// a limit of 32 KB saved no more than this one. The other systems were not measured.
+const SMALL: usize = if cfg!(target_os = "macos") { 1 << 17 } else { 1 << 20 };
 
 fn small(l: &Layout) -> bool {
     l.size() <= SMALL || l.align() > 4096
