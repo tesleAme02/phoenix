@@ -796,13 +796,14 @@ The eight requests of [the drafter's section](#with-its-drafter), 200 tokens aft
 | a web page | 35.3 | 36.9 | +5 % | 3.10 to 2.53 |
 | after the long prompt | 28.5 28.5 | 35.4 35.4 | +24 % | 3.35 to 2.78 |
 
-The long prompt was read at 261 and 268 tokens a second, and at 415 and 425 with this model, which reads it 1.8 times
-as fast with the GPU as without. The short ones, 1.4 to 1.7 times as fast. With `--ram 2.9`, about the least that leaves the drafter room, the long prompt gives the
-same text in as much time, and the peak is 2.77 GB.
+The long prompt was read at 261 and 268 tokens a second, and at 415 and 425 with this model, which reads it 1.8 times as
+fast with the GPU as without. The short ones, 1.4 to 1.7 times as fast. With `--ram 2.9`, about the least that leaves
+the drafter room, the long prompt gives the same text in as much time, and the peak is 2.77 GB.
 
-**The drafter guesses worse.** It was trained with the other Gemma: its first guess is right 37 to 76 times of 100 in
-the eight texts, and with the Q4_K_M 50 to 92. Replayed with the times above, its limits for one, two and three
-guesses are still within 1 % of the best of a grid.
+**The drafter guessed worse** in this table. It was trained with the other Gemma: its first guess is right 37 to 76
+times of 100 in the eight texts, and with the Q4_K_M 50 to 92. [Fitted to this
+one](#the-drafter-fitted-to-the-mobile-version), 49 to 87, and this Gemma writes the eight 1.3 times as fast as the
+Q4_K_M, at 36 to 61 tokens a second.
 
 **What it answers** is not what the Q4_K_M answers. So far:
 
@@ -867,6 +868,69 @@ With both Qwens the same text at the same speed.
 values ahead of time, no less; and leaving out of a product the inner values of the FFN that are rounded to zero. In the
 mobile version they are 42 % of them with one token, but only 15 % are zero in all the rows of four, and their weights
 would have to lie by columns.
+
+### The drafter, fitted to the mobile version
+
+2026-12-27. Google trained its drafter with the other Gemma, and what it takes from Gemma is not the same here: the
+word, from a table of 2 bits a value; the state that gave it; and the keys and values of two layers. So phoenix carries
+what it lacks, 1.4 MB: products of a column and a row, in 8 bits, that are added to 22 of its matrices as the file is
+read, 128 of them to the one that takes the word and the state, and 16 to each of the others. They are used with this
+Gemma and Google's file only, and neither its memory nor the time of a guess changes.
+
+**How they were fitted.** The mobile Gemma answered 173 requests written for this, 62,678 tokens of talk, explanations,
+programs, data and tables, most in Spanish and English. None is from the exam, nor from this document. First the half of
+the input matrix that takes the word, by least squares over the whole vocabulary: what Google's gets from the original
+table, now from the one of 2 bits. Then all the products, by going through 148 of the answers twice, for the three
+tokens that follow each one to be likelier. After the tokens of the other 25:
+
+| | The first guess is right | The first two | The three |
+|---|---|---|---|
+| Google's | 49.9 % | 27.3 % | 16.5 % |
+| with the half that takes the word | 58.1 % | 35.1 % | 22.4 % |
+| with all the products, in 8 bits | 61.0 % | 38.1 % | 24.6 % |
+
+Neither 134 answers more nor 300 texts read by Gemma made it better, and all its weights fitted, 11 MB, gave 61.6 %.
+
+**When it guesses.** One guess is checked if it is likelier than 0.1, two if both together are likelier than 0.2, and
+three than 0.3; with the Q4_K_M they are still 0.2, 0.35 and 0.5. A step of four tokens takes 1.3 times one here, and
+there 1.4. It is 1 % more on those 25 answers.
+
+**What it gives.** 24 requests that were not used to fit it, in turns, without and with the products: the eight of
+before and 200 tokens after each, and the sixteen to copy or edit something, eight of them
+[above](#few-tokens-at-once-again), and 300. The same text in all, byte for byte.
+
+| Request | Without, tok/s | With | | Steps |
+|---|---|---|---|---|
+| a web page | 43.1 | 56.8 | +32 % | 92 to 68 |
+| a Python class and its tests | 41.8 | 50.8 | +22 % | 97 to 78 |
+| a summary, in Spanish | 35.1 | 40.5 | +15 % | 120 to 103 |
+| advice, in Spanish | 33.3 | 37.2 | +12 % | 129 to 115 |
+| an explanation | 33.0 | 36.3 | +10 % | 131 to 119 |
+| JSON: eight capitals | 57.0 | 62.7 | +10 % | 69 to 63 |
+| a Rust function and its tests | 41.9 | 45.9 | +10 % | 98 to 87 |
+| a change in a file | 47.5 | 46.0 | -3 % | 75 to 67 |
+| a React component with one more property | 61.9 | 75.9 | +23 % | 60 to 48 |
+| a `compose.yaml` with another port | 71.5 | 83.0 | +16 % | 30 to 26 |
+| a shopping list put in order | 56.7 | 65.3 | +15 % | 61 to 53 |
+| a letter with another date and place, in Spanish | 75.0 | 86.0 | +15 % | 32 to 21 |
+| a stylesheet in other colours | 59.1 | 67.6 | +14 % | 47 to 45 |
+| a JavaScript file with a field renamed | 68.3 | 76.7 | +12 % | 46 to 39 |
+| a Rust file that returns its errors | 60.9 | 67.1 | +10 % | 59 to 52 |
+| a Python module with its docstrings | 59.6 | 64.6 | +8 % | 78 to 57 |
+| a JSON file put into Spanish | 54.6 | 59.1 | +8 % | 70 to 63 |
+| a workflow with newer versions | 59.1 | 63.6 | +8 % | 59 to 48 |
+| a README with one section rewritten | 81.6 | 85.9 | +5 % | 32 to 25 |
+| a function's bug mended | 51.5 | 53.2 | +3 % | 78 to 60 |
+| a web page with one more link | 58.9 | 59.9 | +2 % | 78 to 68 |
+| a SQL script with one more column | 88.9 | 87.3 | -2 % | 26 to 26 |
+| a story with other names | 58.4 | 54.9 | -6 % | 78 to 59 |
+| a Java class with a method renamed | 75.6 | 71.2 | -6 % | 44 to 40 |
+
+The eight are 13 % faster on average, the sixteen 8 %, and all of them 10 %. The first guess after a token is right 70
+times of 100 in the eight, and was 57; and 95 in the others, and was 86. Four are 2 to 6 % slower: they take no more
+steps, but check more tokens in them. In the change in a file the drafter guessed once what the text would repeat, and
+78 tokens were checked for 7. The rule to copy stays: on nine of the requests that it was chosen on, none of some 720
+others is 1 % better.
 
 ### The exam
 

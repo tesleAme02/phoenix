@@ -4,3 +4,5 @@ expert container, the serving protocol and the integer kernels' arithmetic.
 The weight formats and the codebooks in src/grids.bin are ggml's
 (https://github.com/ggml-org/ggml), MIT.
 tests/golden/qwen3_coder_chat_template.jinja is Qwen's (Qwen3-Coder-30B-A3B-Instruct), Apache-2.0.
+src/gemma/mobile.bin was fitted to Google's gemma-4-E4B-it-assistant and to what its
+gemma-4-E4B-it-qat-mobile-transformers writes, Apache-2.0; it holds none of their weights.

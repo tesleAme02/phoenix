@@ -94,8 +94,12 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    más rápido y escribe entre 30 y 51 tokens por segundo, un 18 % más de media en las ocho peticiones y un 24 % más
    tras el prompt largo. No da las mismas respuestas que el Q4_K_M: en las 81 tareas del
    [examen](benchmark.md#the-exam) acierta 46, y el otro 49, que puede ser azar; y en 25 cortas, 21 y 22
-   ([medidas](benchmark.md#googles-mobile-format)). **Falta** que el ayudante acierte tanto como con el Q4_K_M,
-   porque se entrenó con él; y un núcleo para x86.
+   ([medidas](benchmark.md#googles-mobile-format)). **Falta** un núcleo para x86.
+   **Su ayudante, ajustado a él (2026-12-27):** Google lo entrenó con el otro Gemma, y acertaba menos. phoenix lleva
+   1,4 MB de correcciones, hechas con 173 respuestas del Gemma móvil. En 24 peticiones que no se usaron para
+   ajustarlo escribe el mismo texto un 10 % más rápido de media, de un 6 % menos a un 32 % más; con la mejora de
+   abajo, entre 36 y 61 tokens por segundo, 1,3 veces lo que el Q4_K_M
+   ([medidas](benchmark.md#the-drafter-fitted-to-the-mobile-version)).
    **La memoria que nadie usaba (2026-12-27):** el examen enseñó que el motor retenía hasta 280 MB vacíos y pasaba
    su `--ram` en 35. Ahora lee el vocabulario directamente en su sitio, en la mitad de tiempo y de memoria, y
    devuelve antes lo que libera. Los Qwen guardan más margen, y aun así escriben un 1 o un 2 % más rápido: mientras

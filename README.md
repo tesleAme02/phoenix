@@ -28,8 +28,8 @@ passage, as in an edit of code, it checks many tokens in one step.
 | Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 85 | 7 to 14 |
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 66 | 7 to 9 |
 | Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 19 |
-| the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 45 |
-| Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 320 to 420 | 30 to 51 |
+| the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 44 |
+| Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 320 to 420 | 36 to 61 |
 
 Measured on a Mac M1 with 8 GB. It writes with the four fast cores of the CPU; to read a prompt the slow ones
 help, and Gemma 4 has the GPU too: [how, and when](docs/benchmark.md).
@@ -101,7 +101,7 @@ phoenix import gemma-hf gemma-mobile    # then the folder gemma-hf can be delete
 phoenix chat gemma-mobile --ram 2.9
 ```
 
-It writes 1.2 times as fast as the Q4_K_M, reads 1.5 times as fast, and takes 0.6 GB less. It is another
+It writes 1.3 times as fast as the Q4_K_M, reads 1.5 times as fast, and takes 0.6 GB less. It is another
 model, and its answers are others: of the 81 tasks of [the exam](docs/benchmark.md#the-exam) it did 46 and the
 Q4_K_M 49, which may be chance. It is for conversations: it continues a plain text worse.
 
@@ -118,8 +118,9 @@ mkdir gemma/drafter
 curl -Lo gemma/drafter/model.safetensors https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/main/model.safetensors
 ```
 
-There is nothing to set, and the mobile Gemma 4 takes the same file. It takes 85 MB of `--ram`; if they do not fit,
-phoenix works without it, and says how much is missing.
+There is nothing to set. The mobile Gemma 4 takes the same file: phoenix brings
+[what it lacks](docs/benchmark.md#the-drafter-fitted-to-the-mobile-version) to guess after that one. It takes 85 MB of
+`--ram`; if they do not fit, phoenix works without it, and says how much is missing.
 
 ## Use it in opencode or another agent
 

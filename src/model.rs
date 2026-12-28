@@ -458,7 +458,7 @@ impl Model {
         let memory = Memory::default();
         let chunk = o.chunk.max(1);
         let lacks = Model::drafter_lacks(&gguf, o);
-        let drafter = lacks.filter(|&n| n == 0).map(|_| Drafter::load(gguf.path(), &c)).transpose()?;
+        let drafter = lacks.filter(|&n| n == 0).map(|_| Drafter::load(&gguf)).transpose()?;
         let states = Vec::new();
         Ok(Model {
             c,

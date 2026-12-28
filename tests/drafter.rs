@@ -1,6 +1,7 @@
 //! Gemma 4's drafter, src/gemma/drafter.rs: tiny ones, made here, beside the tiny Gemma of
 //! tests/families.
 mod common;
+use common::mobile::mobile;
 use common::{Edited, each, family};
 use half::bf16;
 use phoenix::draft::Draft;
@@ -38,15 +39,20 @@ struct File {
 }
 
 impl File {
-    /// Of random numbers. The larger `sure`, the surer it is of what it guesses.
     fn random(seed: u64, sure: f32) -> File {
+        File::random_for(D, seed, sure)
+    }
+
+    /// Of random numbers, for a Gemma of states as wide as `hidden`. The larger `sure`, the surer it is of what
+    /// it guesses.
+    fn random_for(hidden: usize, seed: u64, sure: f32) -> File {
         let mut r = Random(seed);
         let mut tensors = Vec::new();
         let mut matrix = |name: &str, rows: usize, cols: usize| {
             tensors.push((format!("{name}.weight"), vec![rows, cols], r.many(rows * cols, 0.0, (cols as f32).sqrt().recip())));
         };
-        matrix("pre_projection", D, 2 * D);
-        matrix("post_projection", D, D);
+        matrix("pre_projection", D, 2 * hidden);
+        matrix("post_projection", hidden, D);
         matrix("model.embed_tokens", VOCAB, D);
         matrix("masked_embedding.centroids", VOCAB / GROUP, D);
         // two local layers and a global one, of two heads
@@ -178,6 +184,20 @@ fn a_drafter_does_not_change_the_text() {
             assert_eq!(got, want, "seed {seed:?}, {threads} threads, wrong guesses");
             assert!(steps.iter().filter(|s| s.len() > 1).count() > steps.len() / 2);
         }
+        std::fs::remove_dir_all(d.0.join("drafter")).unwrap();
+    }
+}
+
+/// Nor what the mobile version writes, whose table of words has 2 bits a value.
+#[test]
+fn a_drafter_does_not_change_the_mobile_ones_text() {
+    let d = mobile("same-text");
+    for seed in [None, Some(5)] {
+        let (want, _) = write(&mut load(&d, 2), 60, seed);
+        File::random_for(256, 1, 8.0).put(&d);
+        let (got, steps) = write(&mut load(&d, 3), 60, seed);
+        assert_eq!(got, want, "seed {seed:?}");
+        assert!(steps.iter().filter(|s| s.len() > 1).count() > steps.len() / 2);
         std::fs::remove_dir_all(d.0.join("drafter")).unwrap();
     }
 }

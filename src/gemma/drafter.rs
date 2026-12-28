@@ -5,7 +5,7 @@
 
 use super::{Gemma, Input, head, products};
 use crate::Result;
-use crate::gguf::Config;
+use crate::gguf::{Config, Gguf, Kind};
 use crate::kernels as k;
 use crate::model::{Embedding, Weight, add, normed};
 use crate::safetensors::Tensors;
@@ -17,11 +17,22 @@ use std::path::{Path, PathBuf};
 /// pass of Gemma over two, three and four tokens takes 1.1, 1.2 and 1.5 times what it takes over one,
 /// and over five twice as long; and guesses that it calls less than 0.9 likely come right less often.
 const SURE: [f32; 3] = [0.2, 0.35, 0.5];
+/// The same for the mobile version, whose pass over four tokens takes 1.3 times that over one.
+const MOBILE_SURE: [f32; 3] = [0.1, 0.2, 0.3];
 /// How many of its guesses have to be a copy's first tokens for the whole copy to be checked.
 const SAME: usize = 8;
 /// The groups of tokens it looks for the next one in: `centroid_intermediate_top_k` in its config.json.
 const GROUPS: usize = 32;
 const EPS: f32 = 1e-6;
+
+/// What Google's drafter for gemma-4-E4B-it lacks to guess after its mobile version, whose words have 2 bits a
+/// value and whose states are not those that it was trained with. Products of a column and a row that some of its
+/// matrices get added, in the order that `load` reads them: a scale, and both in 8 bits.
+const MOBILE: &[u8] = include_bytes!("mobile.bin");
+/// The products of its `pre_projection`, and of each of the others.
+const RANKS: [usize; 2] = [128, 16];
+/// How that drafter's `pre_projection` starts.
+const GOOGLES: [f32; 4] = [0.1015625, 0.1015625, 0.083_007_81, -0.109375];
 
 struct Layer {
     norm: Vec<f32>,
@@ -48,6 +59,16 @@ pub(crate) struct Drafter {
     groups: Weight,
     embed: Weight,
     tokens: Vec<u32>,
+    sure: [f32; 3],
+}
+
+/// What the drafter whose `pre_projection` starts with `row` lacks to guess after a Gemma with its words in `words`,
+/// and how sure its guesses have to be then.
+fn fitted(words: Kind, row: &[f32]) -> (&'static [u8], [f32; 3]) {
+    match words == Kind::Q2F && row.starts_with(&GOOGLES) {
+        true => (MOBILE, MOBILE_SURE),
+        false => (&[], SURE),
+    }
 }
 
 /// Where the drafter of a model is, whose weights are at `model`.
@@ -63,22 +84,42 @@ pub(crate) fn bytes(model: &Path) -> u64 {
 }
 
 impl Tensors {
-    /// A matrix with its row r at `place(r)`. As Q8_0 it takes half the memory, and guesses as well.
-    fn weight(&self, name: &str, shape: [usize; 2], place: impl Fn(usize) -> usize) -> Result<Weight> {
-        let mut w = Weight::q8(shape[0], shape[1])?;
-        self.rows(name, shape, |r, x| w.set_row(place(r), x))?;
+    /// A matrix plus the products of `more`, with its row r at `place(r)`. As Q8_0 it takes half the memory, and
+    /// guesses as well.
+    fn weight(&self, name: &str, [rows, cols]: [usize; 2], more: &[u8], place: impl Fn(usize) -> usize) -> Result<Weight> {
+        let (mut w, mut y) = (Weight::q8(rows, cols)?, vec![0.0; cols]);
+        self.rows(name, [rows, cols], |r, x| {
+            y.copy_from_slice(x);
+            for p in more.chunks_exact(4 + rows + cols) {
+                let by = f32::from_le_bytes([p[0], p[1], p[2], p[3]]) * f32::from(p[4 + r] as i8);
+                y.iter_mut().zip(&p[4 + rows..]).for_each(|(y, &v)| *y += by * f32::from(v as i8));
+            }
+            w.set_row(place(r), &y);
+        })?;
         Ok(w)
     }
 }
 
 impl Drafter {
-    pub(crate) fn load(model: &Path, c: &Config) -> Result<Drafter> {
-        let (t, g) = (Tensors::open(path(model))?, c.gemma.as_ref().expect("a Gemma"));
+    pub(crate) fn load(gguf: &Gguf) -> Result<Drafter> {
+        let c = gguf.config();
+        let (t, g) = (Tensors::open(path(gguf.path()))?, c.gemma.as_ref().expect("a Gemma"));
         let [groups, d] = t.shape("masked_embedding.centroids.weight")?;
         if c.vocab % groups != 0 || d % 32 != 0 {
             return Err(t.bad(format!("{groups} groups of tokens, of {d} values each, do not suit a vocabulary of {}", c.vocab)));
         }
-        let weight = |name: &str, rows, cols| t.weight(&format!("{name}.weight"), [rows, cols], |r| r);
+        let words = gguf.tensor("token_embd.weight")?.kind;
+        let (mut more, mut sure): (&[u8], _) = (&[], SURE);
+        t.rows("pre_projection.weight", [d, 2 * c.hidden], |r, x| {
+            if r == 0 {
+                (more, sure) = fitted(words, x);
+            }
+        })?;
+        let mut weight = |name: &str, rows, cols, rank| {
+            let (now, after) = more.split_at(more.len().min(rank * (4 + rows + cols)));
+            more = after;
+            t.weight(&format!("{name}.weight"), [rows, cols], now, |r| r)
+        };
 
         // the groups' tokens, a group after another: every token once
         let order = "masked_embedding.token_ordering";
@@ -107,26 +148,27 @@ impl Drafter {
             let [inner, _] = t.shape(&n("mlp.gate_proj.weight"))?;
             layers.push(Layer {
                 norm: norm("input")?,
-                q: weight(&n("self_attn.q_proj"), heads, d)?,
+                q: weight(&n("self_attn.q_proj"), heads, d, RANKS[1])?,
                 q_norm: t.floats(&n("self_attn.q_norm.weight"), [1, hd])?,
-                out: weight(&n("self_attn.o_proj"), d, heads)?,
+                out: weight(&n("self_attn.o_proj"), d, heads, RANKS[1])?,
                 post_attention: norm("post_attention")?,
                 ffn_norm: norm("pre_feedforward")?,
-                gate: weight(&n("mlp.gate_proj"), inner, d)?,
-                up: weight(&n("mlp.up_proj"), inner, d)?,
-                down: weight(&n("mlp.down_proj"), d, inner)?,
+                gate: weight(&n("mlp.gate_proj"), inner, d, RANKS[1])?,
+                up: weight(&n("mlp.up_proj"), inner, d, RANKS[1])?,
+                down: weight(&n("mlp.down_proj"), d, inner, RANKS[1])?,
                 post_ffw: norm("post_feedforward")?,
                 scale: t.floats(&n("layer_scalar"), [1, 1])?[0],
             });
         }
         Ok(Drafter {
-            pre: weight("pre_projection", d, 2 * c.hidden)?,
+            pre: weight("pre_projection", d, 2 * c.hidden, RANKS[0])?,
             layers,
             norm: t.floats("model.norm.weight", [1, d])?,
-            post: weight("post_projection", c.hidden, d)?,
-            groups: weight("masked_embedding.centroids", groups, d)?,
-            embed: t.weight("model.embed_tokens.weight", [c.vocab, d], |id| place[id])?,
+            post: weight("post_projection", c.hidden, d, RANKS[1])?,
+            groups: weight("masked_embedding.centroids", groups, d, 0)?,
+            embed: t.weight("model.embed_tokens.weight", [c.vocab, d], &[], |id| place[id])?,
             tokens,
+            sure,
         })
     }
 
@@ -157,7 +199,7 @@ impl Drafter {
             let t = Turns { m, slots: &slots, turn: Cell::new(0) };
             let (mut h, mut last, mut sure, mut ids) = (h.to_vec(), last, 1.0, Vec::new());
             // of its guesses, those that it is sure of; and of the copy's, those to compare
-            let (mut enough, same) = (SURE.len().min(most), SAME.min(copy.len()));
+            let (mut enough, same) = (self.sure.len().min(most), SAME.min(copy.len()));
             while ids.len() < enough || ids.len() < same && copy.starts_with(&ids) {
                 let mut x = t.whole(c.hidden, |into| {
                     m.share(1, |_| {
@@ -194,7 +236,7 @@ impl Drafter {
                 k::softmax(&mut p);
                 let top = (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0);
                 sure *= p[top];
-                if ids.len() < enough && (sure < SURE[ids.len()] || sure.is_nan()) {
+                if ids.len() < enough && (sure < self.sure[ids.len()] || sure.is_nan()) {
                     enough = ids.len();
                 }
                 last = self.tokens[best[top / group] * group + top % group];
@@ -270,5 +312,60 @@ impl Layer {
         k::gelu_mul(gate, up);
         add(x, &normed(&t.mul(gate, &[&self.down]), &self.post_ffw, EPS));
         x.iter_mut().for_each(|v| *v *= self.scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each row of a matrix, plus its value of each column by the row of that product.
+    #[test]
+    fn products_are_added() {
+        let dir = std::env::temp_dir().join(format!("phoenix-{}-products", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rows, cols) = (3, 32);
+        let values: Vec<f32> = (0..rows * cols).map(|i| (i * 37 % 64) as f32 / 32.0 - 1.0).collect();
+        let header = r#"{"m":{"dtype":"F32","shape":[3,32],"data_offsets":[0,384]}}"#;
+        let bytes =
+            [&(header.len() as u64).to_le_bytes(), header.as_bytes(), &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()];
+        std::fs::write(dir.join("m"), bytes.concat()).unwrap();
+        let products = [(0.25, [1, -2, 0], 3i8), (0.5, [0, 1, -1], -1)];
+        let more: Vec<u8> = products
+            .iter()
+            .flat_map(|(scale, column, first): &(f32, [i8; 3], i8)| {
+                let row = (0..cols as i8).map(|i| first + i % 2);
+                scale.to_le_bytes().into_iter().chain(column.iter().copied().chain(row).map(|v| v as u8)).collect::<Vec<_>>()
+            })
+            .collect();
+        let w = Tensors::open(dir.join("m")).unwrap().weight("m", [rows, cols], &more, |r| 2 - r).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for r in 0..rows {
+            let mut got = vec![0.0; cols];
+            k::dequantize(Kind::Q8_0, &w.data()[(2 - r) * 34..][..34], &mut got).unwrap();
+            for (i, got) in got.into_iter().enumerate() {
+                let more: f32 = products.iter().map(|(scale, column, first)| scale * column[r] as f32 * (first + i as i8 % 2) as f32).sum();
+                let want = values[r * cols + i] + more;
+                assert!((got - want).abs() < 0.02, "row {r}, column {i}: {got} for {want}");
+            }
+        }
+    }
+
+    /// Only Google's drafter gets them, and only with its mobile Gemma.
+    #[test]
+    fn the_others_stay_as_they_are() {
+        let row = [&GOOGLES[..], &[0.5; 4]].concat();
+        assert_eq!(fitted(Kind::Q2F, &row), (MOBILE, MOBILE_SURE));
+        assert_eq!(fitted(Kind::Q6K, &row), (&[][..], SURE));
+        assert_eq!(fitted(Kind::Q2F, &row[1..]), (&[][..], SURE));
+    }
+
+    /// Those for the mobile version are of the shapes of Google's drafter.
+    #[test]
+    fn the_mobile_ones_are_whole() {
+        let layer = |heads| [(heads, 256), (256, heads), (2048, 256), (2048, 256), (256, 2048)];
+        let others = [1024, 1024, 1024, 2048].into_iter().flat_map(layer).chain([(2560, 256)]);
+        let bytes = RANKS[0] * (4 + 256 + 5120) + others.map(|(rows, cols)| RANKS[1] * (4 + rows + cols)).sum::<usize>();
+        assert_eq!(MOBILE.len(), bytes);
     }
 }
