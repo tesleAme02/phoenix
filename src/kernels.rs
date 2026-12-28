@@ -610,10 +610,11 @@ pub(crate) fn matmul_part(y: Vec<&mut [f32]>, a: &Activations, from: usize, w: &
         return;
     }
     let rows = rows_of(eights);
-    // 32 activation rows at a time stay in the first-level cache; the tiles of Q4_K, Q5_K and Q6_K
-    // take more, so that each weight block is made ready once for more of them, and more weight
-    // rows, so that the activations are made ready once for more of those
-    let (grain, at) = if by_32(kind) { (2 * GRAIN, 128) } else { (GRAIN, 32) };
+    // 32 activation rows at a time stay in the first-level cache; the tiles of Q4_K, Q5_K and Q6_K, and
+    // the whole numbers, take more, so that each weight block is made ready once for more of them, and
+    // the tiles more weight rows, so that the activations are made ready once for more of those
+    let at = if by_32(kind) || kind.is_whole() { 128 } else { 32 };
+    let grain = if by_32(kind) { 2 * GRAIN } else { GRAIN };
     let (n, wr) = (y.len(), y[0].len());
     by_columns(y, wr, grain).into_par_iter().enumerate().for_each_init(Vec::new, |part, (i, mut y)| {
         let wr = y[0].len();
@@ -633,7 +634,7 @@ pub(crate) fn matmul_part(y: Vec<&mut [f32]>, a: &Activations, from: usize, w: &
 /// eight times as much, and three passes more.
 pub fn gated(y: &mut [f32], a: &Activations, from: usize, [gate, up, down]: [(&[u8], Kind); 3], inner: &mut Activations) {
     /// The activation rows that go together.
-    const AT: usize = 32;
+    const AT: usize = 128;
     let count = |(w, kind): (&[u8], Kind), cols| w.len() / kind.row_bytes(cols).expect("rows of whole blocks");
     let (wide, d) = (count(gate, a.cols), count(down, count(gate, a.cols)));
     let (n, scale) = (y.len() / d, input_scale(down.0));
@@ -2297,19 +2298,12 @@ mod neon {
         }
     }
 
-    /// The outputs of eight weight rows for the N activation rows from `x`, a row of `y` each, `n` apart.
+    /// The outputs of eight weight rows, whose head `w` starts with, from their `sums` for some activation
+    /// rows, a row of `y` each, `n` apart.
     #[inline(always)]
-    unsafe fn eight_wholes<const FOUR: bool, const N: usize, const G: usize>(
-        y: &mut [f32],
-        n: usize,
-        w: &[u8],
-        x: &[i8],
-        stride: usize,
-        cols: usize,
-    ) {
-        assert!(x.len() >= (N - 1) * stride + cols && w.len() == HEAD + if FOUR { 4 * cols } else { 8 * cols });
+    unsafe fn outputs(y: &mut [f32], n: usize, w: &[u8], sums: &[[int32x4_t; 2]]) {
+        assert!(w.len() >= HEAD);
         unsafe {
-            let sums = whole::<FOUR, N, G>(w[HEAD..].as_ptr(), x.as_ptr(), stride, cols);
             let scale = vdupq_n_f32(head(w, 9));
             for h in 0..2 {
                 let m = vld1q_f32(w.as_ptr().add(16 * h).cast());
@@ -2330,8 +2324,49 @@ mod neon {
     pub unsafe fn rows_whole(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8], kind: Kind) {
         unsafe {
             match kind {
+                Kind::W4a8 if from.len() >= UNPACKED => rows_unpacked(out, a, from, w),
                 Kind::W4a8 => rows_whole_of::<true>(out, a, from, w, kind),
                 _ => rows_whole_of::<false>(out, a, from, w, kind),
+            }
+        }
+    }
+
+    /// The activation rows from which on `rows_unpacked` is the faster one: 1 to 7 % with these, 16 to 19 %
+    /// with 128, on an M1.
+    const UNPACKED: usize = 24;
+
+    /// `rows_whole` of W4a8 for many activation rows. Its codes are made those of W8a8 once for all of them, and
+    /// not for every four: 2560 columns of eight rows at a time, that stay in the first-level cache.
+    #[inline(always)]
+    unsafe fn rows_unpacked(out: &mut [f32], a: &Activations, from: std::ops::Range<usize>, w: &[u8]) {
+        const COLS: usize = 2560;
+        let (n, bytes) = (from.len(), 8 * Kind::W4a8.row_bytes(a.cols).expect("rows of whole blocks"));
+        unsafe {
+            let zero = [vdupq_n_s32(0); 2];
+            let (mut codes, mut sums) = ([0i8; 8 * COLS], vec![zero; n]);
+            for (y, w) in out.chunks_exact_mut(8 * n).zip(w.chunks_exact(bytes)) {
+                sums.fill(zero);
+                for (c, w) in w[HEAD..].chunks(4 * COLS).enumerate() {
+                    for (w, codes) in w.chunks_exact(128).zip(codes.chunks_exact_mut(256)) {
+                        for i in 0..8 {
+                            let v = vld1q_s8(w.as_ptr().add(16 * i).cast());
+                            vst1q_s8(codes.as_mut_ptr().add(16 * i), vshrq_n_s8::<4>(vshlq_n_s8::<4>(v)));
+                            vst1q_s8(codes.as_mut_ptr().add(128 + 16 * i), vshrq_n_s8::<4>(v));
+                        }
+                    }
+                    let cols = w.len() / 4;
+                    for (s, some) in up_to_four(n) {
+                        let x = &a.codes[(from.start + s) * a.stride + c * COLS..];
+                        each!(N in [2, 3, 4] if N == some {
+                            assert!(x.len() >= (N - 1) * a.stride + cols);
+                            let more = whole::<false, N, 2>(codes.as_ptr().cast(), x.as_ptr(), a.stride, cols);
+                            for (sums, more) in sums[s..].iter_mut().zip(more) {
+                                *sums = [0, 1].map(|h| vaddq_s32(sums[h], more[h]));
+                            }
+                        });
+                    }
+                }
+                outputs(y, n, w, &sums);
             }
         }
     }
@@ -2341,9 +2376,12 @@ mod neon {
         let (n, bytes) = (from.len(), 8 * kind.row_bytes(a.cols).expect("rows of whole blocks"));
         for (y, w) in out.chunks_exact_mut(8 * n).zip(w.chunks_exact(bytes)) {
             for (s, some) in up_to_four(n) {
-                let (y, x) = (&mut y[s..], &a.codes[(from.start + s) * a.stride..]);
+                let x = &a.codes[(from.start + s) * a.stride..];
                 each!(N in [1, 2, 3, 4] if N == some {
-                    unsafe { eight_wholes::<FOUR, N, { if N == 1 { 4 } else { 2 } }>(y, n, w, x, a.stride, a.cols) }
+                    assert!(x.len() >= (N - 1) * a.stride + a.cols);
+                    let codes = w[HEAD..].as_ptr();
+                    let sums = unsafe { whole::<FOUR, N, { if N == 1 { 4 } else { 2 } }>(codes, x.as_ptr(), a.stride, a.cols) };
+                    unsafe { outputs(&mut y[s..], n, w, &sums) }
                 });
             }
         }

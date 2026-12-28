@@ -28,7 +28,7 @@ use std::ops::Range;
 const BLOCK: usize = 288;
 /// From so many rows on, an FFN of whole numbers takes all of them at once (`model::gated`). The GPU shares
 /// them with the CPU in 48s, and of fewer rows one of the two would wait too long for the other.
-const TOGETHER: usize = 144;
+const TOGETHER: usize = 80;
 /// Values that are not worth the other threads' time.
 const SMALL: usize = 1 << 14;
 /// The tokens whose own embeddings are kept: 54 % of those that it writes are among so many (`Known`).

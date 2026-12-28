@@ -107,7 +107,7 @@ struct Gpu {
 /// once: of activations' codes, and of floats; and of an FFN. Those of an M1, to begin with; the GPU's
 /// are none once it has failed.
 static SPEEDS: [Speeds; 2] = [Speeds::new(650.0, 450.0), Speeds::new(300.0, 100.0)];
-static GATED_SPEEDS: Speeds = Speeds::new(900.0, 650.0);
+static GATED_SPEEDS: Speeds = Speeds::new(900.0, 750.0);
 
 struct Speeds {
     gpu: AtomicU32,
@@ -127,7 +127,7 @@ impl Speeds {
     }
 
     /// Waits for the GPU, which makes `macs.0` products while the CPU made `macs.1` in `took` seconds, and
-    /// learns from both. Whether the GPU did; if not, it gets nothing more.
+    /// learns from each one's, if there are any. Whether the GPU did; if not, it gets nothing more.
     fn wait(&self, work: &Work, macs: (usize, usize), took: f32) -> bool {
         let learn = |speed: &AtomicU32, macs: usize, seconds: f32| {
             // slowly, as other programs come and go
@@ -139,7 +139,8 @@ impl Speeds {
         }
         let seconds = work.wait();
         match seconds {
-            Some(seconds) => learn(&self.gpu, macs.0, seconds),
+            Some(seconds) if macs.0 > 0 => learn(&self.gpu, macs.0, seconds),
+            Some(_) => {}
             None => self.gpu.store(0f32.to_bits(), Relaxed),
         }
         seconds.is_some()
@@ -640,7 +641,9 @@ fn share_gated(ws: [&Weight; 3], a: &Activations, y: &mut Room, inner: &mut Acti
     let (by_gpu, by_cpu) = y.split_at_mut(rows * down.rows);
     k::gated(by_cpu, a, rows, ws.map(Weight::parts), inner);
     let macs = macs_a_row(ws, a);
-    if !GATED_SPEEDS.wait(&work, (rows * macs, (n - rows) * macs), since.elapsed().as_secs_f32()) {
+    // one tile takes the GPU half as long again as its share of several, so its speed is no guide for them
+    let of_gpu = if rows > TILE { rows * macs } else { 0 };
+    if !GATED_SPEEDS.wait(&work, (of_gpu, (n - rows) * macs), since.elapsed().as_secs_f32()) {
         k::gated(by_gpu, a, 0, ws.map(Weight::parts), inner);
     }
     true

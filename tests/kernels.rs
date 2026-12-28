@@ -168,10 +168,10 @@ fn whole_numbers(kind: Kind, wr: usize, cols: usize, input: f32, output: f32) ->
 #[test]
 fn products_of_whole_numbers_are_exact() {
     for kind in [Kind::W4a8, Kind::W8a8] {
-        for (wr, cols) in [(8, 32), (40, 256), (72, 2560)] {
+        for (wr, cols) in [(8, 32), (40, 256), (72, 2560), (16, 5152)] {
             let (input, output) = (0.0037, 0.21 * (cols as f32).sqrt());
             let (codes, scales, w) = whole_numbers(kind, wr, cols, input, output);
-            for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 33] {
+            for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 33, 135] {
                 let mut x = noise(n * cols, 50 + n as u32);
                 x[..cols / 2].fill(-9.0);
                 let mut a = Activations::default();
