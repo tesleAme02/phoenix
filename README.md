@@ -29,7 +29,7 @@ passage, as in an edit of code, it checks many tokens in one step.
 | Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 66 | 7 to 9 |
 | Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 19 |
 | the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 44 |
-| Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 320 to 420 | 36 to 61 |
+| Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 390 to 480 | 36 to 61 |
 
 Measured on a Mac M1 with 8 GB. It writes with the four fast cores of the CPU; to read a prompt the slow ones
 help, and Gemma 4 has the GPU too: [how, and when](docs/benchmark.md).

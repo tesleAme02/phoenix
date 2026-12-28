@@ -932,6 +932,27 @@ steps, but check more tokens in them. In the change in a file the drafter guesse
 78 tokens were checked for 7. The rule to copy stays: on nine of the requests that it was chosen on, none of some 720
 others is 1 % better.
 
+### The attention of a few tokens
+
+2026-12-28, for both Gemmas (`1f19149`), to the same bits. The longer a conversation, the more of each step goes into
+looking back at it, and with one to four tokens that work was handed to the threads by rows and by heads of keys, of
+which there are often fewer than threads, or as many and a half. Now it goes by positions, for all the rows at once, and
+then by columns, in parts that come out even. Each row's queries are laid out once. And the drafter's own attention,
+which kept two of the four threads busy, goes the same way.
+
+After 7400 tokens a step of the mobile Gemma takes 8, 10, 17 and 11 % less with one, two, three and four tokens, and
+each guess of the drafter 1.59 ms, where it took 2.45. With `--ram 2.9` and the drafter, `371fcc0` and now, in turns:
+
+| | Before, tok/s | Now | | Peak, GB |
+|---|---|---|---|---|
+| 200 tokens after 7381 | 25.5 26.0 26.4 | 27.1 28.2 27.5 | +6 % | 2.77 to 2.77 |
+| after some 3300, of code | 40.6 40.2 | 41.5 41.5 | +3 % | 2.70 to 2.70 |
+| four of the eight requests | 35.4 to 61.7 | 35.2 to 61.3 | -1 % | |
+
+**Left out**, with the same bits too: that attention on the GPU or on the matrix unit, which with so few rows are no
+faster. **Not done**, as it would change the text: keys and values of 8 bits. They would take half the memory of the
+conversation and, by an estimate, save another tenth of the time after 7400 tokens. On one text of 1200 tokens Gemma
+foresaw the words as well with them, within what chance gives, so [the exam](#the-exam) would have to say.
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
@@ -1203,6 +1224,37 @@ to show to the GPU; now they go from one product to the next.
 **Not on the GPU:** writing, which waits for the memory that both share; the experts, which come from the disk; and
 Q8_0, Q2_K and the other kinds, so the two Qwens gain from the slow cores only.
 
+### The mobile Gemma, whole rows at a time
+
+2026-12-28 (`badeb4d`, `9dfa214`). To read a prompt, five of every six products of the mobile Gemma are those of its
+FFNs, 78.6 million a token and layer. The GPU and the CPU shared each of an FFN's three matrices by weight rows, and
+waited for each other after each one; in between the CPU alone made gate's GELU, its product by up's and their rounding,
+over 10,240 floats a token.
+
+- **Rows of text, and not of weights.** From 80 tokens on, each takes its own tokens through all of the FFN: a few
+  weight rows of gate and up at a time, then the GELU, the product and the rounding to int8 while they are at hand, and
+  then down. There is one wait and not three, and what lies between the matrices is int8 and not floats. gate's output
+  takes 256 values at most, so the GPU's GELU is a table that the CPU makes, and the bits are the CPU's.
+- **Weights unpacked once.** The CPU's kernel took both halves of each byte apart again for every four tokens. From 24
+  tokens on it does so once for up to 128: 16 to 19 % faster with so many, and 1 to 7 % with 24. With fewer it was
+  slower, so they go on as before.
+
+With `--ram 2.9`, in turns, the Mac on battery; every text is the same, byte for byte:
+
+| The prompt | Before (`1f19149`), s | Whole rows | And unpacked once | | Peak, GB |
+|---|---|---|---|---|---|
+| 2431 tokens | 5.85 5.96 5.92 5.90 | 5.14 5.16 5.35 5.31 | 4.96 5.06 5.08 5.16 | 14 % less | 2.68 to 2.69 |
+| 7381 tokens | 20.0 | | 17.4 | 13 % less | 2.77 to 2.79 |
+| 16,011 tokens, `--ram 3.1` | 50.0 | | 44.8 | 11 % less | 2.91 to 2.93 |
+| seventeen of 222 to 488 | 0.64 to 1.25 | | 0.57 to 1.07 | 3 to 23 % less, 13 on average | the same |
+| four of 32 to 46 | 0.18 to 0.23 | | 0.17 to 0.21 | 6 to 9 % less | the same |
+
+That is 480 tokens a second for the long prompt. Both Qwens and the Q4_K_M, which have no such weights, read as before.
+
+**One tile** of 48 tokens takes the GPU 6.4 ms and two 8.9, so the time of one says little about several, and phoenix
+learns the GPU's speed from two on.
+
+**Left out**, with the same bits too: giving part of the CPU's products to the matrix unit, which was no faster.
 ### What it costs to follow a schema
 
 110 tokens of a recipe as JSON, asked for in words and then with a schema too, in turns:

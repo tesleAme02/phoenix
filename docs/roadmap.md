@@ -108,6 +108,10 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    aprovecha mejor la memoria rápida del procesador, lo que suma a cada capa una palabra reciente se guarda, y el
    tope de las puntuaciones solo se calcula para las que se usan. Los dos Gemma 4 escriben el mismo texto entre un 2
    y un 6 % más rápido, y un 8 % tras 7381 tokens ([medidas](benchmark.md#between-the-products)).
+   **Conversaciones largas (2026-12-28):** cuanto más larga, más tarda cada paso en repasar lo anterior, y ese trabajo
+   dejaba hilos parados. Repartido por posiciones, el Gemma móvil escribe el mismo texto un 6 % más rápido tras 7381
+   tokens y un 3 % tras 3300 ([medidas](benchmark.md#the-attention-of-a-few-tokens)). Guardar la conversación en 8 bits
+   ocuparía la mitad y daría quizá otro 10 %, pero cambia el texto: pide repetir el examen.
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es
@@ -116,6 +120,11 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    pesos Q4_K, Q6_K y BF16, que son los de Gemma 4, a la vez que el procesador hace los demás, y con los mismos
    bits. Gemma 4 lee el prompt largo 2,5 veces más rápido, en unos 8 s donde tardaba 20, lo mismo que llama.cpp
    con la gráfica, y sin más memoria ([medidas](benchmark.md#reading-it-with-every-core-and-the-gpu)).
+   **El Gemma móvil, un 14 % menos de tiempo (2026-12-28):** la gráfica y el procesador se reparten las filas de texto, y
+   cada uno lleva las suyas por las tres matrices de cada capa, en vez de esperarse en cada matriz; y el procesador
+   desempaqueta los pesos de 4 bits una vez para 128 filas, no cada cuatro. El prompt largo baja de 5,9 a 5,1 s, y los
+   de 200 a 500 tokens, un 13 % de media, con los mismos bits y la misma memoria
+   ([medidas](benchmark.md#the-mobile-gemma-whole-rows-at-a-time)).
    **Falta:** los pesos Q8_0, que son la parte densa de Qwen3.6, y los Q2_K de Qwen3-Coder; los expertos; y
    escribir, que en este equipo espera a la memoria y al disco.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
