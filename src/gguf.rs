@@ -619,6 +619,11 @@ pub(crate) fn config(arch: Arch, kv: &HashMap<String, Value>) -> Result<Config> 
     if c.rotary > c.head_dim || !c.rotary.is_multiple_of(2) {
         return Err(bad("GGUF: the rotation does not fit its heads"));
     }
+    // what the queries that share keys give is rounded by itself, in 32s
+    let odd = |hd: usize| !hd.is_multiple_of(4) || !(c.heads / c.kv_heads * hd).is_multiple_of(32);
+    if let Some(g) = c.gemma.as_ref().filter(|g| odd(head_dim) || odd(g.head_dim_local)) {
+        return Err(Error::Unsupported(format!("Gemma 4 with heads of {head_dim} and {} values", g.head_dim_local)));
+    }
     if let Some(d) = c.delta.as_ref().filter(|d| !(d.value_heads * d.value_dim).is_multiple_of(32)) {
         return Err(Error::Unsupported(format!("DeltaNet layers of {} x {}", d.value_heads, d.value_dim)));
     }

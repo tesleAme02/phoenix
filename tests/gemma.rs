@@ -91,7 +91,7 @@ fn gemma_few_rows_with_any_number_of_threads() {
             let (mut pos, mut sizes) = (0, (1..=8).cycle());
             while pos < ids.len() {
                 let part = &ids[pos..ids.len().min(pos + sizes.next().unwrap())];
-                let got = m.forward_each(part, pos, &mut || false).unwrap().unwrap();
+                let got = each(&mut m, part, pos);
                 assert!(got == want[pos * 512..][..got.len()], "{} tokens after {pos}, {threads} threads", part.len());
                 pos += part.len();
             }
@@ -126,9 +126,9 @@ fn gemma_blocks_of_rows_change_nothing() {
 fn gemma_pruned_shared_layers_same_logits() {
     let d = family("gemma4", "pruned");
     let last = go(&mut load(&d, 9), &PROMPT, 0);
-    let each = load(&d, 9).forward_each(&PROMPT, 0, &mut || false).unwrap().unwrap();
-    assert_eq!(each.len(), PROMPT.len() * 512);
-    assert_eq!(each[8 * 512..], last[..]);
+    let all = each(&mut load(&d, 9), &PROMPT, 0);
+    assert_eq!(all.len(), PROMPT.len() * 512);
+    assert_eq!(all[8 * 512..], last[..]);
 }
 
 /// With parts of 4, the local layers keep 4 + 4 + 256 positions: after 400 tokens, 136 to 399.

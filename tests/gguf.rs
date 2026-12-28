@@ -205,4 +205,12 @@ fn gemma4_config_from_header() {
     // a pattern that does not say every layer
     let d = imported("gemma4-pattern", 2560, gemma4_keys(41));
     assert!(message(Gguf::open(&d.0)).contains("sliding_window_pattern"));
+
+    // heads that share keys and give no whole 32s together: 4 of 20 values each
+    let mut keys = gemma4_keys(42);
+    for (_, v) in keys.iter_mut().filter(|(k, _)| k.ends_with("_length_swa") || k.ends_with("_count_swa")) {
+        *v = Val::U32(20);
+    }
+    let d = imported("gemma4-heads", 2560, keys);
+    assert!(message(Gguf::open(&d.0)).contains("heads"));
 }

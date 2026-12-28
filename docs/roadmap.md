@@ -100,6 +100,10 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    su `--ram` en 35. Ahora lee el vocabulario directamente en su sitio, en la mitad de tiempo y de memoria, y
    devuelve antes lo que libera. Los Qwen guardan más margen, y aun así escriben un 1 o un 2 % más rápido: mientras
    no leen, sus expertos usan la memoria de leer ([medidas](benchmark.md#what-loading-and-reading-leave)).
+   **Entre producto y producto (2026-12-27):** en cada paso los hilos se esperan un tercio menos de veces, la atención
+   aprovecha mejor la memoria rápida del procesador, lo que suma a cada capa una palabra reciente se guarda, y el
+   tope de las puntuaciones solo se calcula para las que se usan. Los dos Gemma 4 escriben el mismo texto entre un 2
+   y un 6 % más rápido, y un 8 % tras 7381 tokens ([medidas](benchmark.md#between-the-products)).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es

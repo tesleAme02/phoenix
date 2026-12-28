@@ -711,8 +711,8 @@ impl Model {
         self.compute(ids, pos, ids.len().max(1), ids.len(), stop)
     }
 
-    /// The scores after the `row`-th of the tokens that `forward_each` computed, each row in its turn.
-    /// `batch` is what it gave, the scores after the first `SCORED`: those after the next ones take its
+    /// The scores after the `row`-th of the tokens that `forward_each` computed, each row in its turn and
+    /// once. `batch` is what it gave, the scores after the first `SCORED`: those after the next ones take its
     /// place when the first of them is asked for.
     pub fn scores<'a>(&self, batch: &'a mut Vec<f32>, row: usize) -> &'a mut [f32] {
         let (c, output, i) = (&self.c, &self.output, row % SCORED);
@@ -722,7 +722,12 @@ impl Model {
             *batch = self.readers.install(|| logits(c, output, states));
             sys::clear_rooms();
         }
-        &mut batch[i * c.vocab..][..c.vocab]
+        let scores = &mut batch[i * c.vocab..][..c.vocab];
+        if i > 0 && c.gemma.is_some() {
+            // now, as those after a guess that was wrong are never asked for
+            self.pool.install(|| scores.par_chunks_mut(4096).for_each(|y| cap(c, y)));
+        }
+        scores
     }
 
     fn compute(
@@ -963,29 +968,34 @@ fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Ve
     (0..len).map(|t| &blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd]).collect()
 }
 
-/// The scores after each of these states of the last layer, or after the first `SCORED`.
+/// The scores after each of these states of the last layer, or after the first `SCORED`; those after the
+/// first one capped.
 fn logits(c: &Config, output: &Weight, states: &[f32]) -> Vec<f32> {
-    let (d, softcap) = (c.hidden, c.gemma.as_ref().map_or(0.0, |g| g.softcap));
+    let d = c.hidden;
     let x = &states[..states.len().min(SCORED * d)];
-    let cap = |s: &mut [f32]| s.iter_mut().for_each(|s| *s = (*s * (1.0 / softcap)).tanh() * softcap);
     let mut scores = match c.gemma.is_some() && output.kind.is_float() {
         true => float_products(output, x, d).to_vec(),
         false => {
             let mut a = Activations::default();
             a.set(x, d);
-            if a.rows() == 1 && softcap > 0.0 {
+            if a.rows() == 1 {
                 // one row, as in writing: each part of the scores capped as soon as it is made
                 let mut y = vec![0.0; output.rows];
-                output.matvec_then(&mut y, &a, |_, y| cap(y));
+                output.matvec_then(&mut y, &a, |_, y| cap(c, y));
                 return y;
             }
             output.mul(&a).to_vec()
         }
     };
-    if softcap > 0.0 {
-        scores.par_chunks_mut(4096).for_each(cap);
-    }
+    scores[..output.rows].par_chunks_mut(4096).for_each(|y| cap(c, y));
     scores
+}
+
+/// What Gemma does to its scores last.
+fn cap(c: &Config, scores: &mut [f32]) {
+    if let Some(cap) = c.gemma.as_ref().map(|g| g.softcap).filter(|&cap| cap > 0.0) {
+        scores.iter_mut().for_each(|s| *s = (*s * (1.0 / cap)).tanh() * cap);
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1258,11 +1268,12 @@ mod tests {
         }
     }
 
-    /// The same for gemma-4-E4B-it's mobile version, twenty prompts of 151 to 4729 tokens.
+    /// The same for gemma-4-E4B-it's mobile version, twenty prompts of 151 to 4729 tokens; and 5.5 MB that it keeps
+    /// since then of the last tokens (`gemma::Known`).
     #[test]
     fn scratch_holds_what_gemma_needed() {
         let c = gemma_e4b();
-        for (rows, needed) in [(1, 166_000_000), (1024, 266_000_000)] {
+        for (rows, needed) in [(1, 172_000_000), (1024, 272_000_000)] {
             assert_fits(&c, rows, needed, 80_000_000);
         }
         // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the

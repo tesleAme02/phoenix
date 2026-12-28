@@ -17,6 +17,7 @@ use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
@@ -25,6 +26,8 @@ use std::ops::Range;
 pub(crate) const BLOCK: usize = 288;
 /// Values that are not worth the other threads' time.
 const SMALL: usize = 1 << 14;
+/// The tokens whose own embeddings are kept: 54 % of those that it writes are among so many (`Known`).
+const KNOWN: usize = 128;
 
 struct Layer {
     norm: Vec<f32>,
@@ -67,6 +70,48 @@ pub(crate) struct Gemma {
     kept: Option<Kept>,
     /// Whether a weight is Q2_K or Q3_K, whose kernels take the activations rounded by 256 too.
     wide: bool,
+    known: Known,
+}
+
+/// The embeddings that the tokens asked for last have of their own for every layer, a row a token. Nothing
+/// else changes them.
+struct Known {
+    /// The token of each row, and when it was asked for.
+    tokens: Vec<(u32, u64)>,
+    rows: Vec<f32>,
+    asked: u64,
+}
+
+impl Known {
+    fn new(rows: usize, cols: usize) -> Known {
+        Known { tokens: vec![(u32::MAX, 0); rows], rows: vec![0.0; rows * cols], asked: 0 }
+    }
+
+    /// The rows of `ids`, no more than it holds: `make` gives those that it does not know, by their places
+    /// in `ids`, which take the room of the ones asked for longest ago.
+    fn rows(&mut self, ids: &[u32], make: impl FnOnce(&[usize]) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+        let cols = self.rows.len() / self.tokens.len();
+        let (mut out, mut new) = (vec![0.0; ids.len() * cols], Vec::new());
+        self.asked += 1;
+        for (i, (id, out)) in ids.iter().zip(out.chunks_exact_mut(cols)).enumerate() {
+            match self.tokens.iter().position(|t| t.0 == *id) {
+                Some(at) => {
+                    self.tokens[at].1 = self.asked;
+                    out.copy_from_slice(&self.rows[at * cols..][..cols]);
+                }
+                None => new.push(i),
+            }
+        }
+        if !new.is_empty() {
+            for (&i, made) in new.iter().zip(make(&new)?.chunks_exact(cols)) {
+                let oldest = (0..self.tokens.len()).min_by_key(|&at| self.tokens[at].1).expect("some rows");
+                self.tokens[oldest] = (ids[i], self.asked);
+                self.rows[oldest * cols..][..cols].copy_from_slice(made);
+                out[i * cols..][..cols].copy_from_slice(made);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// What the local layers that keep their keys held of the window before `at`, which an answer longer
@@ -75,6 +120,19 @@ pub(crate) struct Gemma {
 struct Kept {
     at: usize,
     layers: Vec<(Vec<f16>, Vec<f16>)>,
+}
+
+/// Where each different token of `ids` is first, and which of them each one of `ids` is.
+fn once(ids: &[u32]) -> (Vec<usize>, Vec<usize>) {
+    let (mut seen, mut places) = (HashMap::new(), Vec::new());
+    let mut which = Vec::with_capacity(ids.len());
+    for (s, id) in ids.iter().enumerate() {
+        which.push(*seen.entry(id).or_insert(places.len()));
+        if which[s] == places.len() {
+            places.push(s);
+        }
+    }
+    (places, which)
 }
 
 /// The positions a local layer keeps: its window and a part of the prompt, and some more to go back.
@@ -101,9 +159,9 @@ fn head(bufs: &[AlignedBuf], ring: usize, local: bool, kv: usize, part: Range<us
         .collect()
 }
 
-/// `0..n` in parts of about `some`, and of whole sixteens but for the last.
+/// `0..n` in parts of about `some`, and of whole 32s but for the last.
 fn in_parts(n: usize, some: usize) -> Vec<Range<usize>> {
-    let part = n.div_ceil(((n + some / 2) / some).max(1)).next_multiple_of(16);
+    let part = n.div_ceil(((n + some / 2) / some).max(1)).next_multiple_of(32);
     (0..n).step_by(part).map(|t| t..n.min(t + part)).collect()
 }
 
@@ -160,10 +218,9 @@ impl<'a> Input<'a> {
         });
         Input { x: Cow::Borrowed(x), rows: x.len() / cols, cols, a }
     }
-    /// The rows that the members wrote in `from` for the weights `ws`, once all of them have, in the room
-    /// of the rows before.
-    fn take(&mut self, m: &Member, from: &Shared, rows: usize, cols: usize, ws: &[(&Weight, usize)]) {
-        m.wait();
+    /// The rows that the members wrote in `from` for the weights `ws`, and all of them have, in the room of
+    /// the rows before.
+    fn take(&mut self, from: &Shared, rows: usize, cols: usize, ws: &[(&Weight, usize)]) {
         (self.rows, self.cols) = (rows, cols);
         let (floats, codes) = from.kinds(ws);
         let a = self.a.get_or_insert_default();
@@ -210,6 +267,7 @@ type NewKv = (Vec<f16>, Vec<f16>);
 fn products(m: &Member, input: &Input, ws: &[(&Weight, usize)], into: &Slots) {
     let n = input.rows;
     let parts: Vec<usize> = ws.iter().map(|(w, _)| w.rows.div_ceil(k::GRAIN)).collect();
+    let mut y = [0.0; k::FEW * k::GRAIN];
     m.share(parts.iter().sum(), |mut t| {
         let mut i = 0;
         while t >= parts[i] {
@@ -217,7 +275,6 @@ fn products(m: &Member, input: &Input, ws: &[(&Weight, usize)], into: &Slots) {
             i += 1;
         }
         let ((w, at), first) = (ws[i], t * k::GRAIN);
-        let mut y = [0.0; k::FEW * k::GRAIN];
         let y = &mut y[..n * k::GRAIN.min(w.rows - first)];
         input.part(w, first, y);
         into.put_rows(at + first, w.rows, y, n);
@@ -289,6 +346,7 @@ impl Gemma {
             low: 0,
             kept: None,
             wide,
+            known: Known::new(KNOWN, c.layers * p),
         })
     }
 
@@ -438,23 +496,38 @@ impl Gemma {
         // a row alone, as in writing, is less work than handing it to the other threads
         x.par_iter_mut().with_min_len(SMALL).for_each(|v| *v *= scale);
 
-        // each layer's own embedding of each row: the table's, and x's projected, a block at a time
-        let mut ple = vec![0.0; rows * all];
+        // what the tokens at these places have of their own for every layer, a block at a time: the
+        // table's rows, and x's projected. A token has the same wherever it is
         let (table, s) = ((p as f32).sqrt() / 2f32.sqrt(), 1.0 / (d as f32).sqrt());
-        let project = |x: &[f32]| {
-            let mut projected = Input::new(x, d, wide, &[&self.model_proj]).mul(&self.model_proj);
-            projected.par_chunks_exact_mut(p).with_min_len(SMALL / p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
-            projected
+        let own = |places: &[usize]| -> Result<Vec<f32>> {
+            let (mut ple, tokens) = (vec![0.0; places.len() * all], places.iter().map(|&s| ids[s]).collect::<Vec<_>>());
+            let project = |places: &[usize]| {
+                let mut some = Vec::with_capacity(places.len() * d);
+                places.iter().for_each(|&s| some.extend_from_slice(&x[s * d..][..d]));
+                let mut projected = Input::new(&some, d, wide, &[&self.model_proj]).mul(&self.model_proj);
+                projected.par_chunks_exact_mut(p).with_min_len(SMALL / p).for_each(|q| k::rms_norm(q, &self.proj_norm, c.eps / (s * s)));
+                projected
+            };
+            // the table's rows come from the disk while the first block is projected: a row alone, as
+            // in writing, waits for the disk otherwise
+            let first = || project(&places[..places.len().min(BLOCK)]);
+            let (read, first) = rayon::join(|| self.per_layer.rows(output, &tokens, &mut ple), first);
+            read?;
+            let mut first = Some(first);
+            for (ple, places) in ple.chunks_mut(BLOCK * all).zip(places.chunks(BLOCK)) {
+                let projected = first.take().unwrap_or_else(|| project(places));
+                ple.par_iter_mut().zip(&*projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
+            }
+            Ok(ple)
         };
-        // the table's rows come from the disk while the first block is projected: a row alone, as
-        // in writing, waits for the disk otherwise
-        let (read, first) = rayon::join(|| self.per_layer.rows(output, ids, &mut ple), || project(&x[..rows.min(BLOCK) * d]));
-        read?;
-        let mut first = Some(first);
-        for (ple, x) in ple.chunks_mut(BLOCK * all).zip(x.chunks(BLOCK * d)) {
-            let projected = first.take().unwrap_or_else(|| project(x));
-            ple.par_iter_mut().zip(&*projected).with_min_len(SMALL).for_each(|(e, q)| *e = q + *e * table);
-        }
+        // in writing, those of the tokens of late are kept; a text has most of its tokens several times
+        let (ple, which) = match rows <= k::FEW {
+            true => (self.known.rows(ids, own)?, Vec::new()),
+            false => {
+                let (places, which) = once(ids);
+                (own(&places)?, which)
+            }
+        };
 
         // the angles of each row's position, in the local layers and in the global ones
         let angles = |local: bool| -> Vec<Vec<(f32, f32)>> { (pos..pos + rows).map(|t| self.angles(c, local, t)).collect() };
@@ -564,7 +637,7 @@ impl Gemma {
                 let (mut e, at) = (Input::new(x, d, wide, &[&layer.inp_gate]).mul(&layer.inp_gate), first + b * BLOCK);
                 e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
                     k::gelu(e);
-                    e.iter_mut().zip(&ple[(at + s) * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
+                    e.iter_mut().zip(&ple[which[at + s] * all + l * p..][..p]).for_each(|(e, t)| *e *= t);
                 });
                 let y = Input::new(&e, p, wide, &[&layer.proj]).mul(&layer.proj);
                 add(x, &normed(&y, &layer.post_norm, c.eps));
@@ -595,13 +668,15 @@ impl Gemma {
         let widest = (0..c.layers).map(|l| c.head_dim_of(l)).max().unwrap_or(0);
         let inner_rows = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
         let longest = d.max(p).max(c.heads * widest);
-        // what the members write in parts and read whole: queries, keys and values; what attention
-        // gives; the products as wide as x, the layer's own embedding; and the rows that the weights
-        // multiply next, the FFN's inside apart, as some still read those before when others write it
+        // what the members write in parts and read whole: queries, keys and values; the products as wide
+        // as x; and the rows that the weights multiply next, those inside the FFN and the layer's own
+        // embedding apart, as some still read the ones before when others write them
         let qkv = Slots::new(rows * (c.heads + 2 * c.kv_heads) * widest);
-        let (att, wide_x, e) = (Slots::new(rows * c.heads * widest), Slots::new(rows * d), Slots::new(rows * p));
-        let (next, inner) = (Shared::new(rows * longest, wide), Shared::new(rows * inner_rows, wide));
-        let scores = Slots::new(rows * c.heads * (pos + rows));
+        let wide_x = Slots::new(rows * d);
+        let (next, inner) = (Shared::new(rows * longest, wide), Shared::new(rows * inner_rows.max(p), wide));
+        // of so few rows that the members share each one's attention
+        let some = rows.min((rayon::current_num_threads() - 1) / c.kv_heads);
+        let scores = Slots::new(some * c.heads * (pos + rows));
         // the layers that keep no keys are left out if no scores are asked for
         let layers = if outputs == 0 { g.own_kv } else { c.layers };
         let mut done = team(|m| {
@@ -611,8 +686,9 @@ impl Gemma {
             let mut new: Vec<Option<NewKv>> = vec![None; c.layers];
             // made once for the step and not for each layer: four threads making and dropping them
             // layer after layer left the allocator holding 100 MB more
-            let (mut q, mut h, mut input) = (vec![0.0; rows * c.heads * widest], vec![0.0; longest], Input::default());
-            let (mut turned, mut held) = (Vec::new(), Vec::new());
+            let (mut q, mut h) = (vec![0.0; rows * c.heads.next_multiple_of(4) * widest], vec![0.0; longest]);
+            let (mut input, mut held, mut mixed) = (Input::default(), Vec::new(), Vec::new());
+            let (mut gated, mut upped) = ([0.0; k::FEW * k::GRAIN], [0.0; k::FEW * k::GRAIN]);
             // the rows that go on are the last `n`: all but in the layers that keep no keys
             let mut n = rows;
             for (l, layer) in self.layers.iter().enumerate().take(layers) {
@@ -649,11 +725,9 @@ impl Gemma {
                     k::rms_norm(h, &layer.norm, c.eps);
                     next.put(&ws, s * d, h);
                 }
-                input.take(m, &next, n, d, &ws);
+                m.wait();
+                input.take(&next, n, d, &ws);
                 products(m, &input, &ws, &qkv);
-                let q = &mut q[..n * qn];
-                qkv.get(0, q);
-                heads(q, &layer.q_norm);
                 if let Some((_, wv)) = &layer.kv {
                     let (mut key, mut value) = (vec![0.0; n * kv], vec![0.0; n * kv]);
                     qkv.get(n * qn, &mut key);
@@ -673,67 +747,76 @@ impl Gemma {
                     new[l] = Some((half(&key), half(&value)));
                 }
 
-                // attention, every row's queries at once, so that the conversation goes past once: their
-                // scores, a part some keys; each one's weights; and their outputs, a part some values
                 let src = c.kv_source(l);
                 let (keys, values) = new[src].as_ref().expect("the keys of this layer or one before");
                 let sees = |s: usize| if local { (pos + s + 1).saturating_sub(g.window) } else { 0 }..pos + s + 1;
-                let (from, to) = (sees(skip).start, pos + rows);
-                let (len, per) = (to - from, c.heads / c.kv_heads);
-                let (many, fours) = (n * per, (n * per).next_multiple_of(4));
-                // `part` of the keys, or of the values, at the positions `t` after `from`
+                // `part` of the keys, or of the values, at the positions `t`
                 let view = |of_keys: bool, part: Range<usize>, t: Range<usize>| {
                     let (bufs, new) = if of_keys { (&self.layers[src].keys, keys) } else { (&self.layers[src].values, values) };
-                    let (lo, hi) = (from + t.start, from + t.end);
-                    let mut seen = head(bufs, ring, local, kv, part.clone(), lo.min(pos)..hi.min(pos));
-                    seen.extend((lo.max(pos)..hi.max(pos)).map(|t| &new[(t - pos) * kv..][part.clone()]));
+                    let mut seen = head(bufs, ring, local, kv, part.clone(), t.start.min(pos)..t.end.min(pos));
+                    seen.extend((t.start.max(pos)..t.end.max(pos)).map(|t| &new[(t - pos) * kv..][part.clone()]));
                     seen
                 };
-                // the queries that share keys together, in fours
-                turned.clear();
-                turned.resize(c.kv_heads * fours * hd, 0.0);
-                for (i, q) in q.chunks_exact(per * hd).enumerate() {
-                    turned[(i % c.kv_heads * fours + i / c.kv_heads * per) * hd..][..per * hd].copy_from_slice(q);
-                }
-                let parts = in_parts(len, 256);
-                m.share(c.kv_heads * parts.len(), |i| {
-                    let (h, t) = (i / parts.len(), parts[i % parts.len()].clone());
-                    let ks = view(true, h * hd..h * hd + hd, t.clone());
+                // attention: a part is a row's queries that share keys, with one member from their norm to the
+                // rounding of what they give. If there are fewer than members, the positions that each sees go
+                // in parts, and then the values' columns
+                let (per, parts, ws) = (c.heads / c.kv_heads, n * c.kv_heads, [(&layer.out, 0)]);
+                let fours = per.next_multiple_of(4);
+                // the scores of part `i` at the positions `t`, the queries filled up to whole fours
+                let score = |i: usize, t: Range<usize>, q: &mut [f32], held: &mut Vec<f32>| {
+                    let (h, s, q) = (i / n, i % n, &mut q[..fours * hd]);
+                    let (asked, rest) = q.split_at_mut(per * hd);
+                    qkv.get((s * c.kv_heads + h) * per * hd, asked);
+                    for q in asked.chunks_exact_mut(hd) {
+                        k::rms_norm(q, &layer.q_norm, c.eps);
+                        k::rope(q, &angles[s]);
+                    }
+                    rest.fill(0.0);
                     held.resize(fours * t.len(), 0.0);
-                    k::score4(&mut held, &turned[h * fours * hd..][..fours * hd], &ks, hd, 1.0);
-                    for (i, s) in held.chunks_exact(t.len()).enumerate().take(many) {
-                        scores.put((h * many + i) * len + t.start, s);
+                    k::score4(held, q, &view(true, h * hd..h * hd + hd, t), hd, 1.0);
+                };
+                // what its scores, which `held` has, give of the columns `r`
+                let give = |i: usize, r: Range<usize>, held: &mut [f32], mixed: &mut Vec<f32>| {
+                    let (h, s, some) = (i / n, i % n, r.len());
+                    let see = sees(skip + s);
+                    held.chunks_exact_mut(see.len()).for_each(k::softmax);
+                    mixed.resize(fours * some, 0.0);
+                    k::mix4(mixed, held, &view(false, h * hd + r.start..h * hd + r.end, see), some);
+                    let at = (s * c.kv_heads + h) * per * hd + r.start;
+                    match some == hd {
+                        true => next.put(&ws, at, &mixed[..per * hd]),
+                        false => mixed.chunks_exact(some).take(per).enumerate().for_each(|(i, o)| next.put(&ws, at + i * hd, o)),
                     }
-                });
-                m.share(c.heads * n, |i| {
-                    let see = sees(skip + i % many / per);
-                    let see = see.start - from..see.end - from;
-                    held.clear();
-                    held.resize(len, 0.0);
-                    scores.get(i * len + see.start, &mut held[see.clone()]);
-                    k::softmax(&mut held[see]);
-                    scores.put(i * len, &held);
-                });
-                let parts = in_parts(hd, 128);
-                m.share(c.kv_heads * parts.len(), |i| {
-                    let (h, r) = (i / parts.len(), parts[i % parts.len()].clone());
-                    let vs = view(false, h * hd + r.start..h * hd + r.end, 0..len);
-                    held.clear();
-                    held.resize(fours * len, 0.0);
-                    scores.get(h * many * len, &mut held[..many * len]);
-                    let mut out = vec![0.0; fours * r.len()];
-                    k::mix4(&mut out, &held, &vs, r.len());
-                    for (i, o) in out.chunks_exact(r.len()).enumerate().take(many) {
-                        att.put(((i / per * c.kv_heads + h) * per + i % per) * hd + r.start, o);
-                    }
-                });
-                let ws = [(&layer.out, 0)];
-                for s in mine() {
-                    let h = &mut h[..qn];
-                    att.get(s * qn, h);
-                    next.put(&ws, s * qn, h);
+                };
+                if parts >= m.members() {
+                    m.share(parts, |i| {
+                        score(i, sees(skip + i % n), &mut q, &mut held);
+                        give(i, 0..hd, &mut held, &mut mixed);
+                    });
+                } else {
+                    let longest = sees(rows - 1).len();
+                    let (some, columns) = (in_parts(longest, 256).len(), in_parts(hd, 128));
+                    m.share(parts * some, |t| {
+                        let (i, t, see) = (t / some, t % some, sees(skip + t / some % n));
+                        if let Some(t) = in_parts(see.len(), 256).get(t) {
+                            score(i, see.start + t.start..see.start + t.end, &mut q, &mut held);
+                            for (q, s) in held.chunks_exact(t.len()).take(per).enumerate() {
+                                scores.put((i * per + q) * longest + t.start, s);
+                            }
+                        }
+                    });
+                    m.share(parts * columns.len(), |t| {
+                        let (i, r) = (t / columns.len(), columns[t % columns.len()].clone());
+                        let len = sees(skip + i % n).len();
+                        held.clear();
+                        held.resize(fours * len, 0.0);
+                        for (q, s) in held.chunks_exact_mut(len).take(per).enumerate() {
+                            scores.get((i * per + q) * longest, s);
+                        }
+                        give(i, r, &mut held, &mut mixed);
+                    });
                 }
-                input.take(m, &next, n, qn, &ws);
+                input.take(&next, n, qn, &ws);
                 products(m, &input, &ws, &wide_x);
 
                 // the FFN: each part of gate's outputs, of up's, their product and its rounding at once
@@ -745,20 +828,21 @@ impl Gemma {
                     k::rms_norm(h, &layer.ffn_norm, c.eps);
                     next.put(&ws, s * d, h);
                 }
-                input.take(m, &next, n, d, &ws);
+                m.wait();
+                input.take(&next, n, d, &ws);
                 m.share(wr.div_ceil(k::GRAIN), |t| {
                     let first = t * k::GRAIN;
                     let part = k::GRAIN.min(wr - first);
-                    let (mut g, mut u) = ([0.0; k::FEW * k::GRAIN], [0.0; k::FEW * k::GRAIN]);
-                    input.part(&layer.gate, first, &mut g[..n * part]);
-                    input.part(&layer.up, first, &mut u[..n * part]);
-                    k::gelu_mul(&mut g[..n * part], &u[..n * part]);
+                    let (g, u) = (&mut gated[..n * part], &mut upped[..n * part]);
+                    input.part(&layer.gate, first, g);
+                    input.part(&layer.up, first, u);
+                    k::gelu_mul(g, u);
                     for s in 0..n {
                         let row: [f32; k::GRAIN] = std::array::from_fn(|i| g[i * n + s]);
                         inner.put(&down, s * wr + first, &row[..part]);
                     }
                 });
-                input.take(m, &inner, n, wr, &down);
+                input.take(&inner, n, wr, &down);
                 products(m, &input, &down, &wide_x);
 
                 // the layer's own embedding
@@ -768,16 +852,21 @@ impl Gemma {
                     add(x, &mut h[..d], s, &layer.post_ffw);
                     next.put(&ws, s * d, x);
                 }
-                input.take(m, &next, n, d, &ws);
-                products(m, &input, &ws, &e);
-                for s in mine() {
-                    let t = &mut h[..p];
-                    e.get(s * p, t);
-                    k::gelu(t);
-                    t.iter_mut().zip(&ple[(skip + s) * all + l * p..]).for_each(|(t, w)| *t *= w);
-                    next.put(&proj, s * p, t);
-                }
-                input.take(m, &next, n, p, &proj);
+                m.wait();
+                input.take(&next, n, d, &ws);
+                m.share(p.div_ceil(k::GRAIN), |t| {
+                    let first = t * k::GRAIN;
+                    let part = k::GRAIN.min(p - first);
+                    let g = &mut gated[..n * part];
+                    input.part(&layer.inp_gate, first, g);
+                    for s in 0..n {
+                        let mut row: [f32; k::GRAIN] = std::array::from_fn(|i| if i < part { g[i * n + s] } else { 0.0 });
+                        k::gelu(&mut row);
+                        row.iter_mut().zip(&ple[(skip + s) * all + l * p + first..][..part]).for_each(|(t, w)| *t *= w);
+                        inner.put(&proj, s * p + first, &row[..part]);
+                    }
+                });
+                input.take(&inner, n, p, &proj);
                 products(m, &input, &proj, &wide_x);
                 for s in mine() {
                     let x = &mut x[s * d..][..d];
@@ -811,6 +900,39 @@ impl Gemma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_token_once() {
+        assert_eq!(once(&[7, 3, 7, 7, 9, 3]), (vec![0, 1, 4], vec![0, 1, 0, 0, 2, 1]));
+        assert_eq!(once(&[]), (vec![], vec![]));
+    }
+
+    /// The rows of the tokens asked for last are not made again, and each token gets its own.
+    #[test]
+    fn the_last_tokens_are_known() {
+        let mut known = Known::new(3, 2);
+        let mut made = |ids: &[u32]| {
+            let mut made = Vec::new();
+            let row = |id: u32| [id as f32, 0.5 - id as f32];
+            let rows = known.rows(ids, |new| {
+                made.extend(new.iter().map(|&s| ids[s]));
+                Ok(made.iter().flat_map(|&id| row(id)).collect())
+            });
+            assert_eq!(rows.unwrap(), ids.iter().flat_map(|&id| row(id)).collect::<Vec<_>>());
+            made
+        };
+        assert_eq!(made(&[7, 0]), [7, 0]);
+        assert_eq!(made(&[0, 5, 7]), [5]);
+        // 0 and 7 were asked for before 9 took the place of 5
+        assert!(made(&[7, 0]).is_empty());
+        assert_eq!(made(&[9]), [9]);
+        assert!(made(&[0, 7, 9]).is_empty());
+        assert_eq!(made(&[5, 5, 9]), [5, 5]);
+        assert!(made(&[9, 5]).is_empty());
+        // what could not be made is not known
+        assert!(known.rows(&[1], |_| Err(Error::Format("no disk".into()))).is_err());
+        assert_eq!(known.rows(&[1], |_| Ok(vec![1.0, 2.0])).unwrap(), [1.0, 2.0]);
+    }
 
     /// The rows that the members write in parts give the products of the same rows made whole: for
     /// weights of floats, of int8, of both kinds at once, and for those that take the rounding by 256;
@@ -846,7 +968,7 @@ mod tests {
                             let ws: Vec<(&Weight, usize)> = ws.iter().map(|w| (w, 0)).collect();
                             let part = 32.min(*cols);
                             m.share(n * cols / part, |t| shared.put(&ws, t * part, &x[t * part..][..part]));
-                            input.take(m, &shared, n, *cols, &ws);
+                            input.take(&shared, n, *cols, &ws);
                             let whole = Input::new(&x, *cols, wide, &ws.iter().map(|w| w.0).collect::<Vec<_>>());
                             for (w, _) in &ws {
                                 let (mut got, mut want) = (vec![1.0; 32 * n], vec![0.0; 32 * n]);

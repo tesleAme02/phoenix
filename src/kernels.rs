@@ -2859,13 +2859,13 @@ mod neon {
         // SAFETY: t < len, 4 * g + h < 4 * groups and j + 4 * W <= d, so every access is inside the
         // slices checked above, each value's included.
         unsafe {
-            let mut j = 0;
-            while j < d {
-                // 16 values of each output at a time stay in registers over 256 keys, and those
-                // keys' values in the first-level cache for every four queries
-                let w = ((d - j) / 4).min(4);
-                for t in (0..len).step_by(256) {
-                    let keys = t..(t + 256).min(len);
+            // 32 keys at a time, whose values the first-level cache holds until all are done: 16 values of
+            // every output after another, which stay in registers over those keys
+            for t in (0..len).step_by(32) {
+                let keys = t..(t + 32).min(len);
+                let mut j = 0;
+                while j < d {
+                    let w = ((d - j) / 4).min(4);
                     for g in 0..groups {
                         let (o, s) = (&mut out[4 * g * d..][..4 * d], &scores[4 * g * len..][..4 * len]);
                         match w {
@@ -2875,8 +2875,8 @@ mod neon {
                             _ => values::<4>(o, s, v, d, j, keys.clone()),
                         }
                     }
+                    j += 4 * w;
                 }
-                j += 4 * w;
             }
         }
     }

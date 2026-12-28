@@ -827,6 +827,47 @@ these weights go through the reference's steps, to the same bits and slowly.
 
 The file measured has the SHA-256 `391946da2e0bec22288e9fe50a4d31d2401c9570ba3baaf0ba43d644dadeb1d4`.
 
+### Between the products
+
+2026-12-27, for both Gemmas. What a step does besides multiplying by its weights took 8 of its 43 ms with one token in
+the mobile version, and 19 of 56 with four. Four changes, to the same bits:
+
+- **Fewer waits.** The threads wait for one another ten times a layer, where they waited fifteen: a part of the
+  attention is now the scores of a row's queries that share keys and then what they give, and a part of a layer's own
+  embedding goes as far as its rounding. 1 % less.
+- **Values that stay in the cache.** Attention adds the values of 32 positions at a time to all the columns, and not
+  those of 256 to 16 columns. After 3000 tokens the layers without their products took 5.8 ms with one token and 15.6
+  with four, and now 5.4 and 13.6. The other families write with it too.
+- **Words known already.** For each token every layer adds something of its own: a row of a table on the disk, and a
+  product with 55 MB of BF16. A token has the same wherever it is, so that of the last 128 different ones is kept, in
+  5.5 MB: of the tokens of 173 answers, 54 of 100 were among them. And a prompt has it made once for each different
+  token.
+- **Scores that nobody asks for.** Gemma's cap on its 262,144 scores, a tanh each, is for the tokens that are picked
+  from them, and not for those after a guess that was wrong.
+
+The eight requests, 200 tokens after each, with the drafter, in turns, `bb28b1e` and now:
+
+| Request | Q4_K_M, tok/s | Now | | Mobile, tok/s | Now | |
+|---|---|---|---|---|---|---|
+| JSON: eight capitals | 41.8 | 43.2 | +3 % | 54.7 | 57.0 | +4 % |
+| a change in a file | 37.4 | 38.4 | +3 % | 46.2 | 47.5 | +3 % |
+| a web page | 42.7 | 43.8 | +3 % | 40.8 | 43.1 | +6 % |
+| a Rust function and its tests | 34.4 | 35.3 | +3 % | 40.5 | 41.9 | +4 % |
+| a Python class and its tests | 38.3 | 39.8 | +4 % | 40.4 | 41.8 | +4 % |
+| a summary, in Spanish | 30.2 | 30.9 | +2 % | 34.4 | 35.1 | +2 % |
+| advice, in Spanish | 29.4 | 30.0 | +2 % | 32.5 | 33.3 | +3 % |
+| an explanation | 27.1 | 27.7 | +2 % | 32.0 | 33.0 | +3 % |
+
+The first ones 2.7 % faster on average, and the mobile version's 3.5 %. The longer the conversation, the more: after
+7381 tokens the mobile version wrote 200 at 23.6 and 23.0 tokens a second, and now at 25.3 and 25.2. The long prompt is
+read in 7.75 s where it took 7.90, and in 5.9 with the mobile version, where it took 6.0; and the peak is 30 MB lower.
+With both Qwens the same text at the same speed.
+
+**Left out**, with the same bits too: parts of a product that get finer towards its end, 0.3 % less; asking for the next
+values ahead of time, no less; and leaving out of a product the inner values of the FFN that are rounded to zero. In the
+mobile version they are 42 % of them with one token, but only 15 % are zero in all the rows of four, and their weights
+would have to lie by columns.
+
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:

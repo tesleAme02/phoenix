@@ -88,7 +88,8 @@ fn gemma4_the_same_as_llama_cpp() {
     let want = std::fs::read(file("gemma4.logits")).unwrap();
     let want: Vec<f32> = want.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     let mut m = load(&imported("gemma4", "llama"), 1024);
-    let got = m.forward_each(&PROMPT, 0, &mut || false).unwrap().unwrap();
+    let mut scores = m.forward_each(&PROMPT, 0, &mut || false).unwrap().unwrap();
+    let got: Vec<f32> = (0..PROMPT.len()).flat_map(|row| m.scores(&mut scores, row).to_vec()).collect();
     assert_eq!(got.len(), want.len());
     for (i, (got, want)) in got.chunks(512).zip(want.chunks(512)).enumerate() {
         let most = got.iter().fold(f32::MIN, |m, &v| m.max(v));

@@ -75,6 +75,10 @@ impl Member<'_> {
         self.wait();
     }
 
+    pub(crate) fn members(&self) -> usize {
+        self.team.members
+    }
+
     /// Those of `0..n` that are this member's, always the same: s is of member s % members.
     pub(crate) fn mine(&self, n: usize) -> impl Iterator<Item = usize> + use<> {
         (self.index..n).step_by(self.team.members)

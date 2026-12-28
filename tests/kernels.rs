@@ -329,8 +329,8 @@ fn silu_is_close() {
 #[test]
 fn attention_matches_the_definition() {
     for d in [32, 20] {
-        // past 256 keys, the values are summed in parts
-        for len in [1, 4, 5, 11, 300, 600] {
+        // past 32 keys, the values are summed in parts
+        for len in [1, 4, 5, 11, 32, 33, 300, 600] {
             // keys and values of two heads, a position after another, as the conversation keeps them
             let halves = |x: Vec<f32>| x.into_iter().map(f16::from_f32).collect::<Vec<_>>();
             let (q, k, v) = (noise(8 * d, 1), halves(noise(2 * len * d, 2)), halves(noise(2 * len * d, 3)));
