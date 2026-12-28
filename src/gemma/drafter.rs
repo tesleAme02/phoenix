@@ -3,7 +3,7 @@
 //! and starts from the state that gave the last token. Gemma checks its guesses together, in one pass
 //! over the weights, so what it writes does not change; only how soon.
 
-use super::{Gemma, Input, head, products};
+use super::{Attention, Gemma, Input, head, products};
 use crate::Result;
 use crate::gguf::{Config, Gguf, Kind};
 use crate::kernels as k;
@@ -194,9 +194,11 @@ impl Drafter {
         let (scale, group) = ((c.hidden as f32).sqrt(), self.tokens.len() / self.groups.rows);
         let widest = self.layers.iter().map(|l| (2 * l.gate.rows).max(l.q.rows)).max().unwrap_or(0);
         let widest = widest.max(self.post.rows + self.groups.rows).max(GROUPS * group);
+        let heads = self.layers.iter().map(|l| l.q.rows / l.q_norm.len()).max().unwrap_or(0);
         let slots = [Slots::new(widest), Slots::new(widest)];
+        let attention = Attention::new(1, heads, pos);
         let mut done = team(|m| {
-            let t = Turns { m, slots: &slots, turn: Cell::new(0) };
+            let t = Turns { m, slots: &slots, turn: Cell::new(0), attention: &attention };
             let (mut h, mut last, mut sure, mut ids) = (h.to_vec(), last, 1.0, Vec::new());
             // of its guesses, those that it is sure of; and of the copy's, those to compare
             let (mut enough, same) = (self.sure.len().min(most), SAME.min(copy.len()));
@@ -258,6 +260,7 @@ struct Turns<'a> {
     m: &'a Member<'a>,
     slots: &'a [Slots; 2],
     turn: Cell<usize>,
+    attention: &'a Attention,
 }
 
 impl Turns<'_> {
@@ -298,12 +301,10 @@ impl Layer {
         let (kv, share) = (c.kv_heads * hd, q.len() / c.kv_heads);
         let from = if local { (pos + 1).saturating_sub(shape.window) } else { 0 };
         let a = t.whole(q.len(), |into| {
-            t.m.share(c.kv_heads, |i| {
-                let [ks, vs] = [&src.keys, &src.values].map(|b| head(b, g.ring, local, kv, i * hd..(i + 1) * hd, from..pos));
-                let mut out = vec![0.0; share];
-                out.chunks_mut(4 * hd).zip(q[i * share..][..share].chunks(4 * hd)).for_each(|(o, q)| k::attend(o, q, &ks, &vs, hd, 1.0));
-                into.put(i * share, &out);
-            })
+            let ask = |h: usize, to: &mut [f32]| to.copy_from_slice(&q[h * share..][..share]);
+            let view = |of_keys: bool, part, t| head(if of_keys { &src.keys } else { &src.values }, g.ring, local, kv, part, t);
+            let shape = [c.kv_heads, share / hd, hd];
+            t.attention.run(t.m, shape, std::slice::from_ref(&(from..pos)), &mut Vec::new(), ask, view, |at, y| into.put(at, y));
         });
         add(x, &normed(&t.mul(&a, &[&self.out]), &self.post_attention, EPS));
 

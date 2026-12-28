@@ -4,7 +4,9 @@
 //! only the rows whose scores are asked for. Each token has an embedding of its own for every
 //! layer, which the layer's output takes in, and the scores are capped.
 
+mod attention;
 mod drafter;
+use attention::Attention;
 pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
 
 use crate::gguf::{Config, Kind};
@@ -157,12 +159,6 @@ fn head(bufs: &[AlignedBuf], ring: usize, local: bool, kv: usize, part: Range<us
             &bufs[b].halves()[at..][part.clone()]
         })
         .collect()
-}
-
-/// `0..n` in parts of about `some`, and of whole 32s but for the last.
-fn in_parts(n: usize, some: usize) -> Vec<Range<usize>> {
-    let part = n.div_ceil(((n + some / 2) / some).max(1)).next_multiple_of(32);
-    (0..n).step_by(part).map(|t| t..n.min(t + part)).collect()
 }
 
 /// Rows of `cols` floats, and the same rows as int8 for the weights that are not of floats.
@@ -674,9 +670,7 @@ impl Gemma {
         let qkv = Slots::new(rows * (c.heads + 2 * c.kv_heads) * widest);
         let wide_x = Slots::new(rows * d);
         let (next, inner) = (Shared::new(rows * longest, wide), Shared::new(rows * inner_rows.max(p), wide));
-        // of so few rows that the members share each one's attention
-        let some = rows.min((rayon::current_num_threads() - 1) / c.kv_heads);
-        let scores = Slots::new(some * c.heads * (pos + rows));
+        let attention = Attention::new(rows, c.heads, pos + rows);
         // the layers that keep no keys are left out if no scores are asked for
         let layers = if outputs == 0 { g.own_kv } else { c.layers };
         let mut done = team(|m| {
@@ -684,10 +678,8 @@ impl Gemma {
             // its norms, its sums and its rounding, are one member's
             let mut x = x.clone();
             let mut new: Vec<Option<NewKv>> = vec![None; c.layers];
-            // made once for the step and not for each layer: four threads making and dropping them
-            // layer after layer left the allocator holding 100 MB more
-            let (mut q, mut h) = (vec![0.0; rows * c.heads.next_multiple_of(4) * widest], vec![0.0; longest]);
-            let (mut input, mut held, mut mixed) = (Input::default(), Vec::new(), Vec::new());
+            // made once for the step and not for each layer: see `Attention`
+            let (mut input, mut h, mut room) = (Input::default(), vec![0.0; longest], Vec::new());
             let (mut gated, mut upped) = ([0.0; k::FEW * k::GRAIN], [0.0; k::FEW * k::GRAIN]);
             // the rows that go on are the last `n`: all but in the layers that keep no keys
             let mut n = rows;
@@ -749,7 +741,8 @@ impl Gemma {
 
                 let src = c.kv_source(l);
                 let (keys, values) = new[src].as_ref().expect("the keys of this layer or one before");
-                let sees = |s: usize| if local { (pos + s + 1).saturating_sub(g.window) } else { 0 }..pos + s + 1;
+                let from = |end: usize| if local { end.saturating_sub(g.window) } else { 0 };
+                let sees: Vec<_> = (pos + skip + 1..=pos + rows).map(|end| from(end)..end).collect();
                 // `part` of the keys, or of the values, at the positions `t`
                 let view = |of_keys: bool, part: Range<usize>, t: Range<usize>| {
                     let (bufs, new) = if of_keys { (&self.layers[src].keys, keys) } else { (&self.layers[src].values, values) };
@@ -757,65 +750,15 @@ impl Gemma {
                     seen.extend((t.start.max(pos)..t.end.max(pos)).map(|t| &new[(t - pos) * kv..][part.clone()]));
                     seen
                 };
-                // attention: a part is a row's queries that share keys, with one member from their norm to the
-                // rounding of what they give. If there are fewer than members, the positions that each sees go
-                // in parts, and then the values' columns
-                let (per, parts, ws) = (c.heads / c.kv_heads, n * c.kv_heads, [(&layer.out, 0)]);
-                let fours = per.next_multiple_of(4);
-                // the scores of part `i` at the positions `t`, the queries filled up to whole fours
-                let score = |i: usize, t: Range<usize>, q: &mut [f32], held: &mut Vec<f32>| {
-                    let (h, s, q) = (i / n, i % n, &mut q[..fours * hd]);
-                    let (asked, rest) = q.split_at_mut(per * hd);
-                    qkv.get((s * c.kv_heads + h) * per * hd, asked);
-                    for q in asked.chunks_exact_mut(hd) {
+                let (per, ws) = (c.heads / c.kv_heads, [(&layer.out, 0)]);
+                let ask = |i: usize, q: &mut [f32]| {
+                    qkv.get(i * per * hd, q);
+                    for q in q.chunks_exact_mut(hd) {
                         k::rms_norm(q, &layer.q_norm, c.eps);
-                        k::rope(q, &angles[s]);
-                    }
-                    rest.fill(0.0);
-                    held.resize(fours * t.len(), 0.0);
-                    k::score4(held, q, &view(true, h * hd..h * hd + hd, t), hd, 1.0);
-                };
-                // what its scores, which `held` has, give of the columns `r`
-                let give = |i: usize, r: Range<usize>, held: &mut [f32], mixed: &mut Vec<f32>| {
-                    let (h, s, some) = (i / n, i % n, r.len());
-                    let see = sees(skip + s);
-                    held.chunks_exact_mut(see.len()).for_each(k::softmax);
-                    mixed.resize(fours * some, 0.0);
-                    k::mix4(mixed, held, &view(false, h * hd + r.start..h * hd + r.end, see), some);
-                    let at = (s * c.kv_heads + h) * per * hd + r.start;
-                    match some == hd {
-                        true => next.put(&ws, at, &mixed[..per * hd]),
-                        false => mixed.chunks_exact(some).take(per).enumerate().for_each(|(i, o)| next.put(&ws, at + i * hd, o)),
+                        k::rope(q, &angles[i / c.kv_heads]);
                     }
                 };
-                if parts >= m.members() {
-                    m.share(parts, |i| {
-                        score(i, sees(skip + i % n), &mut q, &mut held);
-                        give(i, 0..hd, &mut held, &mut mixed);
-                    });
-                } else {
-                    let longest = sees(rows - 1).len();
-                    let (some, columns) = (in_parts(longest, 256).len(), in_parts(hd, 128));
-                    m.share(parts * some, |t| {
-                        let (i, t, see) = (t / some, t % some, sees(skip + t / some % n));
-                        if let Some(t) = in_parts(see.len(), 256).get(t) {
-                            score(i, see.start + t.start..see.start + t.end, &mut q, &mut held);
-                            for (q, s) in held.chunks_exact(t.len()).take(per).enumerate() {
-                                scores.put((i * per + q) * longest + t.start, s);
-                            }
-                        }
-                    });
-                    m.share(parts * columns.len(), |t| {
-                        let (i, r) = (t / columns.len(), columns[t % columns.len()].clone());
-                        let len = sees(skip + i % n).len();
-                        held.clear();
-                        held.resize(fours * len, 0.0);
-                        for (q, s) in held.chunks_exact_mut(len).take(per).enumerate() {
-                            scores.get((i * per + q) * longest, s);
-                        }
-                        give(i, r, &mut held, &mut mixed);
-                    });
-                }
+                attention.run(m, [c.kv_heads, per, hd], &sees, &mut room, ask, view, |at, y| next.put(&ws, at, y));
                 input.take(&next, n, qn, &ws);
                 products(m, &input, &ws, &wide_x);
 
