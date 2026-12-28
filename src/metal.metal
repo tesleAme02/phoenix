@@ -137,7 +137,36 @@ template [[host_name("q4k")]] [[kernel]] Product product<Q4K>;
 template [[host_name("q6k")]] [[kernel]] Product product<Q6K>;
 
 // W4a8, which `eight_whole` lays out: the sum over a whole row is an exact integer up to 2^24, so the
-// matrix unit adds all of it, and the CPU's steps come after.
+// matrix unit adds all of it, and the CPU's steps come after. sums[WR i + j], of the activation rows from
+// 8 i on, a thread's part of them at `a`, with the eight weight rows at w[j].
+constant ushort WR = 4;
+
+static void add_whole(thread simdgroup_float8x8 *sums, thread device const uchar *const *w, device const char *a, ushort row,
+                      ushort col) {
+    UNROLL for (ushort i = 0; i < NS * WR; i++) sums[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint n = 0; n < COLS / 32; n++, a += 32) {
+        UNROLL for (ushort e = 0; e < 4; e++) {
+            const ushort v = 8 * e + row;
+            simdgroup_half8x8 x[NS], f[WR];
+            UNROLL for (ushort i = 0; i < NS; i++)
+                *(thread half2 *)&x[i] = half2(*(device const char2 *)(a + i * 8 * COLS + 8 * e));
+            UNROLL for (ushort j = 0; j < WR; j++) {
+                // up to the top of an int, and down with its sign
+                const int2 c = *(device const int2 *)(w[j] + 64 + 128 * n + 32 * ((v >> 2) & 3) + 4 * col);
+                *(thread half2 *)&f[j] = half2((c << (28 - 8 * (v & 3) - 4 * (v >> 4))) >> 28);
+            }
+            UNROLL for (ushort i = 0; i < NS * WR; i++)
+                simdgroup_multiply_accumulate(sums[i], x[i / WR], f[i % WR], sums[i]);
+        }
+    }
+}
+
+// The outputs that a thread's part of a sum gives, before their scale, which is number 9 of the head at `w`.
+static float2 rounded(device const uchar *w, ushort col, thread const simdgroup_float8x8 &sum) {
+    return clamp(rint(*(thread const float2 *)&sum * *(device const float2 *)(w + 4 * col)), -128, 127);
+}
+static float scale_of(device const uchar *w) { return ((device const float *)w)[9]; }
+
 [[kernel]] void w4a8(device const uchar *w [[buffer(0)]],
                      device const char *codes [[buffer(1)]],
                      device float *y [[buffer(4)]],
@@ -145,33 +174,38 @@ template [[host_name("q6k")]] [[kernel]] Product product<Q6K>;
                      uint3 group [[threadgroup_position_in_grid]],
                      ushort lane [[thread_index_in_simdgroup]]) {
     const ushort row = ((lane >> 1) & 3) + 4 * (lane >> 4), col = 2 * (lane & 1) + 4 * ((lane >> 3) & 1);
-    const uint r0 = group.y * 8 * NR, s0 = group.z * 8 * NS + row, eight = 64 + 4 * COLS;
-    device const uchar *head = w + group.y * NR * eight, *b = head + 64;
-    device const char *a = codes + s0 * COLS + col;
-    simdgroup_float8x8 sums[NS * NR];
-    UNROLL for (ushort i = 0; i < NS * NR; i++) sums[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
-    for (uint n = 0; n < COLS / 32; n++, a += 32, b += 128) {
-        UNROLL for (ushort e = 0; e < 4; e++) {
-            const ushort v = 8 * e + row;
-            simdgroup_half8x8 x[NS], f[NR];
-            UNROLL for (ushort i = 0; i < NS; i++)
-                *(thread half2 *)&x[i] = half2(*(device const char2 *)(a + i * 8 * COLS + 8 * e));
-            UNROLL for (ushort j = 0; j < NR; j++) {
-                // up to the top of an int, and down with its sign
-                const int2 c = *(device const int2 *)(b + j * eight + 32 * ((v >> 2) & 3) + 4 * col);
-                *(thread half2 *)&f[j] = half2((c << (28 - 8 * (v & 3) - 4 * (v >> 4))) >> 28);
-            }
-            UNROLL for (ushort i = 0; i < NS * NR; i++)
-                simdgroup_multiply_accumulate(sums[i], x[i / NR], f[i % NR], sums[i]);
-        }
-    }
-    UNROLL for (ushort j = 0; j < NR; j++) {
-        device const float *h = (device const float *)(head + j * eight);
-        const float2 m = *(device const float2 *)(h + col);
-        const float output = h[9];
-        UNROLL for (ushort i = 0; i < NS; i++) {
-            const float2 sum = *(thread float2 *)&sums[NR * i + j];
-            *(device packed_float2 *)(y + (s0 + 8 * i) * of + r0 + 8 * j + col) = clamp(rint(sum * m), -128, 127) * output;
+    const uint r0 = group.y * 8 * WR, s0 = group.z * 8 * NS + row, eight = 64 + 4 * COLS;
+    device const uchar *b[WR];
+    UNROLL for (ushort j = 0; j < WR; j++) b[j] = w + (group.y * WR + j) * eight;
+    simdgroup_float8x8 sums[NS * WR];
+    add_whole(sums, b, codes + s0 * COLS + col, row, col);
+    UNROLL for (ushort i = 0; i < NS * WR; i++)
+        *(device packed_float2 *)(y + (s0 + 8 * (i / WR)) * of + r0 + 8 * (i % WR) + col) =
+            rounded(b[i % WR], col, sums[i]) * scale_of(b[i % WR]);
+}
+
+// `kernels::gated` up to the codes that the last weights take, for 16 rows of gate and of up. Gate's
+// outputs are one of 256, so their gelu comes in a table that the CPU made.
+[[kernel]] void gated(device const uchar *gate [[buffer(0)]],
+                      device const char *codes [[buffer(1)]],
+                      device const uchar *up [[buffer(2)]],
+                      constant float *gelu [[buffer(3)]],
+                      device char *inner [[buffer(4)]],
+                      constant uint &of [[buffer(5)]],
+                      constant float &scale [[buffer(6)]],
+                      uint3 group [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    const ushort row = ((lane >> 1) & 3) + 4 * (lane >> 4), col = 2 * (lane & 1) + 4 * ((lane >> 3) & 1);
+    const uint r0 = group.y * 16, s0 = group.z * 8 * NS + row, eight = 64 + 4 * COLS, at = 2 * group.y * eight;
+    device const uchar *b[WR] = {gate + at, gate + at + eight, up + at, up + at + eight};
+    simdgroup_float8x8 sums[NS * WR];
+    add_whole(sums, b, codes + s0 * COLS + col, row, col);
+    UNROLL for (ushort i = 0; i < NS; i++) {
+        UNROLL for (ushort j = 0; j < 2; j++) {
+            const int2 g = int2(rounded(b[j], col, sums[WR * i + j])) + 128;
+            const float2 u = rounded(b[2 + j], col, sums[WR * i + 2 + j]) * scale_of(b[2 + j]);
+            const float2 x = clamp(rint(float2(gelu[g.x], gelu[g.y]) * u / scale), -128, 127);
+            *(device packed_char2 *)(inner + (s0 + 8 * i) * of + r0 + 8 * j + col) = packed_char2(char2(x));
         }
     }
 }

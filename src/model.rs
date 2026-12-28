@@ -75,6 +75,15 @@ impl Weight {
     pub(crate) fn input(&self) -> Option<f32> {
         self.kind.is_whole().then(|| k::input_scale(self.data()))
     }
+    /// That of its outputs.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn output(&self) -> f32 {
+        k::output_scale(self.data())
+    }
+    /// What `kernels::gated` takes.
+    pub(crate) fn parts(&self) -> (&[u8], Kind) {
+        (self.data(), self.kind)
+    }
     /// Reordered as the kernels take it, where they do: in place, in no more memory.
     fn reordered(mut self) -> Weight {
         let (at, bytes) = (self.at, self.bytes);
@@ -155,7 +164,18 @@ pub(crate) fn products(ws: &[&Weight], a: &Activations) -> Vec<Room> {
     y
 }
 
-/// The same for a weight of floats, and x's rows of `cols` as they are.
+/// `kernels::gated` of every row of `a`, of which the GPU of a Mac takes some through the whole FFN.
+pub(crate) fn gated(ws: [&Weight; 3], a: &Activations, inner: &mut Activations) -> Room {
+    let mut y = Room::new(a.rows() * ws[2].rows);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if metal::gated(ws, a, &mut y, inner) {
+        return y;
+    }
+    k::gated(&mut y, a, 0, ws.map(Weight::parts), inner);
+    y
+}
+
+/// `products` for a weight of floats, and x's rows of `cols` as they are.
 pub(crate) fn float_products(w: &Weight, x: &[f32], cols: usize) -> Room {
     let mut y = Room::new(x.len() / cols * w.rows);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

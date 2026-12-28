@@ -146,23 +146,31 @@ fn matmul_close_to_float() {
     }
 }
 
+/// Random rows of whole numbers, with one of the least there is, and each row's scale; and the same as `kind` has
+/// them.
+fn whole_numbers(kind: Kind, wr: usize, cols: usize, input: f32, output: f32) -> (Vec<i8>, Vec<f32>, Vec<u8>) {
+    let most = if kind == Kind::W4a8 { 7 } else { 127 };
+    let mut codes: Vec<i8> =
+        noise(wr * cols, 3).iter().map(|v| (v * 2.4 * most as f32).round().clamp(-1.0 - most as f32, most as f32) as i8).collect();
+    // the largest sums that there may be
+    codes[cols..2 * cols].fill(-1 - most as i8);
+    let scales: Vec<f32> = noise(wr, 9).iter().map(|v| (v.abs() + 1.0) * 60.0 / most as f32).collect();
+    let rb = kind.row_bytes(cols).unwrap();
+    let mut w = vec![0; wr * rb];
+    for ((w, codes), scales) in w.chunks_exact_mut(8 * rb).zip(codes.chunks_exact(8 * cols)).zip(scales.chunks_exact(8)) {
+        eight_whole(kind, codes, scales.try_into().unwrap(), input, output, w);
+    }
+    (codes, scales, w)
+}
+
 /// W4a8 and W8a8: each output is the exact sum of a row's products times the row's multiplier, rounded to
 /// a whole number of 8 bits, times the outputs' scale. The same alone or among others.
 #[test]
 fn products_of_whole_numbers_are_exact() {
-    for (kind, most) in [(Kind::W4a8, 7), (Kind::W8a8, 127)] {
+    for kind in [Kind::W4a8, Kind::W8a8] {
         for (wr, cols) in [(8, 32), (40, 256), (72, 2560)] {
-            let mut codes: Vec<i8> =
-                noise(wr * cols, 3).iter().map(|v| (v * 2.4 * most as f32).round().clamp(-1.0 - most as f32, most as f32) as i8).collect();
-            // the largest sums that there may be
-            codes[cols..2 * cols].fill(-1 - most as i8);
             let (input, output) = (0.0037, 0.21 * (cols as f32).sqrt());
-            let scales: Vec<f32> = noise(wr, 9).iter().map(|v| (v.abs() + 1.0) * 60.0 / most as f32).collect();
-            let rb = kind.row_bytes(cols).unwrap();
-            let mut w = vec![0; wr * rb];
-            for ((w, codes), scales) in w.chunks_exact_mut(8 * rb).zip(codes.chunks_exact(8 * cols)).zip(scales.chunks_exact(8)) {
-                eight_whole(kind, codes, scales.try_into().unwrap(), input, output, w);
-            }
+            let (codes, scales, w) = whole_numbers(kind, wr, cols, input, output);
             for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 33] {
                 let mut x = noise(n * cols, 50 + n as u32);
                 x[..cols / 2].fill(-9.0);
@@ -199,6 +207,41 @@ fn products_of_whole_numbers_are_exact() {
     }
     // their rows are not one after another
     assert!(dequantize(Kind::W4a8, &[0; 24], &mut [0.0; 32]).is_err());
+}
+
+/// An FFN of whole numbers that takes some rows through all of it gives what its products, its gelu and its
+/// roundings give one after another.
+#[test]
+fn rows_go_through_an_ffn_of_whole_numbers_at_once() {
+    let (d, wide) = (64, 320);
+    for kind in [Kind::W4a8, Kind::W8a8] {
+        let (input, between) = (0.0037, 0.9);
+        let [gate, up] = [1.7, 2.9].map(|output| whole_numbers(kind, wide, d, input, output).2);
+        let down = whole_numbers(kind, d, wide, between, 900.0).2;
+        for n in [1, 5, 33, 300] {
+            let mut a = Activations::default();
+            a.set_fixed(&noise(n * d, 60 + n as u32), d, input);
+            let [mut g, mut u] = [&gate, &up].map(|w| {
+                let mut y = vec![0.0; n * wide];
+                matmul(&mut y, &a, w, kind);
+                y
+            });
+            gelu_mul(&mut g, &u);
+            u = vec![0.0; n * d];
+            let mut inner = Activations::default();
+            inner.set_fixed(&g, wide, between);
+            matmul(&mut u, &inner, &down, kind);
+            let mut seen: Vec<i32> = u.iter().map(|y| (y / 900.0).round() as i32).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            assert!(seen.len() > 20 && seen[0] > -129 && seen[seen.len() - 1] < 128, "{seen:?}");
+            for (from, to) in [(0, n), (n / 2, n), (0, n.div_ceil(2))] {
+                let mut y = vec![7f32; (to - from) * d];
+                gated(&mut y, &a, from, [&gate, &up, &down].map(|w| (&w[..], kind)), &mut inner);
+                assert!(y.iter().zip(&u[from * d..]).all(|(y, want)| y.to_bits() == want.to_bits()), "{kind:?}, {from}..{to} of {n}");
+            }
+        }
+    }
 }
 
 #[test]

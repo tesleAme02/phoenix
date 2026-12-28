@@ -11,7 +11,7 @@ pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
 
 use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations};
-use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, normed};
+use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, gated, normed};
 use crate::sys::{AlignedBuf, Room, bytes_mut};
 use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
@@ -25,7 +25,10 @@ use std::ops::Range;
 /// The rows that go through the FFN and the embedding of each layer at once. Their buffers are four
 /// times as wide as the hidden state, and a block of rows uses the weights as well as a whole part. A
 /// multiple of the 48 rows that the GPU takes (`metal`).
-pub(crate) const BLOCK: usize = 288;
+const BLOCK: usize = 288;
+/// From so many rows on, an FFN of whole numbers takes all of them at once (`model::gated`). The GPU shares
+/// them with the CPU in 48s, and of fewer rows one of the two would wait too long for the other.
+const TOGETHER: usize = 144;
 /// Values that are not worth the other threads' time.
 const SMALL: usize = 1 << 14;
 /// The tokens whose own embeddings are kept: 54 % of those that it writes are among so many (`Known`).
@@ -54,6 +57,40 @@ struct Layer {
     /// positions in a local one.
     keys: Vec<AlignedBuf>,
     values: Vec<AlignedBuf>,
+}
+
+impl Layer {
+    /// x + the FFN of x, some rows.
+    fn ffn(&self, x: &mut [f32], eps: f32, wide: bool) {
+        let d = self.down.rows;
+        let f = normed(x, &self.ffn_norm, eps);
+        let input = Input::new(&f, d, wide, &[&self.gate, &self.up]);
+        let ints = !self.gate.kind.is_float() && !self.up.kind.is_float();
+        let inner: Room = match &input.a {
+            // one row, as in writing: each part of gate's outputs, of up's and their product
+            // at once, with no pass over them and no wait between them
+            Some(a) if f.len() == d && ints => {
+                let mut inner = Room::new(self.gate.rows);
+                self.gate.matvec_then(&mut inner, a, |first, g| {
+                    let mut u = [0.0; k::GRAIN];
+                    self.up.rows(&mut u[..g.len()], a, first);
+                    k::gelu_mul(g, &u[..g.len()]);
+                });
+                inner
+            }
+            _ => {
+                let mut made = input.mul_all(&[&self.gate, &self.up]);
+                let (up, mut inner) = (made.remove(1), made.remove(0));
+                inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
+                inner
+            }
+        };
+        drop(input);
+        drop(f);
+        let y = Input::new(&inner, self.gate.rows, wide, &[&self.down]).mul(&self.down);
+        drop(inner);
+        add(x, &normed(&y, &self.post_ffw, eps));
+    }
 }
 
 pub(crate) struct Gemma {
@@ -547,6 +584,8 @@ impl Gemma {
 
         // x's rows are the last of the part from here on, all but in the layers that keep no keys
         let (mut first, ring) = (0, self.ring);
+        // what goes into an FFN that takes all the rows, and what is inside, in the same room for every layer
+        let (mut codes, mut inner) = (Activations::default(), Activations::default());
         for l in 0..c.layers {
             if stop() {
                 return Ok(None);
@@ -601,35 +640,16 @@ impl Gemma {
             add(&mut x, &normed(&o, &layer.post_attention, c.eps));
             drop(o);
 
+            let ffn = [&layer.gate, &layer.up, &layer.down];
+            let together = n >= TOGETHER && ffn.iter().all(|w| w.kind.is_whole());
+            if together {
+                codes.set_fixed(&normed(&x, &layer.ffn_norm, c.eps), d, layer.gate.input().expect("whole numbers"));
+                add(&mut x, &normed(&gated(ffn, &codes, &mut inner), &layer.post_ffw, c.eps));
+            }
             for (b, x) in x.chunks_mut(BLOCK * d).enumerate() {
-                let f = normed(x, &layer.ffn_norm, c.eps);
-                let input = Input::new(&f, d, wide, &[&layer.gate, &layer.up]);
-                let ints = !layer.gate.kind.is_float() && !layer.up.kind.is_float();
-                let inner: Room = match &input.a {
-                    // one row, as in writing: each part of gate's outputs, of up's and their product
-                    // at once, with no pass over them and no wait between them
-                    Some(a) if f.len() == d && ints => {
-                        let mut inner = Room::new(layer.gate.rows);
-                        layer.gate.matvec_then(&mut inner, a, |first, g| {
-                            let mut u = [0.0; k::GRAIN];
-                            layer.up.rows(&mut u[..g.len()], a, first);
-                            k::gelu_mul(g, &u[..g.len()]);
-                        });
-                        inner
-                    }
-                    _ => {
-                        let mut made = input.mul_all(&[&layer.gate, &layer.up]);
-                        let (up, mut inner) = (made.remove(1), made.remove(0));
-                        inner.par_chunks_mut(1024).zip(up.par_chunks(1024)).for_each(|(g, u)| k::gelu_mul(g, u));
-                        inner
-                    }
-                };
-                drop(input);
-                drop(f);
-                let y = Input::new(&inner, layer.gate.rows, wide, &[&layer.down]).mul(&layer.down);
-                drop(inner);
-                add(x, &normed(&y, &layer.post_ffw, c.eps));
-
+                if !together {
+                    layer.ffn(x, c.eps, wide);
+                }
                 let (mut e, at) = (Input::new(x, d, wide, &[&layer.inp_gate]).mul(&layer.inp_gate), first + b * BLOCK);
                 e.par_chunks_exact_mut(p).enumerate().for_each(|(s, e)| {
                     k::gelu(e);

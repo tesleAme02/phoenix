@@ -1,5 +1,6 @@
 //! The GPU of an Apple chip, for the products of a prompt: it makes those of the first weight rows
-//! while the CPU makes the rest, in the same memory and to the same bits. Its program is `metal.metal`.
+//! while the CPU makes the rest, in the same memory and to the same bits; or the first activation rows
+//! go through a whole FFN there and the rest here. Its programs are in `metal.metal`.
 //!
 //! It is there for speed alone. Without a GPU, until its program is ready, or if the program does not
 //! give what the CPU does, the CPU makes all the products.
@@ -17,12 +18,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The GPU takes whole multiples of these weight rows and activation rows.
-const ROWS: usize = 24;
+/// The GPU takes whole multiples of these activation rows.
 const TILE: usize = 48;
-/// The seconds that the GPU takes to start, once it is asked.
+/// The seconds that the GPU takes to start, once it is asked: for products, and for an FFN.
 const START: f32 = 0.4e-3;
+const START_GATED: f32 = 1e-3;
 const PAGE: usize = 16384;
+/// The threads of a group, all in step.
+const THREADS: usize = 32;
+/// The rows of gate, and those of up, that a group takes in an FFN.
+const GATED: usize = 16;
 
 type Id = *mut c_void;
 
@@ -99,12 +104,46 @@ struct Gpu {
 }
 
 /// The GMAC/s that the GPU and the CPU made last time, to share the next product so that both end at
-/// once: of activations' codes, and of floats. Those of an M1, to begin with; the GPU's are none once
-/// it has failed.
-static SPEEDS: [[AtomicU32; 2]; 2] = [speeds(650.0, 450.0), speeds(300.0, 100.0)];
+/// once: of activations' codes, and of floats; and of an FFN. Those of an M1, to begin with; the GPU's
+/// are none once it has failed.
+static SPEEDS: [Speeds; 2] = [Speeds::new(650.0, 450.0), Speeds::new(300.0, 100.0)];
+static GATED_SPEEDS: Speeds = Speeds::new(900.0, 650.0);
 
-const fn speeds(gpu: f32, cpu: f32) -> [AtomicU32; 2] {
-    [AtomicU32::new(gpu.to_bits()), AtomicU32::new(cpu.to_bits())]
+struct Speeds {
+    gpu: AtomicU32,
+    cpu: AtomicU32,
+}
+
+impl Speeds {
+    const fn new(gpu: f32, cpu: f32) -> Speeds {
+        Speeds { gpu: AtomicU32::new(gpu.to_bits()), cpu: AtomicU32::new(cpu.to_bits()) }
+    }
+
+    /// The GPU's part of `all` 10^9 products, so that both end at once, with what the CPU makes until the
+    /// GPU starts.
+    fn quota(&self, all: f32, start: f32) -> f32 {
+        let [gpu, cpu] = [&self.gpu, &self.cpu].map(|s| f32::from_bits(s.load(Relaxed)));
+        (all - cpu * start) * gpu / (gpu + cpu)
+    }
+
+    /// Waits for the GPU, which makes `macs.0` products while the CPU made `macs.1` in `took` seconds, and
+    /// learns from both. Whether the GPU did; if not, it gets nothing more.
+    fn wait(&self, work: &Work, macs: (usize, usize), took: f32) -> bool {
+        let learn = |speed: &AtomicU32, macs: usize, seconds: f32| {
+            // slowly, as other programs come and go
+            let (old, new) = (f32::from_bits(speed.load(Relaxed)), macs as f32 * 1e-9 / seconds);
+            speed.store((old + (new - old) / 4.0).to_bits(), Relaxed);
+        };
+        if macs.1 > 0 {
+            learn(&self.cpu, macs.1, took);
+        }
+        let seconds = work.wait();
+        match seconds {
+            Some(seconds) => learn(&self.gpu, macs.0, seconds),
+            None => self.gpu.store(0f32.to_bits(), Relaxed),
+        }
+        seconds.is_some()
+    }
 }
 
 /// Whether there is a program for some of the model's weights.
@@ -134,7 +173,7 @@ impl By<'_> {
         }
     }
 
-    fn speeds(self) -> &'static [AtomicU32; 2] {
+    fn speeds(self) -> &'static Speeds {
         &SPEEDS[matches!(self, By::Floats(..)) as usize]
     }
 
@@ -146,7 +185,9 @@ impl By<'_> {
         match self {
             By::Codes(a) => {
                 let (codes, scale, offset) = a.parts();
-                vec![bytes(codes), bytes(scale), bytes(offset)]
+                // those rounded with one scale have their codes alone
+                let some = if scale.is_empty() { 1 } else { 3 };
+                [bytes(codes), bytes(scale), bytes(offset)][..some].to_vec()
             }
             By::Floats(x, _) => vec![bytes(x)],
         }
@@ -192,6 +233,22 @@ impl Gpu {
         Some((Held::new(buffer)?, at))
     }
 
+    /// The program `name` of metal.metal for rows of `cols` values.
+    fn pipeline(&self, name: &CStr, cols: usize) -> Option<Held> {
+        const UINT: usize = 33;
+        let of_row = cols as u32;
+        let constants = Held::new(msg!(class(c"MTLFunctionConstantValues"), c"new"; Id))?;
+        msg!(constants.0, c"setConstantValue:type:atIndex:",
+            (&raw const of_row).cast() => *const c_void, UINT => usize, 0 => usize; ());
+        let name = msg!(class(c"NSString"), c"stringWithUTF8String:", name.as_ptr() => *const c_char; Id);
+        let function = Held::new(msg!(self.library.0, c"newFunctionWithName:constantValues:error:",
+            name => Id, constants.0 => Id, std::ptr::null_mut() => *mut Id; Id))?;
+        let pipeline = Held::new(msg!(self.device.0, c"newComputePipelineStateWithFunction:error:",
+            function.0 => Id, std::ptr::null_mut() => *mut Id; Id))?;
+        // the programs count on groups of 32 threads
+        (msg!(pipeline.0, c"threadExecutionWidth"; usize) == THREADS).then_some(pipeline)
+    }
+
     /// Pages for the GPU, which knows them from then on.
     fn pages(&self, pages: &AlignedBuf) -> Option<Id> {
         if pages.shown.get().is_none() {
@@ -206,6 +263,8 @@ impl Gpu {
 struct Program {
     gpu: &'static Gpu,
     pipeline: Held,
+    /// For W4a8, the one that takes such rows through an FFN's first two weights.
+    gated: Option<Held>,
     /// The weight rows and the activation rows that a group of threads takes.
     tile: (usize, usize),
 }
@@ -292,52 +351,62 @@ fn sample(kind: Kind, rows: usize, cols: usize, n: usize) -> (Vec<f32>, Activati
     (x, a, w)
 }
 
+/// Activations for an FFN of W4a8, `wide` inside, and its weights: random ones.
+fn ffn_sample(d: usize, wide: usize, n: usize) -> (Activations, [Weight; 3]) {
+    let kind = Kind::W4a8;
+    let ((_, a, w), mut down) = (sample(kind, 2 * wide, d, n), sample(kind, d, wide, 1).2);
+    // with a scale for what is inside that leaves most of it off the ends
+    let eight = 8 * down.len() / d;
+    down.chunks_exact_mut(eight).for_each(|w| w[32..36].copy_from_slice(&0.9f32.to_le_bytes()));
+    let (gate, up) = w.split_at(w.len() / 2);
+    (a, [Weight::of(kind, wide, gate), Weight::of(kind, wide, up), Weight::of(kind, d, &down)])
+}
+
 impl Program {
     fn new(kind: Kind, cols: usize) -> Option<Program> {
-        const UINT: usize = 33;
         let gpu = Gpu::get()?;
-        let of_row = cols as u32;
-        let constants = Held::new(msg!(class(c"MTLFunctionConstantValues"), c"new"; Id))?;
-        msg!(constants.0, c"setConstantValue:type:atIndex:",
-            (&raw const of_row).cast() => *const c_void, UINT => usize, 0 => usize; ());
         let (name, tile) = match kind {
-            Kind::Q4K => (c"q4k", (ROWS, TILE)),
-            Kind::Q6K => (c"q6k", (ROWS, TILE)),
-            Kind::W4a8 => (c"w4a8", (ROWS, TILE)),
+            Kind::Q4K => (c"q4k", (24, TILE)),
+            Kind::Q6K => (c"q6k", (24, TILE)),
+            Kind::W4a8 => (c"w4a8", (32, TILE)),
             _ => (c"bf16", (12, 8)),
         };
-        let name = msg!(class(c"NSString"), c"stringWithUTF8String:", name.as_ptr() => *const c_char; Id);
-        let function = Held::new(msg!(gpu.library.0, c"newFunctionWithName:constantValues:error:",
-            name => Id, constants.0 => Id, std::ptr::null_mut() => *mut Id; Id))?;
-        let pipeline = Held::new(msg!(gpu.device.0, c"newComputePipelineStateWithFunction:error:",
-            function.0 => Id, std::ptr::null_mut() => *mut Id; Id))?;
-        let program = Program { gpu, pipeline, tile };
-        // the program counts on groups of 32 threads
-        let threads = msg!(program.pipeline.0, c"threadExecutionWidth"; usize);
-        (threads == 32 && program.right(kind, cols)).then_some(program)
+        let gated = if kind == Kind::W4a8 { Some(gpu.pipeline(c"gated", cols)?) } else { None };
+        let program = Program { gpu, pipeline: gpu.pipeline(name, cols)?, gated, tile };
+        (program.right(kind, cols) && program.gated.as_ref().is_none_or(|gated| right_gated(gpu, gated, cols))).then_some(program)
     }
 
-    /// Whether it gives the CPU's bits for some random numbers, in two seconds: the GPU of GitHub's
-    /// virtual Macs never ends.
+    /// Whether it gives the CPU's bits for some random numbers.
     fn right(&self, kind: Kind, cols: usize) -> bool {
-        let (x, a, sample) = sample(kind, ROWS, cols, TILE);
-        let (w, y) = (Weight::of(kind, ROWS, &sample), Room::new(ROWS * TILE));
+        let rows = 2 * self.tile.0;
+        let (x, a, sample) = sample(kind, rows, cols, TILE);
+        let (w, y) = (Weight::of(kind, rows, &sample), Room::new(rows * TILE));
         let by = if kind.is_float() { By::Floats(&x, cols) } else { By::Codes(&a) };
-        let mut want = vec![0f32; ROWS * TILE];
-        by.part(&w, want.chunks_exact_mut(ROWS).collect(), 0, 0);
-        let part = Part { program: self, w: w.pages(), y: y.pages(), of: ROWS, rows: ROWS };
-        let Some(work) = Work::start(&[part], by) else { return false };
-        let since = Instant::now();
-        while !work.ended() {
-            if since.elapsed() > Duration::from_secs(2) {
-                // it may still write there
-                std::mem::forget((work, w, x, a, y));
-                return false;
-            }
-            std::thread::sleep(Duration::from_micros(100));
+        let mut want = vec![0f32; rows * TILE];
+        by.part(&w, want.chunks_exact_mut(rows).collect(), 0, 0);
+        let part = Part { program: self, w: w.pages(), y: y.pages(), of: rows, rows };
+        let Some(work) = Work::products(&[part], by) else { return false };
+        if !work.in_time() {
+            // it may still write there
+            std::mem::forget((work, w, x, a, y));
+            return false;
         }
         work.wait().is_some() && y.iter().zip(&want).all(|(y, want)| y.to_bits() == want.to_bits())
     }
+}
+
+/// The same for `gated`, with the codes that an FFN's last weights take.
+fn right_gated(gpu: &Gpu, gated: &Held, cols: usize) -> bool {
+    const WIDE: usize = 256;
+    let ((a, ws), codes) = (ffn_sample(cols, WIDE, TILE), Room::new(TILE * WIDE / 4));
+    let mut inner = Activations::default();
+    k::gated(&mut vec![0.0; TILE * cols], &a, 0, ws.each_ref().map(Weight::parts), &mut inner);
+    let Some(work) = Work::gated(gpu, gated, ws.each_ref(), &a, codes.pages(), 1, None) else { return false };
+    if !work.in_time() {
+        std::mem::forget((work, a, ws, codes));
+        return false;
+    }
+    work.wait().is_some() && codes.pages().iter().zip(inner.parts().0).all(|(&code, &want)| code as i8 == want)
 }
 
 /// The first `rows` rows of a weight that `eights` reordered, some way into its pages, and those
@@ -350,47 +419,124 @@ struct Part<'a> {
     rows: usize,
 }
 
-/// Products that the GPU is making. What they take and give has to be there until it ends.
+/// What a command asks of the GPU, a program after another.
+struct Encoder<'a> {
+    gpu: &'a Gpu,
+    encoder: Id,
+}
+
+impl Encoder<'_> {
+    fn program(&self, pipeline: &Held) {
+        msg!(self.encoder, c"setComputePipelineState:", pipeline.0 => Id; ());
+    }
+
+    /// Argument `i` from here on: pages that the GPU knows, from byte `at`.
+    fn pages(&self, i: usize, pages: &AlignedBuf, at: usize) -> Option<()> {
+        self.buffer(i, self.gpu.pages(pages)?, at);
+        Some(())
+    }
+
+    fn buffer(&self, i: usize, buffer: Id, at: usize) {
+        msg!(self.encoder, c"setBuffer:offset:atIndex:", buffer => Id, at => usize, i => usize; ());
+    }
+
+    /// The same, a few numbers that go with the command.
+    fn numbers<T: Copy, const N: usize>(&self, i: usize, numbers: &[T; N]) {
+        msg!(self.encoder, c"setBytes:length:atIndex:", numbers.as_ptr().cast() => *const c_void, size_of_val(numbers) => usize, i => usize; ());
+    }
+
+    /// Runs the program in so many groups; see metal.metal for their order.
+    fn run(&self, x: usize, y: usize, z: usize) {
+        msg!(self.encoder, c"dispatchThreadgroups:threadsPerThreadgroup:", Size(x, y, z) => Size, Size(THREADS, 1, 1) => Size; ());
+    }
+
+    /// The products of `p` with `tiles` times `TILE` activation rows, which are its arguments from 1 on.
+    fn part(&self, p: &Part, tiles: usize) -> Option<()> {
+        self.program(&p.program.pipeline);
+        self.pages(0, p.w.0, p.w.1)?;
+        self.pages(4, p.y, 0)?;
+        self.numbers(5, &[p.of as u32]);
+        let (rows, tile) = p.program.tile;
+        self.run(TILE / tile, p.rows / rows, tiles);
+        Some(())
+    }
+}
+
+/// What the GPU is making. All that it takes and gives has to be there until it ends.
 struct Work {
     command: Held,
     _inputs: Vec<(Held, usize)>,
 }
 
 impl Work {
-    /// Asks for the products of each part and the activation rows, but for those after the last whole
-    /// `TILE` of them.
-    fn start(parts: &[Part], by: By) -> Option<Work> {
-        let gpu = parts.first()?.program.gpu;
+    /// Asks the GPU for what `encode` says, `inputs` its arguments from 1 on.
+    fn start(gpu: &Gpu, inputs: By, encode: impl FnOnce(&Encoder) -> Option<()>) -> Option<Work> {
         pooled(|| {
-            let inputs = by.inputs().into_iter().map(|(p, len)| gpu.show(p, len)).collect::<Option<Vec<_>>>()?;
-            let of_part = |p: &Part| Some(((gpu.pages(p.w.0)?, p.w.1), (gpu.pages(p.y)?, 0)));
-            let of_parts = parts.iter().map(of_part).collect::<Option<Vec<_>>>()?;
+            let inputs = inputs.inputs().into_iter().map(|(p, len)| gpu.show(p, len)).collect::<Option<Vec<_>>>()?;
             // both are Metal's until the pool goes, so the command is held
             let command = msg!(gpu.queue.0, c"commandBuffer"; Id);
             let command = Held::new(msg!(command, c"retain"; Id))?;
-            let encoder = msg!(command.0, c"computeCommandEncoder"; Id);
-            let buffer = |(b, at): (Id, usize), i: usize| msg!(encoder, c"setBuffer:offset:atIndex:", b => Id, at => usize, i => usize; ());
-            inputs.iter().zip(1..).for_each(|((b, at), i)| buffer((b.0, *at), i));
-            for (p, (w, y)) in parts.iter().zip(of_parts) {
-                msg!(encoder, c"setComputePipelineState:", p.program.pipeline.0 => Id; ());
-                buffer(w, 0);
-                buffer(y, 4);
-                let of = p.of as u32;
-                msg!(encoder, c"setBytes:length:atIndex:", (&raw const of).cast() => *const c_void, 4 => usize, 5 => usize; ());
-                let (rows, tile) = p.program.tile;
-                // see metal.metal for the order
-                msg!(encoder, c"dispatchThreadgroups:threadsPerThreadgroup:",
-                    Size(TILE / tile, p.rows / rows, by.rows() / TILE) => Size, Size(32, 1, 1) => Size; ());
-            }
-            msg!(encoder, c"endEncoding"; ());
+            let encoder = Encoder { gpu, encoder: msg!(command.0, c"computeCommandEncoder"; Id) };
+            inputs.iter().zip(1..).for_each(|((b, at), i)| encoder.buffer(i, b.0, *at));
+            let encoded = encode(&encoder);
+            msg!(encoder.encoder, c"endEncoding"; ());
+            encoded?;
             msg!(command.0, c"commit"; ());
             Some(Work { command, _inputs: inputs })
+        })
+    }
+
+    /// The products of each part and the activation rows, but for those after the last whole `TILE` of
+    /// them.
+    fn products(parts: &[Part], by: By) -> Option<Work> {
+        Work::start(parts.first()?.program.gpu, by, |encoder| parts.iter().try_for_each(|p| encoder.part(p, by.rows() / TILE)))
+    }
+
+    /// The first `tiles` times `TILE` rows of `a` through an FFN up to the codes that its last weights take, in
+    /// `inner`, and through these if they are given.
+    fn gated(
+        gpu: &Gpu,
+        program: &Held,
+        [gate, up, down]: [&Weight; 3],
+        a: &Activations,
+        inner: &AlignedBuf,
+        tiles: usize,
+        last: Option<Part>,
+    ) -> Option<Work> {
+        // gate's outputs are one of 256
+        let mut gelu: [f32; 256] = std::array::from_fn(|code| (code as f32 - 128.0) * gate.output());
+        k::gelu(&mut gelu);
+        Work::start(gpu, By::Codes(a), |encoder| {
+            encoder.program(program);
+            encoder.pages(0, gate.pages().0, gate.pages().1)?;
+            encoder.pages(2, up.pages().0, up.pages().1)?;
+            encoder.numbers(3, &gelu);
+            encoder.pages(4, inner, 0)?;
+            encoder.numbers(5, &[gate.rows as u32]);
+            encoder.numbers(6, &[down.input()?]);
+            encoder.run(1, gate.rows / GATED, tiles);
+            last.map_or(Some(()), |last| {
+                encoder.pages(1, inner, 0)?;
+                encoder.part(&last, tiles)
+            })
         })
     }
 
     fn ended(&self) -> bool {
         const COMPLETED: usize = 4;
         msg!(self.command.0, c"status"; usize) >= COMPLETED
+    }
+
+    /// Whether it ends in two seconds: the GPU of GitHub's virtual Macs never does.
+    fn in_time(&self) -> bool {
+        let since = Instant::now();
+        while !self.ended() {
+            if since.elapsed() > Duration::from_secs(2) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        true
     }
 
     /// Waits for the end: the seconds that the GPU took, or none if it failed.
@@ -417,11 +563,9 @@ pub(crate) fn products(ws: &[&Weight], by: By, y: &mut [Room]) -> bool {
     if n < TILE {
         return false;
     }
-    let [gpu, cpu] = by.speeds().each_ref().map(|s| f32::from_bits(s.load(Relaxed)));
     let all = (ws.iter().map(|w| w.rows).sum::<usize>() * n) as f32 * giga;
-    // both end at once, with what the CPU makes until the GPU starts
-    let quota = (all - cpu * START) * gpu / (gpu + cpu) / ((n / TILE * TILE) as f32 * giga);
-    quota >= ROWS as f32 && shared(ws, by, y, quota as usize)
+    let quota = by.speeds().quota(all, START) / ((n / TILE * TILE) as f32 * giga);
+    shared(ws, by, y, quota as usize)
 }
 
 /// `products`, with about `quota` weight rows for the GPU.
@@ -434,14 +578,14 @@ fn shared(ws: &[&Weight], by: By, y: &mut [Room], mut quota: usize) -> bool {
         // eight rows together where it is not of floats, and rows with nothing to fill up
         let takes = (w.eights || w.kind.is_float() || w.kind.is_whole()) && w.kind.row_bytes(cols) == Some(w.data().len() / w.rows);
         let program = if takes { program(w.kind, cols) } else { None };
-        let rows = if program.is_some() { quota.min(w.rows) / ROWS * ROWS } else { 0 };
+        let rows = program.map_or(0, |p| quota.min(w.rows) / p.tile.0 * p.tile.0);
         firsts.push((rows, y.as_mut_ptr() as usize));
         if let Some(program) = program.filter(|_| rows > 0) {
             parts.push(Part { program, w: w.pages(), y: y.pages(), of: w.rows, rows });
         }
         quota -= rows;
     }
-    let Some(work) = Work::start(&parts, by) else { return false };
+    let Some(work) = Work::products(&parts, by) else { return false };
     // the outputs of a weight for the activation rows `s`, only those of the weight rows `r`: the GPU
     // is writing the others
     let outputs = |w: &Weight, y: usize, s: std::ops::Range<usize>, r: std::ops::Range<usize>| -> Vec<&mut [f32]> {
@@ -457,23 +601,47 @@ fn shared(ws: &[&Weight], by: By, y: &mut [Room], mut quota: usize) -> bool {
     let took = since.elapsed().as_secs_f32();
     let made: usize = firsts.iter().map(|f| f.0 * whole * cols).sum();
     let all: usize = ws.iter().map(|w| w.rows * n * cols).sum();
-    let learn = |speed: &AtomicU32, macs: usize, seconds: f32| {
-        // slowly, as other programs come and go
-        let (old, new) = (f32::from_bits(speed.load(Relaxed)), macs as f32 * 1e-9 / seconds);
-        speed.store((old + (new - old) / 4.0).to_bits(), Relaxed);
-    };
-    let [gpu, cpu] = by.speeds();
-    if all > made {
-        learn(cpu, all - made, took);
-    }
-    match work.wait() {
-        Some(seconds) => learn(gpu, made, seconds),
-        None => {
-            gpu.store(0f32.to_bits(), Relaxed);
-            for (w, &(first, y)) in ws.iter().zip(&firsts) {
-                by.part(w, outputs(w, y, 0..whole, 0..first), 0, 0);
-            }
+    if !by.speeds().wait(&work, (made, all - made), took) {
+        for (w, &(first, y)) in ws.iter().zip(&firsts) {
+            by.part(w, outputs(w, y, 0..whole, 0..first), 0, 0);
         }
+    }
+    true
+}
+
+/// y = `kernels::gated` of all of `a`, by the CPU and the GPU, each with rows of its own that it takes
+/// through the whole FFN, so that they wait for each other once; or false, and nothing made, where the
+/// GPU does not pay. `inner` is the CPU's.
+pub(crate) fn gated(ws: [&Weight; 3], a: &Activations, y: &mut Room, inner: &mut Activations) -> bool {
+    let (n, giga) = (a.rows(), macs_a_row(ws, a) as f32 * 1e-9);
+    let tiles = (GATED_SPEEDS.quota(n as f32 * giga, START_GATED) / giga / TILE as f32).round() as usize;
+    let tiles = tiles.min(n / TILE);
+    tiles > 0 && share_gated(ws, a, y, inner, tiles * TILE)
+}
+
+fn macs_a_row([gate, up, down]: [&Weight; 3], a: &Activations) -> usize {
+    By::Codes(a).cols() * (gate.rows + up.rows) + gate.rows * down.rows
+}
+
+/// `gated`, with the first `rows` rows for the GPU, a multiple of `TILE`.
+fn share_gated(ws: [&Weight; 3], a: &Activations, y: &mut Room, inner: &mut Activations, rows: usize) -> bool {
+    let ([gate, _, down], cols, n) = (ws, By::Codes(a).cols(), a.rows());
+    assert_eq!(y.len(), n * down.rows);
+    // rows with nothing to fill up, and whole groups of weight rows
+    let fits = ws.iter().all(|w| w.kind == Kind::W4a8) && gate.kind.row_bytes(cols) == Some(gate.data().len() / gate.rows);
+    // both asked for at once, to be ready as soon as they can
+    let programs = if fits { (program(gate.kind, cols), program(down.kind, gate.rows)) } else { (None, None) };
+    let (Some(first), Some(last)) = programs else { return false };
+    let Some(program) = first.gated.as_ref().filter(|_| gate.rows % GATED == 0 && down.rows % last.tile.0 == 0) else { return false };
+    let codes = Room::new((rows * gate.rows).div_ceil(4));
+    let part = Part { program: last, w: down.pages(), y: y.pages(), of: down.rows, rows: down.rows };
+    let Some(work) = Work::gated(first.gpu, program, ws, a, codes.pages(), rows / TILE, Some(part)) else { return false };
+    let since = Instant::now();
+    let (by_gpu, by_cpu) = y.split_at_mut(rows * down.rows);
+    k::gated(by_cpu, a, rows, ws.map(Weight::parts), inner);
+    let macs = macs_a_row(ws, a);
+    if !GATED_SPEEDS.wait(&work, (rows * macs, (n - rows) * macs), since.elapsed().as_secs_f32()) {
+        k::gated(by_gpu, a, 0, ws.map(Weight::parts), inner);
     }
     true
 }
@@ -493,6 +661,32 @@ mod tests {
         }
         assert!(std::env::var_os("CI").is_some(), "the GPU does not give the CPU's bits for {kind:?}");
         false
+    }
+
+    /// An FFN of whole numbers, whatever rows the GPU takes through it.
+    #[test]
+    fn the_gpu_and_the_cpu_share_an_ffn_to_the_bit() {
+        for (d, wide) in [(256, 1024), (2560, 768)] {
+            if ![d, wide].iter().all(|&cols| ready(Kind::W4a8, cols)) {
+                return;
+            }
+            for n in [96, 130] {
+                let (a, ws) = ffn_sample(d, wide, n);
+                let (ws, mut inner) = (ws.each_ref(), Activations::default());
+                let mut want = Room::new(n * d);
+                k::gated(&mut want, &a, 0, ws.map(Weight::parts), &mut inner);
+                // numbers of every size inside, or it would try little
+                let ends = inner.parts().0.iter().filter(|c| matches!(c, -128 | 127)).count();
+                assert!((1..n * wide / 4).contains(&ends), "{ends} at the ends");
+                for rows in [48, 96] {
+                    let mut got = Room::new(n * d);
+                    got.fill(7.0);
+                    assert!(share_gated(ws, &a, &mut got, &mut inner, rows));
+                    let same = got.iter().zip(&*want).all(|(got, want)| got.to_bits() == want.to_bits());
+                    assert!(same, "{d} values, {n} rows, {rows} for the GPU");
+                }
+            }
+        }
     }
 
     /// Several weights at once, with activation rows and weight rows left over, whatever part of them
@@ -525,7 +719,7 @@ mod tests {
                     let empty = || ws.iter().map(|w| Room::new(n * w.rows)).collect::<Vec<_>>();
                     let mut want = empty();
                     ws.iter().zip(&mut want).for_each(|(w, y)| by.part(w, y.chunks_exact_mut(w.rows).collect(), 0, 0));
-                    for quota in [24, 119, 199, 230, 264] {
+                    for quota in [32, 119, 199, 230, 264] {
                         let mut got = empty();
                         assert!(shared(&ws, by, &mut got, quota));
                         let bits = |y: &[Room]| y.iter().flat_map(|y| y.iter()).map(|v| v.to_bits()).collect::<Vec<_>>();

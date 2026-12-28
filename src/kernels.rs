@@ -105,7 +105,7 @@ impl Activations {
     /// `set`, and the rounding by 256 that only Q2_K and Q3_K take if `wide`.
     pub fn set_with(&mut self, x: &[f32], cols: usize, wide: bool) {
         assert!(cols > 0 && x.len() % cols == 0);
-        self.resize(x.len() / cols, cols, wide);
+        self.resize(x.len() / cols, cols, wide, false);
         let (stride, g) = (self.stride, self.stride / 16);
         let rows = (x.par_chunks_exact(cols), self.codes.par_chunks_exact_mut(stride), self.scale.par_chunks_exact_mut(g));
         let sums = (self.sum.par_chunks_exact_mut(g), self.offset.par_chunks_exact_mut(g));
@@ -142,29 +142,28 @@ impl Activations {
     /// `x`'s rows rounded with `scale`, for weights of whole numbers, whose kernels take the codes alone.
     pub fn set_fixed(&mut self, x: &[f32], cols: usize, scale: f32) {
         assert!(cols > 0 && x.len() % cols == 0);
-        self.resize(x.len() / cols, cols, false);
-        self.fixed = true;
+        self.resize(x.len() / cols, cols, false, true);
         let rows = x.par_chunks_exact(cols).zip(self.codes.par_chunks_exact_mut(self.stride));
         rows.with_min_len(8).for_each(|(x, codes)| fix(x, scale, codes));
     }
 
-    /// Room for so many rows, in that of the rows before.
-    fn resize(&mut self, rows: usize, cols: usize, wide: bool) {
+    /// Room for so many rows, in that of the rows before: for their codes alone if they are `fixed`.
+    fn resize(&mut self, rows: usize, cols: usize, wide: bool, fixed: bool) {
         assert!(cols % 32 == 0);
         let stride = cols.next_multiple_of(256);
         if self.cols != cols && stride != cols {
             // what is past the end of the rows has to be zero
             *self = Activations::default();
         }
-        (self.cols, self.stride, self.fixed) = (cols, stride, false);
+        (self.cols, self.stride, self.fixed) = (cols, stride, fixed);
         let n = rows * stride;
-        let w = if wide { n } else { 0 };
+        let (w, g) = (if wide { n } else { 0 }, if fixed { 0 } else { n / 16 });
         self.codes.resize(n, 0);
         self.wide.resize(w, 0);
         for v in [&mut self.scale, &mut self.offset] {
-            v.resize(n / 16, 0.0);
+            v.resize(g, 0.0);
         }
-        self.sum.resize(n / 16, 0);
+        self.sum.resize(g, 0);
         self.wide_sum.resize(w / 16, 0);
         self.wide_scale.resize(w / 256, 0.0);
     }
@@ -275,17 +274,21 @@ impl Rounded {
     }
     /// The first `rows` rows of `cols`, that a fixed scale rounded or not.
     pub(crate) fn get(&self, rows: usize, cols: usize, fixed: bool, a: &mut Activations) {
-        a.resize(rows, cols, false);
-        a.fixed = fixed;
+        a.resize(rows, cols, false, fixed);
+        let bytes = |c: u64| c.to_le_bytes().map(|c| c as i8);
         for r in 0..rows {
-            let (at, g) = (r * a.stride, r * a.stride / 16);
+            let (at, g, from) = (r * a.stride, r * a.stride / 16, &self.0[r * cols / 32..][..cols / 32]);
             let codes = a.codes[at..][..cols].as_chunks_mut::<8>().0.as_chunks_mut::<4>().0;
+            if fixed {
+                codes.iter_mut().zip(from).for_each(|(codes, from)| *codes = std::array::from_fn(|i| bytes(from[i].load(Relaxed))));
+                continue;
+            }
             let [scale, offset] = [&mut a.scale, &mut a.offset].map(|v| v[g..][..cols / 16].as_chunks_mut::<2>().0);
             let sums = a.sum[g..][..cols / 16].as_chunks_mut::<2>().0;
-            let parts = self.0[r * cols / 32..].iter().zip(codes).zip(scale.iter_mut().zip(offset).zip(sums));
+            let parts = from.iter().zip(codes).zip(scale.iter_mut().zip(offset).zip(sums));
             for ((from, codes), ((scale, offset), sums)) in parts {
                 let [c0, c1, c2, c3, rest] = from.each_ref().map(|v| v.load(Relaxed));
-                *codes = [c0, c1, c2, c3].map(|c| c.to_le_bytes().map(|c| c as i8));
+                *codes = [c0, c1, c2, c3].map(bytes);
                 let s = f32::from_bits((rest >> 32) as u32);
                 *sums = [(rest >> 16) as i16 as i32, rest as i16 as i32];
                 (*scale, *offset) = ([s; 2], sums.map(|sum| s * sum as f32));
@@ -375,6 +378,12 @@ fn head(w: &[u8], i: usize) -> f32 {
 /// The scale that weights of whole numbers want their activations rounded with.
 pub(crate) fn input_scale(w: &[u8]) -> f32 {
     head(w, 8)
+}
+
+/// The scale of their outputs.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn output_scale(w: &[u8]) -> f32 {
+    head(w, 9)
 }
 
 /// Eight rows of whole numbers, one after another in `codes`, as W4a8 and W8a8 have them: a head, and
@@ -618,6 +627,33 @@ pub(crate) fn matmul_part(y: Vec<&mut [f32]>, a: &Activations, from: usize, w: &
     });
 }
 
+/// An FFN of whole numbers, `[gate, up, down]`, for the rows of `a` from `from`, as many as `y` has: gate's
+/// outputs through `gelu`, times up's, and rounded as down wants them. The rows inside are the widest there
+/// are, and go to codes, in `inner`, a piece at a time while it is at hand: as floats they would take
+/// eight times as much, and three passes more.
+pub fn gated(y: &mut [f32], a: &Activations, from: usize, [gate, up, down]: [(&[u8], Kind); 3], inner: &mut Activations) {
+    /// The activation rows that go together.
+    const AT: usize = 32;
+    let count = |(w, kind): (&[u8], Kind), cols| w.len() / kind.row_bytes(cols).expect("rows of whole blocks");
+    let (wide, d) = (count(gate, a.cols), count(down, count(gate, a.cols)));
+    let (n, scale) = (y.len() / d, input_scale(down.0));
+    inner.resize(n, wide, false, true);
+    let codes = inner.codes.chunks_exact_mut(inner.stride).map(|codes| &mut codes[..wide]).collect();
+    by_columns(codes, wide, GRAIN).into_par_iter().enumerate().for_each(|(i, mut codes)| {
+        let [mut g, mut other] = [[0.0; AT * GRAIN]; 2];
+        for (s, codes) in codes.chunks_mut(AT).enumerate() {
+            let (m, wr, from) = (codes.len(), codes[0].len(), from + s * AT);
+            let (g, other) = (&mut g[..m * wr], &mut other[..m * wr]);
+            rows(g, a, from..from + m, gate.0, gate.1, i * GRAIN);
+            rows(other, a, from..from + m, up.0, up.1, i * GRAIN);
+            gelu_mul(g, other);
+            place(&mut other.chunks_exact_mut(wr).collect::<Vec<_>>(), g);
+            codes.iter_mut().zip(other.chunks_exact(wr)).for_each(|(codes, x)| fix(x, scale, codes));
+        }
+    });
+    matmul_part(y.chunks_exact_mut(d).collect(), inner, 0, down.0, down.1, false, 0);
+}
+
 /// y[k][r] = part[r * m + k], for the m rows of y: what `rows` gives, a weight row at a time, put
 /// in the rows of activations.
 fn place(y: &mut [&mut [f32]], part: &[f32]) {
@@ -639,8 +675,8 @@ fn place(y: &mut [&mut [f32]], part: &[f32]) {
 
 /// Rows of `wr` outputs cut in pieces of `grain` columns, gathered by column: the parts that a
 /// task computing `grain` weight rows writes, one in each row.
-fn by_columns(y: Vec<&mut [f32]>, wr: usize, grain: usize) -> Vec<Vec<&mut [f32]>> {
-    let mut parts: Vec<Vec<&mut [f32]>> = (0..wr.div_ceil(grain)).map(|_| Vec::with_capacity(y.len())).collect();
+fn by_columns<T>(y: Vec<&mut [T]>, wr: usize, grain: usize) -> Vec<Vec<&mut [T]>> {
+    let mut parts: Vec<Vec<&mut [T]>> = (0..wr.div_ceil(grain)).map(|_| Vec::with_capacity(y.len())).collect();
     for row in y {
         parts.iter_mut().zip(row.chunks_mut(grain)).for_each(|(p, row)| p.push(row));
     }
