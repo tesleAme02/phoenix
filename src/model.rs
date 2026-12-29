@@ -104,6 +104,21 @@ impl Weight {
         buf.chunks_exact_mut(2).zip(self.data().chunks_exact(4)).for_each(|(h, f)| h.copy_from_slice(&f[2..]));
         Ok(Weight { kind: Kind::Bf16, rows: self.rows, buf, at: 0, bytes, eights: false })
     }
+    /// As Q6_K, rounded again.
+    fn slimmed(self, cols: usize) -> Result<Weight> {
+        let (row, six) = (self.bytes / self.rows, Kind::Q6K.row_bytes(cols).expect("whole blocks, as `held` says"));
+        let mut buf = AlignedBuf::new(self.rows * six).map_err(|e| Error::OutOfMemory(e.to_string()))?;
+        let rows = buf.par_chunks_exact_mut(six).zip(self.data().par_chunks_exact(row));
+        rows.try_for_each_init(
+            || vec![0.0; cols],
+            |x, (six, row)| {
+                k::dequantize(self.kind, row, x)?;
+                k::q6k(x, six);
+                Ok::<_, Error>(())
+            },
+        )?;
+        Ok(Weight { kind: Kind::Q6K, rows: self.rows, buf, at: 0, bytes: self.rows * six, eights: false })
+    }
     /// y = x . self, for every row of x
     fn mul(&self, a: &Activations) -> Room {
         products(&[self], a).remove(0)
@@ -356,7 +371,11 @@ impl Loader<'_> {
     }
     pub(crate) fn weight(&self, name: &str, rows: usize, cols: usize) -> Result<Weight> {
         let t = self.tensor(name, rows, cols)?;
-        Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?.reordered().narrowed()
+        let mut w = Weight::read(&self.file, t.kind, rows, t.offset, t.bytes)?;
+        if held(t, self.gguf.config()).0 != t.kind {
+            w = w.slimmed(cols)?;
+        }
+        w.reordered().narrowed()
     }
     /// A matrix left in the file, whose rows are read when they are needed.
     pub(crate) fn in_file(&self, name: &str, rows: usize, cols: usize) -> Result<Embedding> {
@@ -1188,13 +1207,22 @@ fn scratch(c: &Config, rows: usize) -> u64 {
     text + (rows.max(1) * a_row) as u64
 }
 
+/// The kind that a matrix of the file has in memory, and its bytes. With experts, one of Q8_0 takes Q6_K: every token
+/// uses it, and what it frees keeps more experts from the disk.
+fn held(t: &Tensor, c: &Config) -> (Kind, usize) {
+    match Kind::Q6K.row_bytes(t.cols) {
+        Some(row) if t.kind == Kind::Q8_0 && c.experts > 0 => (Kind::Q6K, t.rows * row),
+        _ => (t.kind, t.bytes),
+    }
+}
+
 fn dense_bytes(g: &Gguf) -> u64 {
-    let size = |t: &Tensor| (t.bytes + ALIGN as usize).next_multiple_of(ALIGN as usize) as u64;
+    let c = g.config();
+    let size = |t: &Tensor| (held(t, c).1 + ALIGN as usize).next_multiple_of(ALIGN as usize) as u64;
     // with an output of its own, the embedding stays in the file, as Gemma's for every layer does
     let in_file = g.tensor("output.weight").and(g.tensor("token_embd.weight")).map_or(0, size);
     let per_layer = g.tensor("per_layer_token_embd.weight").map_or(0, size);
     // Gemma's layers that use others' keys load none of their own
-    let c = g.config();
     let shared = c.gemma.as_ref().map_or(c.layers, |gemma| gemma.own_kv)..c.layers;
     let names = shared.flat_map(|l| ["attn_k", "attn_v", "attn_k_norm"].map(|t| format!("blk.{l}.{t}.weight")));
     let unused: u64 = names.filter_map(|n| g.tensor(&n).ok().map(size)).sum();
@@ -1296,6 +1324,36 @@ mod tests {
             assert!(m.layers.iter().all(|l| l.router.as_ref().is_some_and(|r| r.kind == kind)));
             assert_eq!(m.budget, o.ram - (whole - half) - missing, "{kind:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With experts, a matrix of eight bits is held in six and counted so, if its rows are whole blocks of them.
+    #[test]
+    fn eight_bits_are_held_in_six() {
+        let family = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families/qwen35moe.gguf");
+        let dir = std::env::temp_dir().join(format!("phoenix-{}-six", std::process::id()));
+        crate::import::import(&family, &dir, |_, _| ()).unwrap();
+        let before = Gguf::open(&dir).unwrap();
+        // the same values in rows of 256: after its name and how many they are, its dimensions
+        let (name, mut file) = ("blk.0.attn_qkv.weight", std::fs::read(before.path()).unwrap());
+        let at = file.windows(name.len()).position(|w| w == name.as_bytes()).unwrap() + name.len() + 4;
+        file[at..][..16].copy_from_slice(&[256u64, 32].map(u64::to_le_bytes).concat());
+        std::fs::write(before.path(), &file).unwrap();
+        let gguf = Gguf::open(&dir).unwrap();
+        let (t, l) = (gguf.tensor(name).unwrap(), Loader { gguf: &gguf, file: sys::open_direct(gguf.path()).unwrap() });
+        let w = l.weight(name, 32, 256).unwrap();
+        assert_eq!((w.kind, w.data().len()), (Kind::Q6K, 32 * 210));
+        let (mut x, mut six, mut buf) = ([0.0; 256], [0; 210], Vec::new());
+        for (r, row) in file[t.offset as usize..][..t.bytes].chunks_exact(272).enumerate() {
+            k::dequantize(Kind::Q8_0, row, &mut x).unwrap();
+            k::q6k(&x, &mut six);
+            assert_eq!(w.row(r, &mut buf), six, "row {r}");
+        }
+        assert_eq!(held(t, gguf.config()), (w.kind, w.data().len()));
+        // 8704 bytes of the file and 6720 in memory, with a page to spare and up to a whole one
+        assert_eq!(dense_bytes(&before) - dense_bytes(&gguf), 4096);
+        // without experts to make room for, as it is
+        assert_eq!(held(t, &Config { experts: 0, ..gguf.config().clone() }), (Kind::Q8_0, t.bytes));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

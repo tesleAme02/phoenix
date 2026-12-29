@@ -55,6 +55,24 @@ fn dequantize_is_bit_exact() {
 }
 
 #[test]
+fn values_in_six_bits() {
+    let back = |x: &[f32]| {
+        let (mut six, mut y) = (vec![1; x.len() / 256 * 210], vec![1.0; x.len()]);
+        q6k(x, &mut six);
+        dequantize(Kind::Q6K, &six, &mut y).unwrap();
+        (six, y)
+    };
+    // what they can hold comes back as it was: 16 values with a code of -32, and among the 16 scales one of -128
+    let scale = |i: usize| [-128.0, 127.0, 3.0, 0.0, -50.0][i / 16 % 16 % 5] / 8.0;
+    let held: Vec<f32> = (0..1024).map(|i| scale(i) * if i % 16 == 3 { -32.0 } else { (i * 7919 % 64) as f32 - 32.0 }).collect();
+    assert_eq!(back(&held).1, held);
+    assert_eq!(back(&[0.0; 256]).1, [0.0; 256]);
+    // of any others, the bytes that the exam was taken with, on every machine
+    let sum = back(&noise(64 * 256, 5)).0.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    assert_eq!(sum, 0xcaaa9d04364c2382);
+}
+
+#[test]
 fn simd_equals_scalar() {
     // 4 weight rows
     for (kind, w, _) in golden() {
