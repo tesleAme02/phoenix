@@ -2,31 +2,42 @@
 //! heads give the members parts of different sizes, and often fewer than there are members; the
 //! positions, and the columns of what they give, are as many as one wants.
 
-use crate::kernels as k;
-use crate::team::Member;
-use half::f16;
+use crate::kernels::Store;
+use crate::team::{Member, Slots};
 use std::ops::Range;
 use std::sync::RwLock;
 
-/// Floats that a member writes and, after a barrier, any of them reads.
-type Buffers = Vec<RwLock<Vec<f32>>>;
+/// Numbers that a member writes and, after a barrier, any of them reads.
+type Buffers<T> = Vec<RwLock<Vec<T>>>;
 
 /// What the members of a team give one another, kept from a layer to the next: made and dropped with
 /// each, it left the allocator holding 100 MB more.
-pub(super) struct Attention {
-    /// The queries of each row for a head of keys, as `k::score4` takes them.
-    asked: Buffers,
-    /// The scores of all the rows' queries for a head of keys at some positions.
-    scores: Buffers,
+pub(super) struct Attention<T: Store> {
+    /// The queries of each row for a head of keys, as `T::sums` takes them.
+    asked: Buffers<T::Asked>,
+    /// What each query's products are to be multiplied by, and then the sums by its weights.
+    by: Slots,
+    /// The products of all the rows' queries for a head of keys at some positions, and those positions' scales.
+    sums: Buffers<f32>,
+    scales: Buffers<[f32; 2]>,
     /// Each query's weights for the positions that any row sees.
-    weights: Buffers,
+    weights: Buffers<f32>,
 }
 
-impl Attention {
+impl<T: Store> Attention<T> {
     /// For up to `rows` rows of `heads` queries, over up to `positions` positions.
-    pub(super) fn new(rows: usize, heads: usize, positions: usize) -> Attention {
-        let buffers = |n| (0..n).map(|_| RwLock::default()).collect();
-        Attention { asked: buffers(rows * heads), scores: buffers(heads * positions.div_ceil(32)), weights: buffers(rows * heads) }
+    pub(super) fn new(rows: usize, heads: usize, positions: usize) -> Attention<T> {
+        fn buffers<T>(n: usize) -> Buffers<T> {
+            (0..n).map(|_| RwLock::default()).collect()
+        }
+        let (queries, parts) = (rows * heads, heads * positions.div_ceil(32));
+        Attention {
+            asked: buffers(queries),
+            by: Slots::new(queries),
+            sums: buffers(parts),
+            scales: buffers(parts),
+            weights: buffers(queries),
+        }
     }
 
     /// What `k::attend` gives each row, to the bit: row s's queries are `per` of `d` values for each of
@@ -43,17 +54,20 @@ impl Attention {
         sees: &[Range<usize>],
         room: &mut Vec<f32>,
         ask: impl Fn(usize, &mut [f32]),
-        view: impl Fn(bool, Range<usize>, Range<usize>) -> Vec<&'a [f16]>,
+        view: impl Fn(bool, Range<usize>, Range<usize>) -> Vec<&'a [T]>,
         give: impl Fn(usize, &[f32]),
-    ) {
-        let (rows, fours) = (sees.len(), per.next_multiple_of(4));
+    ) where
+        T: 'a,
+    {
+        let (rows, fours, key) = (sees.len(), per.next_multiple_of(4), T::key(d));
         let seen = sees[0].start..sees[rows - 1].end;
         m.share(rows * kv_heads, |i| {
             room.resize(per * d, 0.0);
             ask(i, room);
+            room.chunks_exact_mut(d).enumerate().for_each(|(q, x)| self.by.put(i * per + q, &[T::round(x)]));
             let mut asked = self.asked[i].write().unwrap();
-            asked.resize(fours * d, 0.0);
-            asked.chunks_exact_mut(4 * d).zip(room.chunks(4 * d)).for_each(|(t, q)| k::turn4(t, q, d));
+            asked.resize(fours * d, T::Asked::default());
+            asked.chunks_exact_mut(4 * d).zip(room.chunks(4 * d)).for_each(|(t, q)| T::turn(t, q, d));
         });
 
         // some positions for all the rows at once, so that their keys come from memory once
@@ -62,25 +76,30 @@ impl Attention {
             let (t, h) = (&blocks[i / kv_heads], i % kv_heads);
             let asked: Vec<_> = (0..rows).map(|s| self.asked[s * kv_heads + h].read().unwrap()).collect();
             let asked: Vec<_> = asked.iter().flat_map(|q| q.chunks_exact(4 * d)).collect();
-            let mut scores = self.scores[i].write().unwrap();
-            scores.resize(rows * fours * t.len(), 0.0);
-            let keys = view(true, h * d..(h + 1) * d, seen.start + t.start..seen.start + t.end);
-            k::score4(&mut scores, &asked, &keys, d, 1.0);
+            let (mut sums, mut scales) = (self.sums[i].write().unwrap(), self.scales[i].write().unwrap());
+            sums.resize(rows * fours * t.len(), 0.0);
+            scales.clear();
+            let keys = view(true, h * key..(h + 1) * key, seen.start + t.start..seen.start + t.end);
+            T::sums(&mut sums, &asked, &keys, d);
+            T::scales(&keys, d, &mut scales);
         });
 
         m.share(rows * kv_heads * per, |i| {
             let (s, h, one) = (i / per / kv_heads, i / per % kv_heads, i % per);
-            let mut weights = self.weights[i].write().unwrap();
+            let (mut weights, mut scales) = (self.weights[i].write().unwrap(), Vec::new());
             weights.clear();
             for (b, t) in blocks.iter().enumerate() {
-                let scores = self.scores[b * kv_heads + h].read().unwrap();
-                weights.extend_from_slice(&scores[(s * fours + one) * t.len()..][..t.len()]);
+                let sums = self.sums[b * kv_heads + h].read().unwrap();
+                weights.extend_from_slice(&sums[(s * fours + one) * t.len()..][..t.len()]);
+                scales.extend_from_slice(&self.scales[b * kv_heads + h].read().unwrap());
             }
             // a position that the row does not see adds nothing
-            let (from, to) = (sees[s].start - seen.start, sees[s].end - seen.start);
-            weights[..from].fill(0.0);
-            weights[to..].fill(0.0);
-            k::softmax(&mut weights[from..to]);
+            let see = sees[s].start - seen.start..sees[s].end - seen.start;
+            weights[..see.start].fill(0.0);
+            weights[see.end..].fill(0.0);
+            let mut by = [0.0];
+            self.by.get(i, &mut by);
+            self.by.put(i, &[T::weigh(&mut weights[see.clone()], by[0], scales.get(see).unwrap_or_default())]);
         });
 
         let columns = columns(d, kv_heads, m.members());
@@ -89,8 +108,10 @@ impl Attention {
             let at = |q: usize| (q / per * kv_heads + h) * per + q % per;
             let weights: Vec<_> = (0..rows * per).map(|q| self.weights[at(q)].read().unwrap()).collect();
             let weights: Vec<_> = weights.iter().map(|w| &w[..]).collect();
+            let mut by = vec![0.0; rows * per];
+            by.iter_mut().enumerate().for_each(|(q, by)| self.by.get(at(q), std::slice::from_mut(by)));
             room.resize(rows * per * r.len(), 0.0);
-            k::mix4(room, &weights, &view(false, h * d + r.start..h * d + r.end, seen.clone()), r.len());
+            T::mix(room, &weights, &by, &view(false, h * d + r.start..h * d + r.end, seen.clone()), r.len());
             // a whole head may have no whole 32s: a row's that share keys go together
             let some = if r.len() == d { per } else { 1 };
             room.chunks_exact(some * r.len()).enumerate().for_each(|(i, y)| give(at(i * some) * d + r.start, y));
@@ -113,20 +134,29 @@ fn columns(d: usize, kv_heads: usize, members: usize) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::team::{Slots, team};
+    use crate::kernels as k;
+    use crate::team::team;
+    use half::f16;
 
     /// Whatever the rows, the threads and the positions that each row sees, and so however the parts fall, each
     /// query takes what `attend` gives it by itself.
     #[test]
     fn attention_in_parts_is_that_of_each_query() {
+        in_parts_as_whole::<f16>();
+        in_parts_as_whole::<i8>();
+    }
+
+    fn in_parts_as_whole<T: Store>() {
         let noise = |n: usize, by: usize| (0..n).map(|i| ((i * by + by) * 7919 % 4001) as f32 * 5e-4 - 1.0).collect::<Vec<f32>>();
-        let halves = |x: Vec<f32>| x.into_iter().map(f16::from_f32).collect::<Vec<_>>();
         // heads of keys, the queries for each, and their values
         for [kv_heads, per, hd] in [[2, 4, 64], [1, 2, 32], [3, 5, 96], [2, 2, 20]] {
-            let kv = kv_heads * hd;
-            let (keys, values) = (halves(noise(700 * kv, 3)), halves(noise(700 * kv, 11)));
-            let view = |of_keys: bool, part: Range<usize>, t: Range<usize>| -> Vec<&[f16]> {
-                let all = if of_keys { &keys } else { &values };
+            let (kv, key) = (kv_heads * hd, T::key(hd));
+            let (mut keys, mut values) = (vec![T::default(); 700 * kv_heads * key], vec![T::default(); 700 * kv]);
+            let rows = keys.chunks_exact_mut(key).zip(values.chunks_exact_mut(hd));
+            let floats = (noise(700 * kv, 3), noise(700 * kv, 11));
+            floats.0.chunks_exact(hd).zip(floats.1.chunks_exact(hd)).zip(rows).for_each(|((key, value), (k, v))| T::keep(key, value, k, v));
+            let view = |of_keys: bool, part: Range<usize>, t: Range<usize>| -> Vec<&[T]> {
+                let (all, kv) = if of_keys { (&keys, kv_heads * key) } else { (&values, kv) };
                 all.chunks_exact(kv).skip(t.start).take(t.len()).map(|x| &x[part.clone()]).collect()
             };
             for (threads, len, rows, window) in
@@ -136,10 +166,11 @@ mod tests {
                 let q = noise(rows * kv * per, 5);
                 let mut want = vec![0.0; q.len()];
                 for (i, (y, q)) in want.chunks_exact_mut(per * hd).zip(q.chunks_exact(per * hd)).enumerate() {
-                    let (see, part) = (&sees[i / kv_heads], i % kv_heads * hd..(i % kv_heads + 1) * hd);
-                    k::attend(y, q, &view(true, part.clone(), see.clone()), &view(false, part, see.clone()), hd, 1.0);
+                    let (see, h) = (&sees[i / kv_heads], i % kv_heads);
+                    let (keys, values) = (view(true, h * key..(h + 1) * key, see.clone()), view(false, h * hd..(h + 1) * hd, see.clone()));
+                    k::attend(y, q, &keys, &values, hd, 1.0);
                 }
-                let (attention, into) = (Attention::new(rows, kv_heads * per, 700), Slots::new(q.len()));
+                let (attention, into) = (Attention::<T>::new(rows, kv_heads * per, 700), Slots::new(q.len()));
                 rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
                     team(|m| {
                         let ask = |i: usize, to: &mut [f32]| to.copy_from_slice(&q[i * per * hd..][..per * hd]);

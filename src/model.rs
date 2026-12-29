@@ -11,6 +11,7 @@ use crate::metal;
 use crate::reader::{self, Reader};
 use crate::sys::{self, AlignedBuf, Room};
 use crate::{Error, Result};
+use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::fs::File;
@@ -567,7 +568,8 @@ impl Model {
         if let (Some(g), Some(drafter), Some(&last)) = (&self.gemma, &self.drafter, ids.first()) {
             let (c, embed, copy) = (&self.c, (&self.embed, &self.output), ids.split_off(1));
             let h = &self.states[draft.row() * c.hidden..][..c.hidden];
-            ids.extend(self.pool.install(|| drafter.guess(c, g, embed, h, last, pos, left.saturating_sub(1), &copy)));
+            let guess = if c.codes() { Drafter::guess::<i8> } else { Drafter::guess::<f16> };
+            ids.extend(self.pool.install(|| guess(drafter, c, g, embed, h, last, pos, left.saturating_sub(1), &copy)));
         }
         if let Some(guesses) = ids.iter().skip(1).position(|id| stops.contains(id)) {
             ids.truncate(1 + guesses);
@@ -839,7 +841,8 @@ impl Model {
         let mut x = vec![0.0; ids.len() * self.c.hidden];
         self.embed.rows(&self.output, ids, &mut x)?;
         let Some(g) = &mut self.gemma else { unreachable!("a Gemma") };
-        g.run(&self.c, &self.output, ids, x, pos, outputs, stop)
+        let run = if self.c.codes() { Gemma::run::<i8> } else { Gemma::run::<f16> };
+        run(g, &self.c, &self.output, ids, x, pos, outputs, stop)
     }
 
     /// Every layer over a chunk: the last one's output.
@@ -901,8 +904,8 @@ impl Model {
         heads(&mut key, c.kv_heads, &layer.k_norm);
         for s in 0..rows {
             let (b, at) = ((pos + s) / KV_STEP, (pos + s) % KV_STEP * kv);
-            layer.keys[b].halves_mut()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
-            layer.values[b].halves_mut()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
+            layer.keys[b].numbers_mut::<f16>()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
+            layer.values[b].numbers_mut::<f16>()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
         }
         let len = pos + rows;
         let keys: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.keys, h, len, kv, hd)).collect();
@@ -984,8 +987,8 @@ impl Model {
 }
 
 /// A head's keys or values so far: a row of halves a position, where the conversation keeps them.
-fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[half::f16]> {
-    (0..len).map(|t| &blocks[t / KV_STEP].halves()[t % KV_STEP * kv + h * hd..][..hd]).collect()
+fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[f16]> {
+    (0..len).map(|t| &blocks[t / KV_STEP].numbers()[t % KV_STEP * kv + h * hd..][..hd]).collect()
 }
 
 /// The scores after each of these states of the last layer, or after the first `SCORED`; those after the
@@ -1103,7 +1106,7 @@ fn expert_a_layer(g: &Gguf) -> u64 {
 fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
     if let Some(g) = &c.gemma {
         let (len, ring) = (len.next_multiple_of(KV_STEP), gemma::ring(g, chunk) + g.window - 1);
-        let kept = |l: usize| if g.local[l] { ring } else { len } * c.kv_heads * c.head_dim_of(l) * 4;
+        let kept = |l: usize| if g.local[l] { ring } else { len } * gemma::position_bytes(c, l).iter().sum::<usize>();
         return (0..g.own_kv).map(kept).sum::<usize>() as u64;
     }
     let kv = (len.next_multiple_of(KV_STEP) * c.attending() * c.kv_heads * c.head_dim * 4) as u64;
@@ -1265,7 +1268,8 @@ mod tests {
     fn gemma_e4b() -> Config {
         use crate::gguf::{Arch, Gemma};
         let local = (0..42).map(|l| l % 6 != 5).collect();
-        let gemma = Gemma { window: 512, local, own_kv: 24, head_dim_local: 256, theta_local: 1e4, per_layer: 256, softcap: 30.0 };
+        let gemma =
+            Gemma { window: 512, local, own_kv: 24, head_dim_local: 256, theta_local: 1e4, per_layer: 256, softcap: 30.0, codes: false };
         Config {
             arch: Arch::Gemma4,
             layers: 42,
@@ -1292,12 +1296,15 @@ mod tests {
     /// since then of the last tokens (`gemma::Known`).
     #[test]
     fn scratch_holds_what_gemma_needed() {
-        let c = gemma_e4b();
+        let mut c = gemma_e4b();
         for (rows, needed) in [(1, 172_000_000), (1024, 272_000_000)] {
             assert_fits(&c, rows, needed, 80_000_000);
         }
         // the 4 global layers that keep keys and values, 2 heads of 512 halves each for both; and the
         // 20 local ones, rings of 512 + 1024 + 256 positions of 2 heads of 256, and a copy of 511
         assert_eq!(conversation_bytes(&c, 8192, 1024), (4 * 8192 * 2 * 2 * 512 * 2 + 20 * (1792 + 511) * 2 * 2 * 256 * 2) as u64);
+        // in int8, a byte for each value, and two scales a head
+        c.gemma.as_mut().unwrap().codes = true;
+        assert_eq!(conversation_bytes(&c, 8192, 1024), (4 * 8192 * 2 * (2 * 512 + 8) + 20 * (1792 + 511) * 2 * (2 * 256 + 8)) as u64);
     }
 }

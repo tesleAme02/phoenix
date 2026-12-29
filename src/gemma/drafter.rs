@@ -3,10 +3,10 @@
 //! and starts from the state that gave the last token. Gemma checks its guesses together, in one pass
 //! over the weights, so what it writes does not change; only how soon.
 
-use super::{Attention, Gemma, Input, head, products};
+use super::{Attention, Gemma, Input, head, products, widths};
 use crate::Result;
 use crate::gguf::{Config, Gguf, Kind};
-use crate::kernels as k;
+use crate::kernels::{self as k, Store};
 use crate::model::{Embedding, Weight, add, normed};
 use crate::safetensors::Tensors;
 use crate::team::{Member, Slots, team};
@@ -175,10 +175,10 @@ impl Drafter {
     /// The tokens that likely follow `last`: `copy`, which followed the same words before, if it guesses
     /// so too; otherwise its own guesses, up to `most`, and none that is not sure enough. Gemma, `g`,
     /// holds the `pos` tokens before `last`, and `h` is the state that gave it. `embed` and `output` are
-    /// for Gemma's embedding. By a team of the pool's threads, as `Gemma::few`: what each member does on
-    /// its own is little, and gives them all the same.
+    /// for Gemma's embedding, and the conversation is kept in `T`. By a team of the pool's threads, as
+    /// `Gemma::few`: what each member does on its own is little, and gives them all the same.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn guess(
+    pub(crate) fn guess<T: Store>(
         &self,
         c: &Config,
         g: &Gemma,
@@ -196,7 +196,7 @@ impl Drafter {
         let widest = widest.max(self.post.rows + self.groups.rows).max(GROUPS * group);
         let heads = self.layers.iter().map(|l| l.q.rows / l.q_norm.len()).max().unwrap_or(0);
         let slots = [Slots::new(widest), Slots::new(widest)];
-        let attention = Attention::new(1, heads, pos);
+        let attention = Attention::<T>::new(1, heads, pos);
         let mut done = team(|m| {
             let t = Turns { m, slots: &slots, turn: Cell::new(0), attention: &attention };
             let (mut h, mut last, mut sure, mut ids) = (h.to_vec(), last, 1.0, Vec::new());
@@ -256,14 +256,14 @@ impl Drafter {
 
 /// A member of the team, and what all of them write in parts and read whole, by turns: who still reads
 /// one when another writes the next is done with it before anyone writes in it again.
-struct Turns<'a> {
+struct Turns<'a, T: Store> {
     m: &'a Member<'a>,
     slots: &'a [Slots; 2],
     turn: Cell<usize>,
-    attention: &'a Attention,
+    attention: &'a Attention<T>,
 }
 
-impl Turns<'_> {
+impl<T: Store> Turns<'_, T> {
     /// The `n` values that the members write with `f`.
     fn whole(&self, n: usize, f: impl FnOnce(&Slots)) -> Vec<f32> {
         let into = &self.slots[self.turn.replace(1 - self.turn.get())];
@@ -288,7 +288,7 @@ impl Turns<'_> {
 impl Layer {
     /// The state `x` after the layer, with Gemma's keys and values of the positions before `pos`, that
     /// of the last token.
-    fn run(&self, t: &Turns, c: &Config, g: &Gemma, x: &mut [f32], pos: usize, angles: &[Vec<(f32, f32)>; 2]) {
+    fn run<T: Store>(&self, t: &Turns<T>, c: &Config, g: &Gemma, x: &mut [f32], pos: usize, angles: &[Vec<(f32, f32)>; 2]) {
         let shape = c.gemma.as_ref().expect("a Gemma");
         let (hd, local) = (self.q_norm.len(), self.q_norm.len() == shape.head_dim_local);
         let mut q = t.mul(&normed(x, &self.norm, EPS), &[&self.q]);
@@ -297,12 +297,15 @@ impl Layer {
             k::rope(h, &angles[local as usize]);
         }
         // those of the last layer of its kind that keeps them
-        let src = &g.layers[shape.own_kv - if local { 2 } else { 1 }];
-        let (kv, share) = (c.kv_heads * hd, q.len() / c.kv_heads);
+        let l = shape.own_kv - if local { 2 } else { 1 };
+        let (src, [keys, values], share) = (&g.layers[l], widths::<T>(c, l), q.len() / c.kv_heads);
         let from = if local { (pos + 1).saturating_sub(shape.window) } else { 0 };
         let a = t.whole(q.len(), |into| {
             let ask = |h: usize, to: &mut [f32]| to.copy_from_slice(&q[h * share..][..share]);
-            let view = |of_keys: bool, part, t| head(if of_keys { &src.keys } else { &src.values }, g.ring, local, kv, part, t);
+            let view = |of_keys: bool, part, t| {
+                let (bufs, kv) = if of_keys { (&src.keys, keys) } else { (&src.values, values) };
+                head(bufs, g.ring, local, kv, part, t)
+            };
             let shape = [c.kv_heads, share / hd, hd];
             t.attention.run(t.m, shape, std::slice::from_ref(&(from..pos)), &mut Vec::new(), ask, view, |at, y| into.put(at, y));
         });

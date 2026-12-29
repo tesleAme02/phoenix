@@ -10,13 +10,12 @@ use attention::Attention;
 pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
 
 use crate::gguf::{Config, Kind};
-use crate::kernels::{self as k, Activations};
+use crate::kernels::{self as k, Activations, Store};
 use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, gated, normed};
-use crate::sys::{AlignedBuf, Room, bytes_mut};
+use crate::sys::{AlignedBuf, Number, Room};
 use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
 use half::f16;
-use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -53,7 +52,7 @@ struct Layer {
     proj: Weight,
     post_norm: Vec<f32>,
     scale: f32,
-    /// f16 [position][kv head][head_dim]: blocks of KV_STEP positions in a global layer, one ring of
+    /// `Store` [position][kv head][head_dim]: blocks of KV_STEP positions in a global layer, one ring of
     /// positions in a local one.
     keys: Vec<AlignedBuf>,
     values: Vec<AlignedBuf>,
@@ -154,11 +153,11 @@ impl Known {
 }
 
 /// What the local layers that keep their keys held of the window before `at`, which an answer longer
-/// than their rings takes from them: keys and values, f16 [position][kv head][head_dim], a layer.
+/// than their rings takes from them: the bytes of the keys and of the values, a layer.
 #[derive(Default)]
 struct Kept {
     at: usize,
-    layers: Vec<(Vec<f16>, Vec<f16>)>,
+    layers: Vec<[Vec<u8>; 2]>,
 }
 
 /// Where each different token of `ids` is first, and which of them each one of `ids` is.
@@ -179,7 +178,18 @@ pub(crate) fn ring(g: &crate::gguf::Gemma, chunk: usize) -> usize {
     g.window + chunk.max(1) + KV_STEP
 }
 
-/// Where position `t` is in a layer's keys and values, a position `kv` halves: its buffer, and where
+/// The bytes that a position's keys take in layer `l`, and those of its values.
+pub(crate) fn position_bytes(c: &Config, l: usize) -> [usize; 2] {
+    if c.codes() { widths::<i8>(c, l) } else { widths::<f16>(c, l).map(|halves| 2 * halves) }
+}
+
+/// How many `T` a position's keys take in layer `l`, and its values.
+fn widths<T: Store>(c: &Config, l: usize) -> [usize; 2] {
+    let d = c.head_dim_of(l);
+    [T::key(d), d].map(|head| c.kv_heads * head)
+}
+
+/// Where position `t` is in a layer's keys or values, a position of `kv` numbers: its buffer, and where
 /// in it. A local layer has one ring of `ring` positions.
 fn place(ring: usize, local: bool, t: usize, kv: usize) -> (usize, usize) {
     match local {
@@ -188,12 +198,12 @@ fn place(ring: usize, local: bool, t: usize, kv: usize) -> (usize, usize) {
     }
 }
 
-/// The halves `part` of every position in `positions`, wherever a layer keeps them.
-fn head(bufs: &[AlignedBuf], ring: usize, local: bool, kv: usize, part: Range<usize>, positions: Range<usize>) -> Vec<&[f16]> {
+/// The numbers `part` of every position in `positions`, wherever a layer keeps them.
+fn head<T: Number>(bufs: &[AlignedBuf], ring: usize, local: bool, kv: usize, part: Range<usize>, positions: Range<usize>) -> Vec<&[T]> {
     positions
         .map(|t| {
             let (b, at) = place(ring, local, t, kv);
-            &bufs[b].halves()[at..][part.clone()]
+            &bufs[b].numbers()[at..][part.clone()]
         })
         .collect()
 }
@@ -292,8 +302,14 @@ impl<'a> Input<'a> {
     }
 }
 
-/// A few rows' keys and values in a layer, in f16 as the conversation keeps them.
-type NewKv = (Vec<f16>, Vec<f16>);
+/// A few rows' keys in a layer and their values, as the conversation keeps them.
+type NewKv<T> = [Vec<T>; 2];
+
+/// Some positions' keys and values, a head of `d` values after another, as a conversation keeps them.
+fn keep<T: Store>(key: &[f32], value: &[f32], d: usize, keys: &mut [T], values: &mut [T]) {
+    let to = keys.chunks_exact_mut(T::key(d)).zip(values.chunks_exact_mut(d));
+    key.chunks_exact(d).zip(value.chunks_exact(d)).zip(to).for_each(|((key, value), (k, v))| T::keep(key, value, k, v));
+}
 
 /// The rows of each weight of `ws` . the few rows of `input`, one of these after another from the
 /// weight's place in `into`: in parts of `k::GRAIN` rows that the team shares.
@@ -388,12 +404,12 @@ impl Gemma {
         let g = c.gemma.as_ref().expect("a Gemma");
         let steps = len.div_ceil(KV_STEP);
         for (i, layer) in self.layers.iter_mut().enumerate().take(g.own_kv) {
-            let position = c.kv_heads * c.head_dim_of(i) * 2;
-            let (blocks, bytes) = if g.local[i] { (1, self.ring * position) } else { (steps, KV_STEP * position) };
-            for b in [&mut layer.keys, &mut layer.values] {
+            let (blocks, positions) = if g.local[i] { (1, self.ring) } else { (steps, KV_STEP) };
+            for (b, position) in [&mut layer.keys, &mut layer.values].into_iter().zip(position_bytes(c, i)) {
                 b.truncate(blocks);
                 while b.len() < blocks {
-                    b.push(AlignedBuf::new(bytes).map_err(|e| Error::OutOfMemory(format!("the conversation: {e}")))?);
+                    let buf = AlignedBuf::new(positions * position);
+                    b.push(buf.map_err(|e| Error::OutOfMemory(format!("the conversation: {e}")))?);
                 }
             }
         }
@@ -408,9 +424,8 @@ impl Gemma {
         let mut kept = self.kept.take().unwrap_or_default();
         let locals: Vec<_> = self.layers.iter().enumerate().take(g.own_kv).filter(|&(i, _)| g.local[i]).collect();
         kept.layers.resize_with(locals.len(), Default::default);
-        for ((i, layer), (keys, values)) in locals.into_iter().zip(&mut kept.layers) {
-            let kv = c.kv_heads * c.head_dim_of(i);
-            for (copy, bufs) in [(keys, &layer.keys), (values, &layer.values)] {
+        for ((i, layer), copies) in locals.into_iter().zip(&mut kept.layers) {
+            for ((copy, bufs), kv) in copies.iter_mut().zip([&layer.keys, &layer.values]).zip(position_bytes(c, i)) {
                 copy.clear();
                 copy.reserve_exact((at - from) * kv);
                 head(bufs, self.ring, true, kv, 0..kv, from..at).into_iter().for_each(|h| copy.extend_from_slice(h));
@@ -433,11 +448,9 @@ impl Gemma {
         copy.layers.resize_with((0..g.own_kv).filter(|&i| g.local[i]).count(), Default::default);
         self.kept = kept.map(|at| {
             copy.at = at;
-            for (i, (keys, values)) in (0..g.own_kv).filter(|&i| g.local[i]).zip(&mut copy.layers) {
-                let len = at.min(g.window - 1) * c.kv_heads * c.head_dim_of(i);
-                for copy in [keys, values] {
-                    copy.resize(len, f16::ZERO);
-                }
+            for (i, copies) in (0..g.own_kv).filter(|&i| g.local[i]).zip(&mut copy.layers) {
+                let positions = at.min(g.window - 1);
+                copies.iter_mut().zip(position_bytes(c, i)).for_each(|(copy, kv)| copy.resize(positions * kv, 0));
             }
             copy
         });
@@ -456,9 +469,7 @@ impl Gemma {
                 }
             }
         }
-        for (keys, values) in self.kept.iter_mut().flat_map(|k| &mut k.layers) {
-            rings.extend([bytes_mut(keys), bytes_mut(values)]);
-        }
+        rings.extend(self.kept.iter_mut().flat_map(|k| k.layers.iter_mut().flatten()).map(|copy| &mut copy[..]));
     }
 
     /// Goes back to the first `len` positions if the rings still hold the window before them; to
@@ -474,12 +485,11 @@ impl Gemma {
         };
         let from = kept.at.saturating_sub(g.window - 1);
         let locals = self.layers.iter_mut().enumerate().take(g.own_kv).filter(|(i, _)| g.local[*i]);
-        for ((i, layer), (keys, values)) in locals.zip(&kept.layers) {
-            let kv = c.kv_heads * c.head_dim_of(i);
-            for (copy, bufs) in [(keys, &mut layer.keys), (values, &mut layer.values)] {
+        for ((i, layer), copies) in locals.zip(&kept.layers) {
+            for ((copy, bufs), kv) in copies.iter().zip([&mut layer.keys, &mut layer.values]).zip(position_bytes(c, i)) {
                 for (t, h) in (from..kept.at).zip(copy.chunks_exact(kv)) {
                     let (b, at) = place(self.ring, true, t, kv);
-                    bufs[b].halves_mut()[at..][..kv].copy_from_slice(h);
+                    bufs[b][at..][..kv].copy_from_slice(h);
                 }
             }
         }
@@ -499,9 +509,9 @@ impl Gemma {
 
     /// The layers over a part of a conversation: `ids` after `pos` tokens, with `x` their rows of
     /// the embedding; `output` holds it, for `Embedding::rows`. What the last layer gives for the
-    /// last `outputs` rows, or None if `stop` said so.
+    /// last `outputs` rows, or None if `stop` said so. The conversation is kept in `T`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run(
+    pub(crate) fn run<T: Store>(
         &mut self,
         c: &Config,
         output: &Weight,
@@ -570,13 +580,14 @@ impl Gemma {
             if stop() {
                 return Ok(None);
             }
-            let (x, new) = self.few(c, x, &ple, outputs, pos, [&global_angles, &local_angles]);
-            for (l, (keys, values)) in new.into_iter().enumerate().filter_map(|(l, kv)| kv.map(|kv| (l, kv))) {
-                let kv = c.kv_heads * c.head_dim_of(l);
-                for (t, (key, value)) in (pos..).zip(keys.chunks_exact(kv).zip(values.chunks_exact(kv))) {
-                    let (b, at) = place(self.ring, g.local[l], t, kv);
-                    self.layers[l].keys[b].halves_mut()[at..][..kv].copy_from_slice(key);
-                    self.layers[l].values[b].halves_mut()[at..][..kv].copy_from_slice(value);
+            let (x, new) = self.few::<T>(c, x, &ple, outputs, pos, [&global_angles, &local_angles]);
+            for (l, new) in new.into_iter().enumerate().filter_map(|(l, kv)| kv.map(|kv| (l, kv))) {
+                let layer = &mut self.layers[l];
+                for ((new, bufs), kv) in new.iter().zip([&mut layer.keys, &mut layer.values]).zip(widths::<T>(c, l)) {
+                    for (t, new) in (pos..).zip(new.chunks_exact(kv)) {
+                        let (b, at) = place(self.ring, g.local[l], t, kv);
+                        bufs[b].numbers_mut()[at..][..kv].copy_from_slice(new);
+                    }
                 }
             }
             return Ok(Some(if outputs == 0 { Vec::new() } else { x }));
@@ -625,14 +636,14 @@ impl Gemma {
                 heads(&mut key, c.kv_heads, &layer.k_norm);
                 let ones = vec![1.0; hd];
                 value.par_chunks_exact_mut(hd).with_min_len(SMALL / hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
-                let kv = c.kv_heads * hd;
-                for s in 0..n {
-                    let (b, at) = place(ring, local, pos + first + s, kv);
-                    layer.keys[b].halves_mut()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
-                    layer.values[b].halves_mut()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
+                let (kv, [keys, values]) = (c.kv_heads * hd, widths::<T>(c, l));
+                for (t, (key, value)) in (pos + first..).zip(key.chunks_exact(kv).zip(value.chunks_exact(kv))) {
+                    let ((b, k), (_, v)) = (place(ring, local, t, keys), place(ring, local, t, values));
+                    let kept = (&mut layer.keys[b].numbers_mut()[k..][..keys], &mut layer.values[b].numbers_mut()[v..][..values]);
+                    keep::<T>(key, value, hd, kept.0, kept.1);
                 }
             }
-            let attended = self.attend(c, l, &q, pos + first, n);
+            let attended = self.attend::<T>(c, l, &q, pos + first, n);
             drop(q);
             let layer = &self.layers[l];
             let o = Input::new(&attended, c.heads * hd, wide, &[&layer.out]).mul(&layer.out);
@@ -665,11 +676,11 @@ impl Gemma {
 
     /// `run`'s layers over up to `k::FEW` rows from `pos`, as in writing, by a team of the pool's
     /// threads: each takes parts of every product as it is free, and does on its own what is between
-    /// products, which is little, so that none waits for one doing it. The rows' keys and values, in
-    /// f16, are not written in the conversation but given back, a layer that keeps them each;
+    /// products, which is little, so that none waits for one doing it. The rows' keys and values are not
+    /// written in the conversation but given back as it keeps them, a layer that keeps them each;
     /// attention takes them after the positions before. `angles`: each row's in the global layers,
     /// and in the local ones. The same bits as the layers over a part.
-    fn few(
+    fn few<T: Store>(
         &self,
         c: &Config,
         x: Vec<f32>,
@@ -677,7 +688,7 @@ impl Gemma {
         outputs: usize,
         pos: usize,
         angles: [&[Vec<(f32, f32)>]; 2],
-    ) -> (Vec<f32>, Vec<Option<NewKv>>) {
+    ) -> (Vec<f32>, Vec<Option<NewKv<T>>>) {
         let g = c.gemma.as_ref().expect("a Gemma");
         let (d, p, wide, ring) = (c.hidden, g.per_layer, self.wide, self.ring);
         let (rows, all) = (x.len() / d, c.layers * p);
@@ -690,14 +701,14 @@ impl Gemma {
         let qkv = Slots::new(rows * (c.heads + 2 * c.kv_heads) * widest);
         let wide_x = Slots::new(rows * d);
         let (next, inner) = (Shared::new(rows * longest, wide), Shared::new(rows * inner_rows.max(p), wide));
-        let attention = Attention::new(rows, c.heads, pos + rows);
+        let attention = Attention::<T>::new(rows, c.heads, pos + rows);
         // the layers that keep no keys are left out if no scores are asked for
         let layers = if outputs == 0 { g.own_kv } else { c.layers };
         let mut done = team(|m| {
             // of x's rows, only this member's go on from layer to layer: the steps of each row by itself,
             // its norms, its sums and its rounding, are one member's
             let mut x = x.clone();
-            let mut new: Vec<Option<NewKv>> = vec![None; c.layers];
+            let mut new: Vec<Option<NewKv<T>>> = vec![None; c.layers];
             // made once for the step and not for each layer: see `Attention`
             let (mut input, mut h, mut room) = (Input::default(), vec![0.0; longest], Vec::new());
             let (mut gated, mut upped) = ([0.0; k::FEW * k::GRAIN], [0.0; k::FEW * k::GRAIN]);
@@ -751,21 +762,19 @@ impl Gemma {
                     heads(&mut key, &layer.k_norm);
                     let ones = vec![1.0; hd];
                     value.chunks_exact_mut(hd).for_each(|v| k::rms_norm(v, &ones, c.eps));
-                    let half = |v: &[f32]| {
-                        let mut h = vec![f16::ZERO; v.len()];
-                        h.convert_from_f32_slice(v);
-                        h
-                    };
-                    new[l] = Some((half(&key), half(&value)));
+                    let [mut keys, mut values] = widths::<T>(c, l).map(|kv| vec![T::default(); n * kv]);
+                    keep(&key, &value, hd, &mut keys, &mut values);
+                    new[l] = Some([keys, values]);
                 }
 
                 let src = c.kv_source(l);
-                let (keys, values) = new[src].as_ref().expect("the keys of this layer or one before");
+                let new = new[src].as_ref().expect("the keys of this layer or one before");
                 let from = |end: usize| if local { end.saturating_sub(g.window) } else { 0 };
                 let sees: Vec<_> = (pos + skip + 1..=pos + rows).map(|end| from(end)..end).collect();
                 // `part` of the keys, or of the values, at the positions `t`
+                let ([keys, values], [new_keys, new_values], src) = (widths::<T>(c, src), new, &self.layers[src]);
                 let view = |of_keys: bool, part: Range<usize>, t: Range<usize>| {
-                    let (bufs, new) = if of_keys { (&self.layers[src].keys, keys) } else { (&self.layers[src].values, values) };
+                    let (bufs, new, kv) = if of_keys { (&src.keys, new_keys, keys) } else { (&src.values, new_values, values) };
                     let mut seen = head(bufs, ring, local, kv, part.clone(), t.start.min(pos)..t.end.min(pos));
                     seen.extend((t.start.max(pos)..t.end.max(pos)).map(|t| &new[(t - pos) * kv..][part.clone()]));
                     seen
@@ -847,16 +856,16 @@ impl Gemma {
 
     /// Layer `l`'s queries `q`, of the `n` positions from `first`, over the keys and values that it
     /// uses: its own, or another's. The scale is 1: the norms of queries and keys do its work.
-    fn attend(&self, c: &Config, l: usize, q: &[f32], first: usize, n: usize) -> Vec<f32> {
+    fn attend<T: Store>(&self, c: &Config, l: usize, q: &[f32], first: usize, n: usize) -> Vec<f32> {
         let g = c.gemma.as_ref().expect("a Gemma");
         let (hd, local, src) = (c.head_dim_of(l), g.local[l], &self.layers[c.kv_source(l)]);
         // a local layer sees its window: the 511 positions before, and its own
         let window = if local { g.window } else { usize::MAX };
         let positions = (first + 1).saturating_sub(window)..first + n;
-        let view = |bufs, h| head(bufs, self.ring, local, c.kv_heads * hd, h * hd..h * hd + hd, positions.clone());
-        let keys: Vec<_> = (0..c.kv_heads).map(|h| view(&src.keys, h)).collect();
-        let values: Vec<_> = (0..c.kv_heads).map(|h| view(&src.values, h)).collect();
-        k::attention(q, &keys, &values, 1.0, n, window)
+        let heads = |bufs, d: usize| -> Vec<Vec<&[T]>> {
+            (0..c.kv_heads).map(|h| head(bufs, self.ring, local, c.kv_heads * d, h * d..h * d + d, positions.clone())).collect()
+        };
+        k::attention(q, &heads(&src.keys, T::key(hd)), &heads(&src.values, hd), 1.0, n, window)
     }
 }
 

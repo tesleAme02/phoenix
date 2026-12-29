@@ -86,6 +86,9 @@ pub struct Gemma {
     pub per_layer: usize,
     /// The scores are `softcap · tanh(score / softcap)`; 0 for none.
     pub softcap: f32,
+    /// Whether the weights of its attention are of whole numbers, which round to 8 bits what they take
+    /// and what they give: a conversation's keys and values are kept so then, and not in f16.
+    pub codes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +129,10 @@ impl Config {
     /// The size of layer `l`'s heads.
     pub fn head_dim_of(&self, l: usize) -> usize {
         self.gemma.as_ref().filter(|g| g.local[l]).map_or(self.head_dim, |g| g.head_dim_local)
+    }
+    /// Whether a conversation's keys and values are kept in int8.
+    pub fn codes(&self) -> bool {
+        self.gemma.as_ref().is_some_and(|g| g.codes)
     }
     /// The layer whose keys and values layer `l` uses.
     pub fn kv_source(&self, l: usize) -> usize {
@@ -453,6 +460,9 @@ impl Gguf {
             false => Vec::new(),
         };
         config.vocab = tensors.get("token_embd.weight").ok_or_else(|| bad("GGUF: no token_embd.weight"))?.rows;
+        if let Some(g) = &mut config.gemma {
+            g.codes = tensors.get("blk.0.attn_q.weight").is_some_and(|t| t.kind.is_whole());
+        }
         Ok(Gguf { path, size, config, tensors, packed })
     }
 
@@ -576,6 +586,7 @@ pub(crate) fn config(arch: Arch, kv: &HashMap<String, Value>) -> Result<Config> 
                 theta_local: float("rope.freq_base_swa")?,
                 per_layer: int("embedding_length_per_layer_input", 1 << 16)?,
                 softcap: float("final_logit_softcapping").unwrap_or(0.0),
+                codes: false,
                 local,
             };
             // what the computation takes for granted: values as wide as keys, whole heads turning,

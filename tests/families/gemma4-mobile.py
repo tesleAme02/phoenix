@@ -9,8 +9,10 @@ keeps its scores only. With a folder, it writes the model's model.safetensors th
 The products are those of transformers' integrations/gemma_quant.py: the input rounded to 8 bits with a
 fixed scale, whole weights with a scale for each row, and the output rounded to 8 bits with another fixed
 scale. The layers are those of its modeling_gemma4.py. Two things are phoenix's own, as with every other
-model: the keys and values are kept in f16, and the last state is rounded to 8 bits, each 32 values with
-their own scale, before it multiplies the vocabulary; Google's formula leaves that one as it is.
+model: attention goes over whole numbers, and the last state is rounded to 8 bits, each 32 values with
+their own scale, before it multiplies the vocabulary; Google's formulas leave both as they are. Queries, keys
+and values are rounded to 8 bits, each head's with its own scale, and the weights of a query, by the scales of
+the values, so that the largest is 16383 or they add up to 132,000.
 
 The model has 4 layers, of which the 2nd and the 4th attend to every position and the others to the last
 4; the last 2 use the keys and values of the first 2; heads of 16 in the local layers and of 32 in the
@@ -152,8 +154,10 @@ def rope(x, pos, theta, pairs):
     return y
 
 
-def f16(x):
-    return [struct.unpack("<e", struct.pack("<e", v))[0] for v in x]
+def whole(x):
+    scale = max(map(abs, x)) / 127
+    # a float: what is halfway between two whole numbers is often so exactly, as the values come from few of them
+    return [round(f32(v / scale)) for v in x], scale
 
 
 def logits():
@@ -183,14 +187,16 @@ def logits():
             q = w["self_attn.q_proj"](h)
             q = [turn(rms_norm(q[i * hd:][:hd], norm("self_attn.q_norm"))) for i in range(HEADS)]
             if l < OWN:
-                kept[l][0].append(f16(turn(rms_norm(w["self_attn.k_proj"](h), norm("self_attn.k_norm")))))
-                kept[l][1].append(f16(rms_norm(w["self_attn.v_proj"](h), [1.0] * hd)))
+                kept[l][0].append(whole(turn(rms_norm(w["self_attn.k_proj"](h), norm("self_attn.k_norm")))))
+                kept[l][1].append(whole(rms_norm(w["self_attn.v_proj"](h), [1.0] * hd)))
             keys, vals = kept[l if l < OWN else l - OWN]
             first, o = max(0, pos + 1 - WINDOW) if local else 0, []
-            for q in q:
-                s = [sum(map(float.__mul__, q, k)) for k in keys[first:]]
+            for q, scale in map(whole, q):
+                s = [sum(map(int.__mul__, q, k)) * scale * key_scale for k, key_scale in keys[first:]]
                 e = [math.exp(v - max(s)) for v in s]
-                o += [sum(e * v[j] for e, v in zip(e, vals[first:])) / sum(e) for j in range(hd)]
+                e = [e_ / sum(e) * value_scale for e_, (_, value_scale) in zip(e, vals[first:])]
+                by = min(16383 / max(e), (132000 - len(e) / 2) / sum(e))
+                o += [sum(round(e * by) * v[j] for e, (v, _) in zip(e, vals[first:])) / by for j in range(hd)]
             add = lambda x, y, name: [a + b for a, b in zip(x, rms_norm(y, norm(name)))]
             x = add(x, w["self_attn.o_proj"](o), "post_attention_layernorm")
             h = rms_norm(x, norm("pre_feedforward_layernorm"))

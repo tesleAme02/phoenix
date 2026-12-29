@@ -1,6 +1,7 @@
 //! Gemma 4: what its local layers, which keep a ring of positions, and its layers that use others'
 //! keys ask of the model.
 mod common;
+use common::mobile::mobile;
 use common::{Edited, after, each, family};
 use half::f16;
 use phoenix::gguf::Gguf;
@@ -134,37 +135,39 @@ fn gemma_pruned_shared_layers_same_logits() {
 /// With parts of 4, the local layers keep 4 + 4 + 256 positions: after 400 tokens, 136 to 399.
 #[test]
 fn gemma_rewind_past_the_ring() {
-    let d = family("gemma4", "ring");
     let ids: Vec<u32> = (0..400u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
-    let mut m = load(&d, 4);
-    assert!(!m.one_way());
-    let whole = go(&mut m, &ids, 0);
-    // 398 needs 395 to 397
-    assert_eq!(m.rewind(398), 398);
-    assert_eq!(go(&mut m, &ids[398..], 398), whole);
-    // 139 needs 136 to 138, the oldest; 138 needs 135, which is gone
-    assert_eq!(m.rewind(139), 139);
-    assert_eq!(m.rewind(138), 0);
-    let fresh = go(&mut load(&d, 4), &ids[..30], 0);
-    assert_eq!(go(&mut m, &ids[..30], 0), fresh);
+    for d in [family("gemma4", "ring"), mobile("ring")] {
+        let mut m = load(&d, 4);
+        assert!(!m.one_way());
+        let whole = go(&mut m, &ids, 0);
+        // 398 needs 395 to 397
+        assert_eq!(m.rewind(398), 398);
+        assert_eq!(go(&mut m, &ids[398..], 398), whole);
+        // 139 needs 136 to 138, the oldest; 138 needs 135, which is gone
+        assert_eq!(m.rewind(139), 139);
+        assert_eq!(m.rewind(138), 0);
+        let fresh = go(&mut load(&d, 4), &ids[..30], 0);
+        assert_eq!(go(&mut m, &ids[..30], 0), fresh);
+    }
 }
 
 /// An answer longer than the rings takes from them the prompt's last positions, which `keep` copied:
 /// the conversation goes back to the end of the prompt, not to the start.
 #[test]
 fn gemma_kept_window_outlives_a_long_answer() {
-    let d = family("gemma4", "kept");
     let ids: Vec<u32> = (0..400u32).map(|i| (i * i * 7 + i * 13 + 5) % 512).collect();
     let other: Vec<u32> = (0..30u32).map(|i| (i * 31 + 7) % 512).collect();
-    let mut m = load(&d, 4);
-    go(&mut m, &ids[..100], 0);
-    m.keep();
-    // 300 positions more: the rings, of 264, hold from 136 on
-    go(&mut m, &ids[100..], 100);
-    // 120 needs 117 to 119, which are gone; the copy has 97 to 99
-    assert_eq!(m.rewind(120), 100);
-    let fresh = go(&mut load(&d, 4), &[&ids[..100], &other].concat(), 0);
-    assert_eq!(go(&mut m, &other, 100), fresh);
+    for d in [family("gemma4", "kept"), mobile("kept")] {
+        let mut m = load(&d, 4);
+        go(&mut m, &ids[..100], 0);
+        m.keep();
+        // 300 positions more: the rings, of 264, hold from 136 on
+        go(&mut m, &ids[100..], 100);
+        // 120 needs 117 to 119, which are gone; the copy has 97 to 99
+        assert_eq!(m.rewind(120), 100);
+        let fresh = go(&mut load(&d, 4), &[&ids[..100], &other].concat(), 0);
+        assert_eq!(go(&mut m, &other, 100), fresh);
+    }
 }
 
 /// Other tokens before where `keep` copied the window make the copy another conversation's.

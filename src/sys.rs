@@ -52,14 +52,14 @@ impl AlignedBuf {
         })
     }
 
-    pub fn halves(&self) -> &[f16] {
-        // SAFETY: pages are aligned for any number, and every two bytes are some f16.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len / 2) }
+    pub fn numbers<T: Number>(&self) -> &[T] {
+        // SAFETY: pages are aligned for any number, and any bytes make some.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len / size_of::<T>()) }
     }
 
-    pub fn halves_mut(&mut self) -> &mut [f16] {
+    pub fn numbers_mut<T: Number>(&mut self) -> &mut [T] {
         // SAFETY: as above, and &mut self makes it the only access.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len / 2) }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len / size_of::<T>()) }
     }
 }
 
@@ -343,6 +343,8 @@ pub fn nameless(dir: &Path, number: u64) -> io::Result<File> {
 pub trait Number: Copy {}
 impl Number for f32 {}
 impl Number for f16 {}
+impl Number for i8 {}
+impl Number for u8 {}
 
 pub fn bytes_mut<T: Number>(x: &mut [T]) -> &mut [u8] {
     // SAFETY: the same memory, alive as long; bytes need no alignment, and any of them make a number.

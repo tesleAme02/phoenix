@@ -1,32 +1,26 @@
 //! A tiny model of each family, against what colibri's C engine gives for it, or llama.cpp for Gemma 4.
+mod common;
+use common::mobile::mobile;
+use common::{Edited, family};
 use phoenix::engine::{Control, Engine, Report, Request, Sink};
-use phoenix::import::import;
 use phoenix::model::{Model, Options};
 use phoenix::sample::{Sampling, likeliest};
 use phoenix::text::Text;
 use std::path::{Path, PathBuf};
 
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
-const FAMILIES: [&str; 4] = ["qwen3", "qwen35moe", "qwen35", "gemma4"];
-
-struct Dir(PathBuf);
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+/// The last is Gemma 4 as Google's mobile checkpoints have it: its scores are looked at in tests/mobile.rs.
+const FAMILIES: [&str; 5] = ["qwen3", "qwen35moe", "qwen35", "gemma4", "mobile"];
 
 fn file(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families").join(name)
 }
 
-fn imported(arch: &str, test: &str) -> Dir {
-    let dir = std::env::temp_dir().join(format!("phoenix-{}-{test}-{arch}", std::process::id()));
-    import(&file(&format!("{arch}.gguf")), &dir, |_, _| ()).unwrap();
-    Dir(dir)
+fn imported(arch: &str, test: &str) -> Edited {
+    if arch == "mobile" { mobile(test) } else { family(arch, test) }
 }
 
-fn load(dir: &Dir, chunk: usize) -> Model {
+fn load(dir: &Edited, chunk: usize) -> Model {
     Model::load(&dir.0, &Options { ram: 1 << 30, context: 600, chunk, threads: 2, readers: 2 }).unwrap()
 }
 
@@ -217,7 +211,7 @@ fn conversations_leave_nothing_behind() {
 
 /// An engine that keeps on disk what others displace, in a directory that is not there yet.
 struct Shelved {
-    dir: Dir,
+    dir: Edited,
     engine: Engine,
 }
 
@@ -229,7 +223,7 @@ impl Shelved {
         engine.shelve(dir.0.join("shelf"), most);
         Shelved { dir, engine }
     }
-    fn fresh(dir: &Dir) -> Engine {
+    fn fresh(dir: &Edited) -> Engine {
         let options = Options { ram: 1 << 30, context: 1500, chunk: 32, threads: 2, readers: 2 };
         Engine::new(Model::load(&dir.0, &options).unwrap(), Text::load(&dir.0).unwrap().into())
     }

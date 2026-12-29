@@ -13,11 +13,14 @@
 
 pub use crate::formats::two_bits;
 use crate::formats::{Block, Kind, for_kind, small_k, unpack};
+use crate::sys::Number;
 use crate::{Error, Result};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod codes;
 
 /// Whole weight rows a thread takes at a time.
 pub const GRAIN: usize = 32;
@@ -1037,12 +1040,71 @@ pub fn rope(head: &mut [f32], angles: &[(f32, f32)]) {
     }
 }
 
+/// What a conversation keeps its keys and values in, and the steps of an attention over them: f16, or int8, in
+/// `codes`.
+pub trait Store: Number + Default + Send + Sync {
+    /// What `sums` takes the queries in.
+    type Asked: Copy + Default + Send + Sync;
+    /// How many of these a key of `d` values takes. A value takes `d`.
+    fn key(d: usize) -> usize;
+    /// A head's `key` at a position and its `value`, in `k` and `v`.
+    fn keep(key: &[f32], value: &[f32], k: &mut [Self], v: &mut [Self]);
+    /// A query as it goes into the products, and what these are to be multiplied by.
+    fn round(q: &mut [f32]) -> f32;
+    /// Up to four queries of `d` values as `sums` takes them, in 4 * d of `asked`.
+    fn turn(asked: &mut [Self::Asked], q: &[f32], d: usize);
+    /// The products of every four queries of `q` with the keys, a query's after another's.
+    fn sums(sums: &mut [f32], q: &[&[Self::Asked]], k: &[&[Self]], d: usize);
+    /// Adds to `scales` what the keys' products are to be multiplied by too, and the values at their positions, if
+    /// they are to be.
+    fn scales(k: &[&[Self]], d: usize, scales: &mut Vec<[f32; 2]>);
+    /// The weights of a query from its products, which are to be multiplied by `by` and `scales`; and what the sums of
+    /// the values by them are to be multiplied by.
+    fn weigh(w: &mut [f32], by: f32, scales: &[[f32; 2]]) -> f32;
+    /// Each output, of `d` columns of the values, is their sum by its weights and what `weigh` gave.
+    fn mix(out: &mut [f32], weights: &[&[f32]], by: &[f32], v: &[&[Self]], d: usize);
+    /// The first ones of `x`, as many as `to` holds, as the floats that they stand for in the products.
+    fn floats(x: &[Self], to: &mut [f32]);
+}
+
+impl Store for f16 {
+    type Asked = f32;
+    fn key(d: usize) -> usize {
+        d
+    }
+    fn keep(key: &[f32], value: &[f32], k: &mut [f16], v: &mut [f16]) {
+        k.convert_from_f32_slice(key);
+        v.convert_from_f32_slice(value);
+    }
+    fn round(_: &mut [f32]) -> f32 {
+        1.0
+    }
+    fn turn(asked: &mut [f32], q: &[f32], d: usize) {
+        turn4(asked, q, d);
+    }
+    fn sums(sums: &mut [f32], q: &[&[f32]], k: &[&[f16]], d: usize) {
+        score4(sums, q, k, d);
+    }
+    fn scales(_: &[&[f16]], _: usize, _: &mut Vec<[f32; 2]>) {}
+    fn weigh(w: &mut [f32], by: f32, _: &[[f32; 2]]) -> f32 {
+        w.iter_mut().for_each(|w| *w *= by);
+        softmax(w);
+        1.0
+    }
+    fn mix(out: &mut [f32], weights: &[&[f32]], _: &[f32], v: &[&[f16]], d: usize) {
+        mix4(out, weights, v, d);
+    }
+    fn floats(x: &[f16], to: &mut [f32]) {
+        x.convert_to_f32_slice(to);
+    }
+}
+
 /// A layer's attention for the last `n` positions of a conversation, each over the last `window`
 /// keys up to its own. `q` has a position's queries after another's, and in each those of a head of
 /// keys after another's; `k` and `v` have each head's keys and values, as `attend` takes them. A
 /// position gets the same bits whatever goes with it.
-pub fn attention(q: &[f32], k: &[Vec<&[f16]>], v: &[Vec<&[f16]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
-    let (heads, len, d) = (k.len(), k[0].len(), k[0][0].len());
+pub fn attention<T: Store>(q: &[f32], k: &[Vec<&[T]>], v: &[Vec<&[T]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
+    let (heads, len, d) = (v.len(), v[0].len(), v[0][0].len());
     let wide = q.len() / n / heads;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if n > 1 && d % accelerate::WIDTH == 0 && accelerate::serves() {
@@ -1125,19 +1187,19 @@ mod accelerate {
             alone()
                 && [(QUERIES, 1, WIDTH), (24, KEYS + 1, 128), (128, KEYS, 512)].into_iter().all(|(n, len, d)| {
                     let values = |n: usize| (0..n * d).map(|i| (i * 7919 % 1009) as f32 / 504.5 - 1.0);
-                    let (q, x): (Vec<f32>, Vec<f16>) = (values(n).collect(), values(len).map(f16::from_f32).collect());
+                    let (mut q, x): (Vec<f32>, Vec<f16>) = (values(n).collect(), values(len).map(f16::from_f32).collect());
                     let x: Vec<_> = x.chunks_exact(d).collect();
                     let (mut ours, mut its) = (vec![0.0; n * d], vec![0.0; n * d]);
                     super::attend(&mut ours, &q, &x, &x, d, 0.1);
-                    attend(&mut its, &q, &x, &x, 0.1, |_| 0..len);
+                    attend(&mut its, &mut q, &x, &x, 0.1, |_| 0..len);
                     ours == its
                 })
         })
     }
 
     /// `super::attention`, the positions in groups so that each key is loaded once for all of one.
-    pub fn attention(q: &[f32], k: &[Vec<&[f16]>], v: &[Vec<&[f16]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
-        let (heads, len, d) = (k.len(), k[0].len(), k[0][0].len());
+    pub fn attention<T: Store>(q: &[f32], k: &[Vec<&[T]>], v: &[Vec<&[T]>], scale: f32, n: usize, window: usize) -> Vec<f32> {
+        let (heads, len, d) = (v.len(), v[0].len(), v[0][0].len());
         let (row, wide, share) = (q.len() / n, q.len() / n / heads, q.len() / n / heads / d);
         // of 128 queries, or less where the scores of all the threads would take more than 16 MB
         let rows = (((4 << 20) / rayon::current_num_threads() / len).min(128) / share).max(1);
@@ -1157,7 +1219,7 @@ mod accelerate {
                     let mut q: Vec<f32> = q.chunks_exact(wide).skip(h).step_by(heads).flatten().copied().collect();
                     q.resize(q.len().max(QUERIES * d), 0.0);
                     let mut out = vec![0.0; q.len()];
-                    attend(&mut out, &q, &k[h][from..last], &v[h][from..last], scale, sees);
+                    attend(&mut out, &mut q, &k[h][from..last], &v[h][from..last], scale, sees);
                     out
                 })
                 .collect();
@@ -1168,17 +1230,27 @@ mod accelerate {
         out
     }
 
-    /// Adds to `out` what `super::attend` gives, each query over the keys that `sees` says.
-    fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], scale: f32, sees: impl Fn(usize) -> std::ops::Range<usize>) {
-        let (len, d) = (k.len(), k[0].len());
+    /// What `super::attend` gives, each query over the keys that `sees` says, in `out`, which is of zeros.
+    fn attend<T: Store>(
+        out: &mut [f32],
+        q: &mut [f32],
+        k: &[&[T]],
+        v: &[&[T]],
+        scale: f32,
+        sees: impl Fn(usize) -> std::ops::Range<usize>,
+    ) {
+        let (len, d) = (v.len(), v[0].len());
         let (n, all) = (q.len() / d, len.next_multiple_of(PART));
-        assert!(n >= QUERIES && d % WIDTH == 0 && q.len() == n * d && out.len() == n * d && v.len() == len);
+        assert!(n >= QUERIES && d % WIDTH == 0 && q.len() == n * d && out.len() == n * d && k.len() == len);
+        let mut by: Vec<f32> = q.chunks_exact_mut(d).map(|q| T::round(q) * scale).collect();
+        let mut scales = Vec::new();
+        T::scales(k, d, &mut scales);
         let mut scores = vec![0.0; n * all];
         let mut floats = vec![0.0; KEYS.min(all) * d];
         // `x` as floats, and how many rows they are with those of zeros
-        let mut load = |x: &[&[f16]]| {
+        let mut load = |x: &[&[T]]| {
             let rows = x.len().next_multiple_of(PART);
-            x.iter().zip(floats.chunks_exact_mut(d)).for_each(|(x, f)| x.convert_to_f32_slice(f));
+            x.iter().zip(floats.chunks_exact_mut(d)).for_each(|(x, f)| T::floats(x, f));
             floats[x.len() * d..rows * d].fill(0.0);
             (floats.as_ptr(), rows as i32)
         };
@@ -1190,56 +1262,60 @@ mod accelerate {
             // are inside the `n` rows of `all` of the scores
             unsafe { cblas_sgemm(BY_ROWS, AS_IT_IS, TRANSPOSED, queries, keys, wide, 1.0, q.as_ptr(), wide, k, wide, 0.0, to, row) };
         }
-        for (i, s) in scores.chunks_exact_mut(all).enumerate() {
+        for (i, (s, by)) in scores.chunks_exact_mut(all).zip(&mut by).enumerate() {
             let see = sees(i);
             s[..see.start].fill(0.0);
             s[see.end..].fill(0.0);
-            s[see.clone()].iter_mut().for_each(|s| *s *= scale);
-            softmax(&mut s[see]);
+            *by = T::weigh(&mut s[see.clone()], *by, scales.get(see).unwrap_or_default());
         }
         for (i, v) in v.chunks(KEYS).enumerate() {
             let ((v, values), of) = (load(v), scores[i * KEYS..].as_ptr());
             // SAFETY: those columns of the scores by `values` rows of `d`; `out` is `n` rows of `d`
             unsafe { cblas_sgemm(BY_ROWS, AS_IT_IS, AS_IT_IS, queries, wide, values, 1.0, of, row, v, wide, 1.0, out.as_mut_ptr(), wide) };
         }
+        for (out, by) in out.chunks_exact_mut(d).zip(by).filter(|(_, by)| *by != 1.0) {
+            out.iter_mut().for_each(|o| *o *= by);
+        }
     }
 }
 
 /// Attention of queries over the same keys: `out` = softmax(q . k * scale) . v. Queries and outputs
-/// are rows of `d`, a multiple of 4; the keys and values are a row of `d` halves each, wherever the
-/// conversation keeps them, and become floats as they are loaded. Each key and value is loaded once
-/// for every four queries or more. On ARM every score and output is one sum in order, with each
-/// product fused to it.
-pub fn attend(out: &mut [f32], q: &[f32], k: &[&[f16]], v: &[&[f16]], d: usize, scale: f32) {
+/// are rows of `d`, a multiple of 4; the keys and values are a row each, wherever the conversation
+/// keeps them. Each key and value is loaded once for every four queries or more. Over f16, on ARM, every
+/// score and output is one sum in order, with each product fused to it.
+pub fn attend<T: Store>(out: &mut [f32], q: &[f32], k: &[&[T]], v: &[&[T]], d: usize, scale: f32) {
     let (len, n) = (k.len(), q.len() / d);
     assert!(d > 0 && d % 4 == 0 && q.len() % d == 0 && out.len() == q.len() && v.len() == len);
-    let (mut asked, mut scores) = (vec![0.0; n.next_multiple_of(4) * d], vec![0.0; n.next_multiple_of(4) * len]);
-    asked.chunks_exact_mut(4 * d).zip(q.chunks(4 * d)).for_each(|(t, q)| turn4(t, q, d));
-    score4(&mut scores, &asked.chunks_exact(4 * d).collect::<Vec<_>>(), k, d, scale);
-    scores.chunks_exact_mut(len).take(n).for_each(softmax);
-    mix4(out, &scores.chunks_exact(len).take(n).collect::<Vec<_>>(), v, d);
+    let (mut q, fours) = (q.to_vec(), n.next_multiple_of(4));
+    let mut by: Vec<f32> = q.chunks_exact_mut(d).map(|q| T::round(q) * scale).collect();
+    let (mut asked, mut w, mut scales) = (vec![T::Asked::default(); fours * d], vec![0.0; fours * len], Vec::new());
+    asked.chunks_exact_mut(4 * d).zip(q.chunks(4 * d)).for_each(|(t, q)| T::turn(t, q, d));
+    T::sums(&mut w, &asked.chunks_exact(4 * d).collect::<Vec<_>>(), k, d);
+    T::scales(k, d, &mut scales);
+    w.chunks_exact_mut(len).zip(&mut by).for_each(|(w, by)| *by = T::weigh(w, *by, &scales));
+    T::mix(out, &w.chunks_exact(len).take(n).collect::<Vec<_>>(), &by, v, d);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn turn4(t: &mut [f32], q: &[f32], _: usize) {
+fn turn4(t: &mut [f32], q: &[f32], _: usize) {
     t[..q.len()].copy_from_slice(q);
     t[q.len()..].fill(0.0);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn score4(scores: &mut [f32], q: &[&[f32]], k: &[&[f16]], d: usize, scale: f32) {
+fn score4(scores: &mut [f32], q: &[&[f32]], k: &[&[f16]], d: usize) {
     let (len, mut key) = (k.len(), vec![0.0; d]);
     // a key converted once for all the queries
     for (t, k) in k.iter().enumerate() {
         k.convert_to_f32_slice(&mut key);
         for (h, q) in q.iter().flat_map(|q| q.chunks_exact(d)).enumerate() {
-            scores[h * len + t] = dot(q, &key) * scale;
+            scores[h * len + t] = dot(q, &key);
         }
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-pub(crate) fn mix4(out: &mut [f32], weights: &[&[f32]], v: &[&[f16]], d: usize) {
+fn mix4(out: &mut [f32], weights: &[&[f32]], v: &[&[f16]], d: usize) {
     let mut value = vec![0.0; d];
     out.fill(0.0);
     // each output's sum over the keys in their order, a value converted once for all of them
@@ -1255,9 +1331,7 @@ pub(crate) fn mix4(out: &mut [f32], weights: &[&[f32]], v: &[&[f16]], d: usize) 
 }
 
 #[cfg(target_arch = "aarch64")]
-use neon::quantize;
-#[cfg(target_arch = "aarch64")]
-pub(crate) use neon::{mix4, score4, turn4};
+use neon::{mix4, quantize, score4, turn4};
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
@@ -2874,7 +2948,7 @@ mod neon {
     }
 
     /// The scores of every four queries of `q` over the keys, a query's after another's.
-    pub fn score4(scores: &mut [f32], q: &[&[f32]], k: &[&[f16]], d: usize, scale: f32) {
+    pub fn score4(scores: &mut [f32], q: &[&[f32]], k: &[&[f16]], d: usize) {
         let len = k.len();
         assert!(scores.len() == 4 * q.len() * len && q.iter().all(|q| q.len() == 4 * d) && d % 4 == 0 && k.iter().all(|k| k.len() == d));
         // past the last key, itself again: its sums there are left out
@@ -2887,7 +2961,7 @@ mod neon {
                 let sums = unsafe { if g == 0 { keys::<true>(q, &some, &next, d) } else { keys::<false>(q, &some, &next, d) } };
                 for (i, sums) in sums.iter().enumerate().take(len - t) {
                     for (h, sum) in sums.iter().enumerate() {
-                        scores[(4 * g + h) * len + t + i] = sum * scale;
+                        scores[(4 * g + h) * len + t + i] = *sum;
                     }
                 }
             }

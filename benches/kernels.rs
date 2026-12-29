@@ -74,22 +74,31 @@ fn main() {
 
 /// A layer's attention in the shapes of three models: a token that is written, and 256 of a prompt.
 fn attentions() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     for (model, heads, share, d) in [("Qwen3-Coder", 4, 8, 128), ("Qwen3.6", 2, 8, 256), ("Gemma 4", 2, 4, 512)] {
-        for len in [1000, 5000] {
-            let kept: Vec<f16> = (0..len * heads * d).map(|i| f16::from_f32((i * 31 % 61) as f32 / 30.0 - 1.0)).collect();
-            let k: Vec<Vec<_>> = (0..heads).map(|h| kept.chunks_exact(d).skip(h).step_by(heads).collect()).collect();
-            for n in [1, 256] {
-                let q: Vec<f32> = (0..n * heads * share * d).map(|i| (i % 97) as f32 / 48.0 - 1.0).collect();
-                let best = (0..8)
-                    .map(|_| {
-                        let t = Instant::now();
-                        std::hint::black_box(pool.install(|| attention(&q, &k, &k, 0.05, n, usize::MAX)));
-                        t.elapsed().as_secs_f64()
-                    })
-                    .fold(f64::MAX, f64::min);
-                println!("4 threads attention of {model}, {len} keys, {n:3} positions: {:7.3} ms", best * 1e3);
-            }
+        attention_over::<f16>(model, heads, share, d);
+    }
+    attention_over::<i8>("the mobile Gemma 4", 2, 4, 512);
+}
+
+fn attention_over<T: Store>(model: &str, heads: usize, share: usize, d: usize) {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for len in [1000, 5000] {
+        let x: Vec<f32> = (0..len * heads * d).map(|i| (i * 31 % 61) as f32 / 30.0 - 1.0).collect();
+        let (mut k, mut v) = (vec![T::default(); len * heads * T::key(d)], vec![T::default(); len * heads * d]);
+        let kept = k.chunks_exact_mut(T::key(d)).zip(v.chunks_exact_mut(d));
+        x.chunks_exact(d).zip(kept).for_each(|(x, (k, v))| T::keep(x, x, k, v));
+        let k: Vec<Vec<_>> = (0..heads).map(|h| k.chunks_exact(T::key(d)).skip(h).step_by(heads).collect()).collect();
+        let v: Vec<Vec<_>> = (0..heads).map(|h| v.chunks_exact(d).skip(h).step_by(heads).collect()).collect();
+        for n in [1, 256] {
+            let q: Vec<f32> = (0..n * heads * share * d).map(|i| (i % 97) as f32 / 48.0 - 1.0).collect();
+            let best = (0..8)
+                .map(|_| {
+                    let t = Instant::now();
+                    std::hint::black_box(pool.install(|| attention(&q, &k, &v, 0.05, n, usize::MAX)));
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min);
+            println!("4 threads attention of {model}, {len} keys, {n:3} positions: {:7.3} ms", best * 1e3);
         }
     }
 }

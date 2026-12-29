@@ -406,18 +406,97 @@ fn attention_matches_the_definition() {
     }
 }
 
+/// Heads' keys and values as a conversation keeps them.
+fn kept<T: Store>(keys: &[f32], values: &[f32], d: usize) -> (Vec<T>, Vec<T>) {
+    let mut kept = (vec![T::default(); keys.len() / d * T::key(d)], vec![T::default(); values.len()]);
+    let rows = kept.0.chunks_exact_mut(T::key(d)).zip(kept.1.chunks_exact_mut(d));
+    keys.chunks_exact(d).zip(values.chunks_exact(d)).zip(rows).for_each(|((key, value), (k, v))| T::keep(key, value, k, v));
+    kept
+}
+
+/// Each head's rows of `d`, where a position has all the heads' one after another.
+fn by_head<T>(x: &[T], heads: usize, d: usize) -> Vec<Vec<&[T]>> {
+    (0..heads).map(|h| x.chunks_exact(d).skip(h).step_by(heads).collect()).collect()
+}
+
+/// What some queries take from keys and values that are kept in `T`.
+fn attended<T: Store>(q: &[f32], keys: &[f32], values: &[f32], d: usize, scale: f32) -> Vec<f32> {
+    let ((k, v), mut out) = (kept::<T>(keys, values, d), vec![9.0; q.len()]);
+    attend(&mut out, q, &by_head(&k, 1, T::key(d))[0], &by_head(&v, 1, d)[0], d, scale);
+    out
+}
+
+/// Over keys and values of int8: queries, keys and values are whole numbers of a scale each, the largest 127, and a
+/// query's weights by the values' scales are whole numbers too, the largest 16383 or 132,000 in all.
+#[test]
+fn attention_in_whole_numbers() {
+    let whole = |x: &[f32]| {
+        let scale = x.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+        (x.iter().map(|x| if scale > 0.0 { (x / scale).round_ties_even() as i64 } else { 0 }).collect::<Vec<_>>(), scale)
+    };
+    for d in [16, 20, 64, 96, 256, 512] {
+        for len in [1, 3, 4, 17, 63, 64, 65, 130, 1100] {
+            let (q, mut keys, mut values) = (noise(8 * d, 1), noise(len * d, 2), noise(len * d, 3));
+            // a position that gives nothing, and one whose values are far larger
+            keys[..d].fill(0.0);
+            values[..d].fill(0.0);
+            values[(len - 1) * d..].iter_mut().for_each(|v| *v *= 20.0);
+            // scores that are near one another, and others that leave most of the weights at 0
+            for scale in [2.4 / d as f32, 240.0 / d as f32] {
+                let all = attended::<i8>(&q, &keys, &values, d, scale);
+                for n in [1, 2, 4, 6] {
+                    let some = attended::<i8>(&q[..n * d], &keys, &values, d, scale);
+                    assert_eq!(some, all[..n * d], "{n} queries, d {d}, {len} keys");
+                }
+                for (q, got) in q.chunks_exact(d).zip(all.chunks_exact(d)) {
+                    let (codes, by) = whole(q);
+                    let score = |k: &[f32]| {
+                        let (k, scale_of) = whole(k);
+                        codes.iter().zip(&k).map(|(q, k)| q * k).sum::<i64>() as f32 * (by * scale * scale_of)
+                    };
+                    let mut w: Vec<f32> = keys.chunks_exact(d).map(score).collect();
+                    softmax(&mut w);
+                    let values: Vec<_> = values.chunks_exact(d).map(whole).collect();
+                    w.iter_mut().zip(&values).for_each(|(w, (_, scale))| *w *= scale);
+                    // a sum of floats, 16 at a time
+                    let mut sums = [0.0; 16];
+                    w.iter().enumerate().for_each(|(i, w)| sums[i % 16] += w);
+                    let (sum, most) = (sums.iter().sum::<f32>(), w.iter().fold(0f32, |m, &w| m.max(w)));
+                    let by = if most > 0.0 { (16383.0 / most).min((132_000.0 - len as f32 / 2.0) / sum) } else { 1.0 };
+                    let w: Vec<i64> = w.iter().map(|w| (w * by).round_ties_even() as i64).collect();
+                    assert!(w.iter().sum::<i64>() * 127 <= 1 << 24);
+                    for (j, got) in got.iter().enumerate() {
+                        let want = w.iter().zip(&values).map(|(w, (v, _))| w * v[j]).sum::<i64>() as f32 * (1.0 / by);
+                        assert_eq!(got.to_bits(), want.to_bits(), "{got} for {want}: d {d}, {len} keys, scale {scale}");
+                    }
+                }
+            }
+        }
+    }
+    // where no number is far larger than the others, as after a norm
+    let [q, keys, values] =
+        [8, 300, 300].map(|n| noise(n * 256, n as u32).into_iter().map(|x| 3.0 * x.clamp(-0.5, 0.5)).collect::<Vec<_>>());
+    let (codes, floats) = (attended::<i8>(&q, &keys, &values, 256, 0.1), attended::<f16>(&q, &keys, &values, 256, 0.1));
+    let far = codes.iter().zip(&floats).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(far < 0.02, "{far} from the floats");
+}
+
 /// Reading a prompt, positions go together. Each gets what it gets by itself, whatever goes with it,
 /// over all the keys up to its own or the last few.
 #[test]
 fn attention_of_many_positions() {
-    let halves = |x: Vec<f32>| x.into_iter().map(f16::from_f32).collect::<Vec<_>>();
+    many_positions::<f16>();
+    many_positions::<i8>();
+}
+
+fn many_positions<T: Store>() {
     let heads = 2;
     // few queries, few keys and more than go at once, in heads that a matrix unit takes and not
     let shapes =
         [(32, 270, 4, 37), (20, 300, 4, 37), (64, 270, 1, 3), (128, 280, 2, 130), (64, 530, 8, 37), (256, 37, 1, 37), (64, 1, 8, 1)];
     for (d, len, share, n) in shapes {
-        let (k, v, q) = (halves(noise(heads * len * d, 5)), halves(noise(heads * len * d, 6)), noise(n * heads * share * d, 7));
-        let [k, v] = [&k, &v].map(|x| (0..heads).map(|h| x.chunks(d).skip(h).step_by(heads).collect()).collect::<Vec<Vec<_>>>());
+        let ((k, v), q) = (kept::<T>(&noise(heads * len * d, 5), &noise(heads * len * d, 6), d), noise(n * heads * share * d, 7));
+        let (k, v) = (by_head(&k, heads, T::key(d)), by_head(&v, heads, d));
         for window in [usize::MAX, 512, 256, 9, 1] {
             let all = attention(&q, &k, &v, 0.5, n, window);
             assert_eq!(all.len(), q.len());
