@@ -91,14 +91,14 @@ impl Cache {
 
     /// Hands every expert of `ids` (no repeats) to `compute`, as (index in `ids`, bytes), in
     /// batches: what is in memory first, while the rest is read, then each read as it ends.
-    /// `guess` is a layer and those of its experts that will likely be asked for next: they are
-    /// read when the disk has nothing else to do.
+    /// `guess` is a layer and those of its experts that will likely be asked for next, and `compute`
+    /// may answer with another: they are read when the disk has nothing else to do.
     pub fn run(
         &mut self,
         layer: usize,
         ids: &[usize],
-        mut guess: Option<(usize, &[usize])>,
-        mut compute: impl FnMut(&[(usize, &[u8])]),
+        mut guess: Option<(usize, Vec<usize>)>,
+        mut compute: impl FnMut(&[(usize, &[u8])]) -> Option<(usize, Vec<usize>)>,
     ) -> Result<()> {
         // what was guessed wrong and is not being read yet would only be in the way
         self.cancel(|l, id| l == layer && ids.contains(&id));
@@ -125,7 +125,7 @@ impl Cache {
                 }
             }
             if let Some((layer, ids)) = guess.take_if(|_| all) {
-                for &id in ids {
+                for &id in &ids {
                     if !self.fetch(layer, id, |id| ids.contains(&id))? {
                         break;
                     }
@@ -142,7 +142,7 @@ impl Cache {
                 .collect();
             let mut next = None;
             if !ready.is_empty() {
-                compute(&ready);
+                guess = compute(&ready).or(guess);
                 let done: Vec<usize> = ready.iter().map(|r| r.0).collect();
                 left.retain(|i| !done.contains(i));
             } else if left.is_empty() {

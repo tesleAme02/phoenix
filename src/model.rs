@@ -13,6 +13,7 @@ use crate::sys::{self, AlignedBuf, Number, Room};
 use crate::{Error, Result};
 use half::f16;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -312,6 +313,7 @@ pub struct Model {
     memory: Memory,
     /// None without experts.
     cache: Option<Cache>,
+    ahead: Ahead,
     /// Gemma's layers, instead of `layers`.
     gemma: Option<Gemma>,
     drafter: Option<Drafter>,
@@ -521,6 +523,7 @@ impl Model {
         let drafter = lacks.filter(|&n| n == 0).map(|_| Drafter::load(&gguf)).transpose()?;
         let states = Vec::new();
         Ok(Model {
+            ahead: Ahead::default(),
             c,
             embed,
             norm,
@@ -910,9 +913,8 @@ impl Model {
             a.set(&h, d);
             if self.cache.is_some() {
                 self.experts(l, &h, &a, &mut x)?;
-            }
-            if let Some(mlp) = &self.layers[l].mlp {
-                mlp.add(&h, &a, &mut x);
+            } else if let Some(mlp) = &self.layers[l].mlp {
+                add(&mut x, &mlp.of(&h, &a));
             }
         }
         Ok(Some(x))
@@ -968,30 +970,9 @@ impl Model {
         layer.out.mul(&delta::step(shape, &layer.gates, &mut layer.state, h, &qkv, &z))
     }
 
-    /// The experts that layer `l` will likely choose, judged by the state `x` before the layer
-    /// under it is done. Each layer adds little: four in five of the reads this starts are right.
-    fn guess(&self, l: usize, x: &[f32]) -> Option<(usize, Vec<usize>)> {
-        let (c, layer) = (&self.c, self.layers.get(l)?);
-        // a prompt uses most experts, and its time goes in computing
-        if x.len() > 8 * self.c.hidden {
-            return None;
-        }
-        let tops = routes(&normed(x, &layer.ffn_norm, self.c.eps), layer.router.as_ref()?, c);
-        // the surest of every row first
-        let mut ids = Vec::new();
-        for rank in 0..self.c.top_k {
-            for top in &tops {
-                if !ids.contains(&top[rank].0) {
-                    ids.push(top[rank].0);
-                }
-            }
-        }
-        Some((l, ids))
-    }
-
-    /// x += the experts' outputs for `h`, which `a` holds too.
+    /// x += the outputs for `h`, which `a` holds too, of the experts and of the one that all share.
     fn experts(&mut self, l: usize, h: &[f32], a: &Activations, x: &mut [f32]) -> Result<()> {
-        let (c, Some(router)) = (&self.c, &self.layers[l].router) else { unreachable!("layer {l} has experts") };
+        let (c, Layer { router: Some(router), mlp, .. }) = (&self.c, &self.layers[l]) else { unreachable!("layer {l} has experts") };
         let d = c.hidden;
         let routes = routes(h, router, c);
         // expert -> the rows that chose it, and its weight in each
@@ -1006,23 +987,83 @@ impl Model {
         let slot = self.gguf.expert(l, 0);
         // added in the experts' order, whatever order the disk gives them in: floats care
         let (mut outs, mut next): (Vec<Option<Room>>, _) = (ids.iter().map(|_| None).collect(), 0);
-        let guess = self.guess(l + 1, x);
-        let Some(cache) = &mut self.cache else { return Ok(()) };
-        cache.run(l, &ids, guess.as_ref().map(|(l, ids)| (*l, &ids[..])), |batch| {
+        self.ahead.arrived(l, x);
+        let (Some(cache), ahead) = (&mut self.cache, &mut self.ahead) else { return Ok(()) };
+        // a prompt uses most experts, and its time goes in computing
+        let mut above = self.layers.get(l + 1).filter(|_| x.len() <= 8 * d);
+        // with nothing to read for this layer the disk would wait
+        let idle = ids.iter().all(|&id| cache.holds(l, id));
+        let soon = above.take_if(|_| idle).map(|above| (l + 1, ahead.guess(l + 1, above, false, x.to_vec(), c)));
+        let mut shared = None;
+        cache.run(l, &ids, soon, |batch| {
+            let shared = shared.get_or_insert_with(|| mlp.as_ref().map(|mlp| mlp.of(h, a)));
             let done: Vec<(usize, Room)> = batch.par_iter().map(|&(i, w)| (i, expert(w, &slot, a, &rows[ids[i]].0, c))).collect();
             for (i, y) in done {
                 outs[i] = Some(y);
             }
             while let Some(y) = outs.get_mut(next).and_then(Option::take) {
-                let (rows, weights) = &rows[ids[next]];
-                for ((&s, w), y) in rows.iter().zip(weights).zip(y.chunks_exact(d)) {
-                    for (x, y) in x[s as usize * d..][..d].iter_mut().zip(y) {
-                        *x += w * y;
-                    }
-                }
+                mix(x, &rows[ids[next]], &y);
                 next += 1;
             }
-        })
+            // while the disk reads what this layer lacks: from all that is known of the state above it
+            let above = above.take()?;
+            let mut known = x.to_vec();
+            shared.iter().for_each(|y| add(&mut known, y));
+            outs.iter().zip(&ids).for_each(|(y, &e)| y.iter().for_each(|y| mix(&mut known, &rows[e], y)));
+            Some((l + 1, ahead.guess(l + 1, above, true, known, c)))
+        })?;
+        shared.iter().flatten().for_each(|y| add(x, y));
+        Ok(())
+    }
+}
+
+/// x += an expert's outputs for some of its rows, each times its weight there.
+fn mix(x: &mut [f32], (rows, weights): &(Vec<u32>, Vec<f32>), y: &[f32]) {
+    let d = y.len() / rows.len();
+    for ((&s, w), y) in rows.iter().zip(weights).zip(y.chunks_exact(d)) {
+        x[s as usize * d..][..d].iter_mut().zip(y).for_each(|(x, y)| *x += w * y);
+    }
+}
+
+/// Tells which experts a layer will likely choose before the one under it is done.
+#[derive(Default)]
+struct Ahead {
+    /// What a layer's state lacked when it was judged by, on average: what its attention adds, and, if none of the
+    /// experts under it was done (false), what those do.
+    lacked: HashMap<(usize, bool), Vec<f32>>,
+    /// The last row of the state that the last guess was judged by.
+    last: Option<((usize, bool), Vec<f32>)>,
+}
+
+impl Ahead {
+    /// `x` is the state that layer `l` chooses its experts by.
+    fn arrived(&mut self, l: usize, x: &[f32]) {
+        let Some((judged, known)) = self.last.take().filter(|last| last.0.0 == l) else { return };
+        let lacked = x[x.len() - known.len()..].iter().zip(&known).map(|(x, known)| x - known);
+        match self.lacked.get_mut(&judged) {
+            None => drop(self.lacked.insert(judged, lacked.collect())),
+            Some(mean) => mean.iter_mut().zip(lacked).for_each(|(mean, new)| *mean += 0.1 * (new - *mean)),
+        }
+    }
+
+    /// The experts that `layer`, the `l`-th, will likely choose, the surest of every row first. `x` is what is known
+    /// of its state, with or without what the experts under it add.
+    fn guess(&mut self, l: usize, layer: &Layer, experts: bool, mut x: Vec<f32>, c: &Config) -> Vec<usize> {
+        self.last = Some(((l, experts), x[x.len() - c.hidden..].to_vec()));
+        if let Some(lacked) = self.lacked.get(&(l, experts)) {
+            x.chunks_exact_mut(c.hidden).for_each(|x| add(x, lacked));
+        }
+        let router = layer.router.as_ref().expect("a layer with experts");
+        let tops = routes(&normed(&x, &layer.ffn_norm, c.eps), router, c);
+        let mut ids = Vec::new();
+        for rank in 0..c.top_k {
+            for top in &tops {
+                if !ids.contains(&top[rank].0) {
+                    ids.push(top[rank].0);
+                }
+            }
+        }
+        ids
     }
 }
 
@@ -1097,18 +1138,21 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 impl Mlp {
-    /// x += its output for `h`, which `a` holds too.
-    fn add(&self, h: &[f32], a: &Activations, x: &mut [f32]) {
+    /// Its output for `h`, which `a` holds too.
+    fn of(&self, h: &[f32], a: &Activations) -> Room {
         let [mut g, u] = products_of([&self.gate, &self.up], a);
         k::silu_mul(&mut g, &u);
         let mut inner = Activations::default();
         inner.set(&g, self.gate.rows);
-        let y = self.down.mul(&inner);
+        let mut y = self.down.mul(&inner);
         let d = self.down.rows;
-        for ((x, y), h) in x.chunks_exact_mut(d).zip(y.chunks_exact(d)).zip(h.chunks_exact(d)) {
-            let share = self.share.as_ref().map_or(1.0, |s| sigmoid(k::dot(h, s)));
-            x.iter_mut().zip(y).for_each(|(x, y)| *x += share * y);
+        if let Some(share) = &self.share {
+            for (y, h) in y.chunks_exact_mut(d).zip(h.chunks_exact(d)) {
+                let share = sigmoid(k::dot(h, share));
+                y.iter_mut().for_each(|y| *y *= share);
+            }
         }
+        y
     }
 }
 
@@ -1355,6 +1399,34 @@ mod tests {
         // without experts to make room for, as it is
         assert_eq!(held(t, &Config { experts: 0, ..gguf.config().clone() }), (Kind::Q8_0, t.bytes));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a layer's state lacked when its experts were guessed is counted on the next time.
+    #[test]
+    fn a_guess_counts_on_what_the_last_one_lacked() {
+        let family = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/families/qwen35moe.gguf");
+        let dir = std::env::temp_dir().join(format!("phoenix-{}-ahead", std::process::id()));
+        crate::import::import(&family, &dir, |_, _| ()).unwrap();
+        let m = Model::load(&dir, &Options { ram: 1 << 30, context: 256, ..Options::default() }).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (c, layer) = (&m.c, &m.layers[1]);
+        let known: Vec<f32> = (0..c.hidden).map(|i| (i * 7919 % 101) as f32 / 50.0 - 1.0).collect();
+        let whole: Vec<f32> = known.iter().enumerate().map(|(i, x)| x + (i * 104_729 % 97) as f32 / 24.0 - 2.0).collect();
+        let router = layer.router.as_ref().unwrap();
+        let chosen: Vec<usize> = routes(&normed(&whole, &layer.ffn_norm, c.eps), router, c)[0].iter().map(|e| e.0).collect();
+
+        let mut ahead = Ahead::default();
+        assert_ne!(ahead.guess(1, layer, true, known.clone(), c), chosen);
+        ahead.arrived(1, &whole);
+        assert_eq!(ahead.guess(1, layer, true, known.clone(), c), chosen);
+        // without the experts under it something else is lacking
+        assert_ne!(ahead.guess(1, layer, false, known.clone(), c), chosen);
+        // and what a new pass brings to the layer has nothing to do with a guess of one that stopped
+        ahead.guess(1, layer, true, known.clone(), c);
+        for l in [0, 1] {
+            ahead.arrived(l, &vec![1e6; c.hidden]);
+        }
+        assert_eq!(ahead.guess(1, layer, true, known, c), chosen);
     }
 
     #[test]
