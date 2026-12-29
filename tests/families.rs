@@ -264,6 +264,34 @@ fn conversations_leave_nothing_behind() {
     }
 }
 
+/// A sink that wants no more than some pieces.
+struct Enough(usize);
+impl Sink for Enough {
+    fn piece(&mut self, _: &[u8]) -> phoenix::Result<()> {
+        self.0 = self.0.saturating_sub(1);
+        Ok(())
+    }
+    fn control(&mut self) -> phoenix::Result<Option<Control>> {
+        Ok((self.0 == 0).then_some(Control::Stop))
+    }
+}
+
+/// Also where the next tokens were guessed already, and right.
+#[test]
+fn an_answer_ends_where_it_is_told_to() {
+    let dir = imported("qwen3", "ends");
+    let mut e = Engine::new(load(&dir, 32), Text::load(&dir.0).unwrap().into());
+    let mut made = |pieces| {
+        let request =
+            Request { prompt: "Hi there", opening: 0, once: 0, max_tokens: 60, sampling: Sampling::default(), seed: None, guide: None };
+        let r = e.answer(&request, &mut Enough(pieces)).unwrap();
+        (r.made, r.steps)
+    };
+    let (all, steps) = made(1000);
+    assert!(all == 60 && steps < 50, "{steps} steps for {all} tokens");
+    assert_eq!((1..60).map(|pieces| made(pieces).0).collect::<Vec<_>>(), (1..60).collect::<Vec<_>>());
+}
+
 /// An engine that keeps on disk what others displace, in a directory that is not there yet.
 struct Shelved {
     dir: Edited,

@@ -252,6 +252,14 @@ impl Engine {
                 break;
             }
             if draft.push(next) {
+                // it may be told to end between two guesses that were right
+                match sink.control() {
+                    Ok(c) => control = c,
+                    Err(e) => {
+                        failed = Some(Failure::Sink(e));
+                        break;
+                    }
+                }
                 continue;
             }
             let (ids, pos) = model.step(&draft, most - made, self.text.stops());
