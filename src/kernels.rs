@@ -1406,7 +1406,7 @@ use neon::{mix4, quantize, score4, turn4};
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::*;
-    use crate::formats::six_bits;
+    use crate::formats::{self, EVEN, IQ3XXS, six_bits};
     use std::arch::aarch64::*;
 
     #[inline(always)]
@@ -1439,6 +1439,8 @@ mod neon {
     const Q4: u8 = 4;
     const Q5: u8 = 5;
     const Q6: u8 = 6;
+    const IQ3: u8 = 7;
+    const IQ4: u8 = 8;
     /// Unpacked, without a min and with one.
     const ANY: u8 = 0;
     const ANY_MIN: u8 = 1;
@@ -1580,6 +1582,8 @@ mod neon {
                 Kind::Q6K => rows_k::<Q6>(out, a, from, w, kind),
                 // shortcut: one at a time, as every vocabulary goes by eights; a kernel if some other does not
                 Kind::Q2F => rows_scalar(out, a, from, w, kind),
+                Kind::Iq3Xxs if from.len() == 1 => row_alone::<IQ3>(out, a, from.start, w, kind),
+                Kind::Iq4Xs if from.len() == 1 => row_alone::<IQ4>(out, a, from.start, w, kind),
                 _ => for_kind!(kind, rows_any(out, a, from, w)),
             }
         }
@@ -2925,6 +2929,88 @@ mod neon {
                 // SAFETY: only arithmetic.
                 *y = unsafe { total(acc) };
             }
+        }
+    }
+
+    /// The scales of a block of IQ3_XXS or IQ4_XS, one for every two groups, by the steps of `unpack`.
+    #[inline(always)]
+    unsafe fn iq_scales<const K: u8>(b: *const u8) -> [float32x4_t; 4] {
+        unsafe {
+            let short = |at: usize| u16::from_le_bytes(*b.add(at).cast());
+            let d = vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(short(0))));
+            let s = if K == IQ3 {
+                let levels = [vld1q_u32(b.add(66).cast()), vld1q_u32(b.add(82).cast())].map(|v| vcvtq_f32_u32(vshrq_n_u32::<28>(v)));
+                levels.map(|l| vmulq_n_f32(vmulq_f32(d, vaddq_f32(vdupq_n_f32(0.5), l)), 0.5))
+            } else {
+                // four bits of each, and the other two of them all together
+                const SHIFT: [i16; 8] = [0, -2, -4, -6, -8, -10, -12, -14];
+                let low = vreinterpret_u8_u32(vdup_n_u32(u32::from_le_bytes(*b.add(4).cast())));
+                let low = vmovl_u8(vzip1_u8(vand_u8(low, vdup_n_u8(15)), vshr_n_u8::<4>(low)));
+                let high = vandq_u16(vshlq_u16(vdupq_n_u16(short(2)), vld1q_s16(SHIFT.as_ptr())), vdupq_n_u16(3));
+                let levels = vsubq_s16(vreinterpretq_s16_u16(vsliq_n_u16::<4>(low, high)), vdupq_n_s16(32));
+                [vmovl_s16(vget_low_s16(levels)), vmovl_high_s16(levels)].map(|l| vmulq_f32(d, vcvtq_f32_s32(l)))
+            };
+            [vzip1q_f32(s[0], s[0]), vzip2q_f32(s[0], s[0]), vzip1q_f32(s[1], s[1]), vzip2q_f32(s[1], s[1])]
+        }
+    }
+
+    /// `quad` of a block of IQ3_XXS or IQ4_XS.
+    #[inline(always)]
+    unsafe fn iq_quad<const K: u8, const Q: usize>(b: *const u8) -> [int8x16_t; 4] {
+        unsafe {
+            if K == IQ4 {
+                let (values, v) = (vld1q_s8(formats::IQ4.as_ptr()), [vld1q_u8(b.add(8 + 32 * Q)), vld1q_u8(b.add(24 + 32 * Q))]);
+                let halves = |v| [vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v)];
+                let ([a, b], [c, d]) = (halves(v[0]), halves(v[1]));
+                return [a, b, c, d].map(|i| vqtbl1q_s8(values, i));
+            }
+            let index = [2, 10].map(|at| u64::from_le_bytes(*b.add(at + 16 * Q).cast()));
+            let signs = u64::from_le_bytes(*b.add(66 + 8 * Q).cast());
+            std::array::from_fn(|j| {
+                let (four, two) = (index[j / 2] >> (32 * (j % 2)), signs >> (32 * (j / 2) + 14 * (j % 2)));
+                let values = |i: usize| {
+                    let v: uint32x4_t;
+                    // the compiler would load into a lane of the one before, which takes a step more and waits for it
+                    std::arch::asm!(
+                        "ldr {v:s}, [{t}, {i}, lsl #2]",
+                        v = out(vreg) v, t = in(reg) &IQ3XXS, i = in(reg) four >> (8 * i) & 255,
+                        options(pure, readonly, nostack, preserves_flags)
+                    );
+                    v
+                };
+                let (a, b) = (vzip1q_u32(values(0), values(1)), vzip1q_u32(values(2), values(3)));
+                let sign = |i: usize| vcreate_s8(EVEN[(two >> (7 * i) & 127) as usize]);
+                vmulq_s8(
+                    vreinterpretq_s8_u64(vzip1q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b))),
+                    vcombine_s8(sign(0), sign(1)),
+                )
+            })
+        }
+    }
+
+    /// `rows_any` for a single row of activations and weights of IQ3_XXS or IQ4_XS, whose codes go from the block
+    /// to the product in registers: putting them all in memory first takes longer than the products of one row.
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn row_alone<const K: u8>(out: &mut [f32], a: &Activations, row: usize, w: &[u8], kind: Kind) {
+        let (bytes, none) = (kind.block().1, vdupq_n_f32(0.0));
+        for (y, w) in out.iter_mut().zip(w.chunks_exact(a.cols / 256 * bytes)) {
+            let mut acc = [none; 4];
+            for (i, b) in w.chunks_exact(bytes).enumerate() {
+                let (b, at) = (b.as_ptr(), row * a.stride + 256 * i);
+                // SAFETY: the block holds the bytes that its kind takes, and the row 256 activations from `at`,
+                // with a number for every 16.
+                unsafe {
+                    let s = iq_scales::<K>(b);
+                    acc = [
+                        add_quad::<ANY>(acc[0], iq_quad::<K, 0>(b), s[0], none, a, at),
+                        add_quad::<ANY>(acc[1], iq_quad::<K, 1>(b), s[1], none, a, at + 64),
+                        add_quad::<ANY>(acc[2], iq_quad::<K, 2>(b), s[2], none, a, at + 128),
+                        add_quad::<ANY>(acc[3], iq_quad::<K, 3>(b), s[3], none, a, at + 192),
+                    ];
+                }
+            }
+            // SAFETY: only arithmetic.
+            *y = unsafe { total(&acc) };
         }
     }
 

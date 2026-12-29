@@ -203,12 +203,12 @@ const fn fours<const N: usize>(at: usize) -> [u32; N] {
 static IQ2XXS: [u64; 256] = eights(0);
 static IQ2XS: [u64; 512] = eights(2048);
 static IQ2S: [u64; 1024] = eights(6144);
-static IQ3XXS: [u32; 256] = fours(14336);
+pub(crate) static IQ3XXS: [u32; 256] = fours(14336);
 static IQ3S: [u32; 512] = fours(15360);
 static IQ1S: [u64; 2048] = eights(17408);
 /// Seven signs, and the eighth that makes them even.
 const SIGNS: usize = 33792;
-const IQ4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+pub(crate) const IQ4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 const FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// A byte of ones for every bit.
@@ -219,6 +219,18 @@ static MASKS: [u64; 256] = {
         if (i / 8) >> (i % 8) & 1 == 1 {
             t[i / 8] |= 0xFF << (8 * (i % 8));
         }
+        i += 1;
+    }
+    t
+};
+
+/// Eight signs as bytes of 1 and -1: the seven that are the index, and the eighth that makes them even.
+#[cfg(target_arch = "aarch64")]
+pub(crate) static EVEN: [u64; 128] = {
+    let mut t = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = MASKS[GRIDS[SIGNS + i] as usize] | 0x0101_0101_0101_0101;
         i += 1;
     }
     t
