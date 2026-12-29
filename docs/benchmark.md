@@ -127,7 +127,8 @@ use, with new prompts of the same kinds:
 
 Qwen3.6-35B-A3B UD-Q3_K_M, `--ram 3.8`, a prompt of 2338 tokens. Its experts' gate and up are
 IQ3_XXS and their down IQ4_XS, but Q6_K in layers 34, 38 and 39; its attention, linear attention
-and shared expert are Q8_0. A token of the prompt is 1.41 G products in Q8_0, 0.67 G in IQ3_XXS,
+and shared expert are Q8_0, in memory [Q6_K since 2026-12-29](#qwen36s-matrices-of-eight-bits-in-six). A
+token of the prompt is 1.41 G products in Q8_0, 0.67 G in IQ3_XXS,
 0.31 G in IQ4_XS and 0.03 G in Q6_K, all but the last in the generic kernel, which none of the work
 above had touched: it unpacked a weight row into blocks and read each block back for every
 activation row.
@@ -194,7 +195,8 @@ and each batch's computing, came within 2 % of the real runs at 10, 12, 14 and 1
 In it, what the engine does, guessing the next layer's 8 and a use counting half after 8 tokens,
 beat every variant tried: guessing 4, 5, 6, 7, 10 or 12, or only above a probability; half-lives of
 2 to 64 tokens, the least recently used, the most used; uses weighted by the router; more slots for
-the layers that wait most. Guessing fewer reads less, but an expert not guessed is waited for whole.
+the layers that wait most. Guessing fewer reads less, but an expert not guessed is waited for whole. What did
+pay, later, was [to guess with more to go by](#what-comes-next-with-more-to-go-by).
 Reading an expert's two halves on two threads brings it in 0.78 ms instead of 1.06, but the disk
 gives 1.74 GB/s instead of 2.58. What remains is computing, and where: the mixer's time passes 86 %
 into the token's, the experts' 21 %.
@@ -334,7 +336,8 @@ part at near ties with the same likelihood.
 ## Reading ahead
 
 While a layer computes, the experts the next one will likely choose are read: the next layer's
-router is applied to the state it has so far. Over 96 tokens, what this finds of the reads each
+router is applied to the state it has so far ([since 2026-12-29](#what-comes-next-with-more-to-go-by), with
+what this layer's experts in memory add to it). Over 96 tokens, what this finds of the reads each
 layer needs is 80 % (code), 78 % (chat) and 81 % (translation), and 79, 76 and 82 % of the reads it
 starts are right.
 
@@ -1059,6 +1062,17 @@ On 2026-12-29 the Q3_K_M of Qwen3-Coder took it twice, with `--ram 2.8`: with `b
 
 It wins 2 tasks and loses 3, which is as even as five changes can be, and 37 of the 81 answers are the same to the
 letter. Each took some 58 minutes.
+
+The same day Qwen3.6 took it with `--ram 3.5` and [its matrices of eight bits in
+six](#qwen36s-matrices-of-eight-bits-in-six), with what is now `73a073d`:
+
+| | Write | Fix | Refactor | Tools | Python web | C | Rust | All | Peak |
+|---|---|---|---|---|---|---|---|---|---|
+| Q8_0, `--ram 3.8`, `62f52e6` | 13/20 | 14/20 | 9/10 | 9/10 | 5/7 | 5/7 | 5/7 | 60/81 | 3.75 GB |
+| Q6_K, `--ram 3.5` | 14/20 | 14/20 | 8/10 | 9/10 | 4/7 | 6/7 | 6/7 | 61/81 | 3.49 GB |
+
+It wins 5 tasks and loses 4, and 31 of the 81 answers are the same to the letter. It took 65 minutes, and 77 before.
+
 ### The next turn
 
 The local layers keep 512 + 1024 + 256 positions. An answer longer than 1281 tokens past where the
@@ -1242,7 +1256,8 @@ before, byte for byte.
 to show to the GPU; now they go from one product to the next.
 
 **Not on the GPU:** writing, which waits for the memory that both share; the experts, which come from the disk; and
-Q8_0, Q2_K and the other kinds, so the two Qwens gain from the slow cores only.
+Q8_0, Q2_K and the other kinds, so the two Qwens gained from the slow cores only. Since 2026-12-29 what was Q8_0 in
+Qwen3.6 [is Q6_K](#qwen36s-matrices-of-eight-bits-in-six), and the GPU has its part in it.
 
 ### The mobile Gemma, whole rows at a time
 
@@ -1378,6 +1393,108 @@ With 15,654 tokens in it, `--ctx 32768` and `--ram 3.5` the peak was 3.42 GB, an
 
 **The other models**, Qwen3.6 and the Q4_K_M of Gemma 4, keep f16, and their text. Each would need
 [the exam](#the-exam).
+
+### Qwen3.6's matrices of eight bits, in six
+
+2026-12-29 (`73a073d`). Unsloth's UD-Q3_K_M of Qwen3.6-35B-A3B keeps in Q8_0 what every token goes through: the
+matrices of attention and of linear attention, and the shared expert's. They are 1493 MB of the 2.0 GB that stay in
+memory, next to experts of three and four bits that wait on the disk. As Q6_K they are 1153 MB, and the other 340 hold
+six more experts a layer. So a model with experts takes them that way when it is loaded: nothing to download or to
+import again. The routers, which choose the experts, have values of 16 bits that the file writes in 32. They are now
+kept in 16, with the same results: 42 MB less, and one expert more (`d58c653`).
+
+**The rounding.** ggml looks for the scale of every 16 values among nineteen, close to one another: with them the
+value farthest from zero takes from 31.1 to 32.9 of the 32 steps. Five farther apart do better, those that give it 28,
+29, 30, 31 and 32: they leave an error of 1.7 to 1.9 %, 6 % less than ggml's. It is plain Rust, and gives the same
+bytes on every machine. Ten texts, 8000 tokens, against Q8_0; the errors, from one text to another:
+
+| | -ln p | KL | The same token |
+|---|---|---|---|
+| Q8_0, the last bit of its scales changed at random, which loses nothing | +0.017 ± 0.012 | 0.021 | 95.3 % |
+| Q6_K, as ggml rounds | -0.030 ± 0.014 | 0.030 | 93.8 % |
+| **Q6_K, with those five scales** | -0.036 ± 0.015 | 0.027 | 94.2 % |
+
+Qwen3.6 moves with any change, as its linear attention carries it from one token to the next and the experts are
+chosen by it: the first row is what that alone does. Six bits move it little more, and to no worse.
+
+**It changes the text**, but not the marks beyond what chance does. In [the exam](#the-exam) it does 61 of the 81
+tasks, and with Q8_0 it did 60: five won and four lost.
+
+**What it gives**, with `--ram 3.5` and `--ctx 4096`:
+
+| | Q8_0 | Q6_K, and the routers in 16 bits |
+|---|---|---|
+| experts a layer in memory | 16 | 23 |
+| writing, four texts in both orders | 7.1 to 8.8 tok/s | 8.1 to 9.9 tok/s, 15 % more on average |
+| reading requests of some 300 tokens, now with the GPU | 5.4 to 6.4 s | 4.5 to 5.3 s |
+| the least `--ram` | 3.03 GB | 2.65 GB |
+| the longest `--ctx` | 26,800 | 45,200 |
+| loading | 1.0 s | 2.3 to 2.9 s |
+
+One of 45,106 tokens, with `--ctx 45200`: it read them in 18 minutes, answered at 6.1 tokens a second, and the peak was
+3.41 GB.
+
+### What comes next, with more to go by
+
+2026-12-29 (`be92148`). [The experts of the next layer](#reading-ahead) were guessed with the state that comes into a
+layer, without what this layer's own experts were about to add. Now, while the disk reads what the layer lacks, the
+expert that all share and those in memory are computed first. The guess is made with what they add, and with what the
+last guesses of that layer lacked, on average. If the layer lacks nothing it is made at once, as before, so that the
+disk does not wait.
+
+| | Qwen3.6, `--ram 3.5` | Qwen3-Coder Q2_K, `--ram 2.8` |
+|---|---|---|
+| right, of the 8 guessed | 74.5 %, now 81.3 % | 82.4 %, now 88.3 % |
+| read from the disk a token | 237 MB, now 220 | 254 MB, now 239 |
+| writing | 3.3 % faster, five texts from 0.2 to 5.2 | 1.9 % faster, four texts from 0.7 to 3.0 |
+
+The same text. A run of 100 tokens takes 5 % more or less from one time to the next, more than what is looked for. So
+one engine goes from the old way to the new and back every ten tokens, and runs again with the turns swapped: each
+token is timed both ways.
+
+Tried and left out: guessing always after the experts in memory; two layers ahead; twice for a layer; 6, 7, 10 or 12
+instead of 8, or only the likelier ones; and what a guess lacked with other weights for the older ones.
+
+### A single row, in registers
+
+2026-12-29 (`21022c5`). To write, an expert multiplies its weights by a single row of activations. For IQ3_XXS and
+IQ4_XS, the kinds of Qwen3.6's experts, the kernel unpacked a block of weights in memory and read it back, which took
+longer than the products of one row. On ARM they have now a kernel for that row, in which the codes go from the block
+to the product in registers. With four threads, and the same bits:
+
+| GMAC/s, one row | Before | Now |
+|---|---|---|
+| IQ3_XXS | 35 | 58 |
+| IQ4_XS | 66 | 104 |
+
+Qwen3.6 writes 5.4 % faster on average with `--ram 3.5`, five texts from 3.1 to 8.6, each token timed both ways: 107
+ms instead of 113. To compute one takes 15 ms less, and it waits 9 more for the disk.
+
+Tried and left out: threads that stay awake from one product to the next (0.2 % faster, within the noise), and two
+more experts a layer in the memory that reading a prompt needs and writing does not (3 % less to read, no faster).
+
+### Qwen3.6, all together
+
+2026-12-29. The engine before these four changes (`b2f0208`) and after them (`21022c5`), in turns, with `--ram 3.5`:
+100 tokens of five requests, and 120 after a long one with `--ctx 16384`. The Mac was locked, and its moving
+wallpaper took part of a core from both.
+
+| ms a token | Before | Now | |
+|---|---|---|---|
+| a story | 146 | 109 | 34 % faster |
+| a change in a method | 151 | 114 | 33 % |
+| a component of React | 149 | 118 | 26 % |
+| a question in Spanish | 121 | 97 | 24 % |
+| JSON | 124 | 106 | 17 % |
+| **the five** | 138, 7.2 tok/s | 109, 9.2 tok/s | 27 % |
+| after 7376 tokens | 129, 7.8 tok/s | 106, 9.4 tok/s | 21 % |
+| reading those 7376 tokens | 124 s | 94 s | 25 % less time |
+
+The peak was 3.32 GB, and 3.43 after the long one. **With `--ram 2.8`**, which it did not fit in, it writes the five
+at 7.2 to 8.6 tokens a second, as before with 3.5, and the peak is 2.64 GB.
+
+Qwen3-Coder has now the routers, the guesses and [its conversation in int8](#qwen3-coders-conversation-in-int8). With
+the Q2_K and `--ram 2.8` it writes five such requests 2.6 % faster, at 13.2 tokens a second instead of 12.8.
 
 ### What it costs to follow a schema
 

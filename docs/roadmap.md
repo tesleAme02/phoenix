@@ -116,8 +116,15 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    más rápido, y lee un 4 % antes. Cambia el texto, pero no la nota: 46 de las 81 tareas del examen, como antes
    ([medidas](benchmark.md#the-mobile-gemmas-conversation-in-int8)).
    **La de Qwen3-Coder, también (2026-12-29):** con 16.384 tokens de contexto necesita 2,5 GB, y antes 3,2; y con 3,5
-   GB escribe un 16 % más rápido, porque el sitio que deja es para los expertos. En el examen hace 51 de
-   las 81 tareas y antes 52, dos ganadas y tres perdidas: lo que da el azar ([medidas](benchmark.md#qwen3-coders-conversation-in-int8)). **Falta** decidirlo en Qwen3.6 y en el Gemma Q4_K_M.
+   GB escribe un 16 % más rápido, porque el sitio que deja es para los expertos. En el examen hace 51 de las 81
+   tareas y antes 52, dos ganadas y tres perdidas: lo que da el azar
+   ([medidas](benchmark.md#qwen3-coders-conversation-in-int8)). **Falta** decidirlo en Qwen3.6 y en el Gemma Q4_K_M.
+   **Qwen3.6 escribe un 27 % más rápido, y cabe en 2,8 GB (2026-12-29):** sus matrices de 8 bits están en memoria en
+   6, y sus enrutadores en 16 y no en 32: con `--ram 3.5` caben 23 expertos por capa, y antes 16. Adivina mejor qué
+   expertos leer, porque espera a saber qué aportan los de la capa anterior, y los multiplica sin pasar por la
+   memoria. Con 3,5 GB sube de 7,2 a 9,2 tokens por segundo, y lee en un 25 % menos de tiempo, porque ahora le ayuda
+   la gráfica; con 2,8 GB, donde no cabía, escribe a unos 8, como antes con 3,5. En el examen hace 61 de las 81
+   tareas, y antes 60: cinco ganadas y cuatro perdidas ([medidas](benchmark.md#qwen36-all-together)).
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es
@@ -131,8 +138,10 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    desempaqueta los pesos de 4 bits una vez para 128 filas, no cada cuatro. El prompt largo baja de 5,9 a 5,1 s, y los
    de 200 a 500 tokens, un 13 % de media, con los mismos bits y la misma memoria
    ([medidas](benchmark.md#the-mobile-gemma-whole-rows-at-a-time)).
-   **Falta:** los pesos Q8_0, que son la parte densa de Qwen3.6, y los Q2_K de Qwen3-Coder; los expertos; y
-   escribir, que en este equipo espera a la memoria y al disco.
+   **También en Qwen3.6 (2026-12-29):** su parte densa era Q8_0, que la gráfica no hace, y ahora está en memoria como
+   Q6_K.
+   **Falta:** los pesos Q2_K de Qwen3-Coder; los expertos; y escribir, que en este equipo espera a la memoria y al
+   disco.
 5. **Familias gigantes.** DeepSeek V4 y V4.1, GLM-5.x, Kimi K3, MiMo, Qwen3.8, Hy4, Ergo.
 6. **Lo demás.** Imágenes (Qwen-Image), modelos de decisión, clúster, MCP, interfaz web, escritorio,
    instalador, entrenamiento de borradores.
@@ -171,10 +180,9 @@ del examen, donde Qwen3.6 y Gemma 4 resuelven tantas de las 60 tareas como antes
 **Leer con todos los núcleos (2026-12-26):** los cuatro lentos del M1 ayudan ya a leer, y los tres modelos tardan
 de un 12 a un 17 % menos; al escribir siguen solo los rápidos, porque ahí un núcleo lento frena a los demás. Gemma 4
 tiene además la gráfica (fase 4).
-**Siguiente:** que la gráfica ayude también a Qwen3.6, cuya parte densa es Q8_0. Esos pesos se suman hoy en 16
-partes y habría que sumarlos de 32 en 32 valores: cambia los últimos decimales, así que pide repetir el examen. Y
-escribir más rápido con Gemma 4: en un paso de cuatro tokens los productos de Q4_K y Q6_K son el 81 %, y su núcleo
-va ya al 87 % de lo que permite el procesador.
+**Siguiente:** que Qwen3.6 escriba varios tokens a la vez cuando copia un pasaje, como ya hace Qwen3-Coder: es lo que
+más hace un agente que corrige código. Y escribir más rápido con Gemma 4: en un paso de cuatro tokens los productos
+de Q4_K y Q6_K son el 81 %, y su núcleo va ya al 87 % de lo que permite el procesador.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
 necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 
