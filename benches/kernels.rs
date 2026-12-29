@@ -72,11 +72,11 @@ fn main() {
     }
 }
 
-/// A layer's attention in the shapes of three models: a token that is written, and 256 of a prompt.
+/// A layer's attention in the shapes of four models: a token that is written, and 256 of a prompt.
 fn attentions() {
-    for (model, heads, share, d) in [("Qwen3-Coder", 4, 8, 128), ("Qwen3.6", 2, 8, 256), ("Gemma 4", 2, 4, 512)] {
-        attention_over::<f16>(model, heads, share, d);
-    }
+    attention_over::<i8>("Qwen3-Coder", 4, 8, 128);
+    attention_over::<f16>("Qwen3.6", 2, 8, 256);
+    attention_over::<f16>("Gemma 4", 2, 4, 512);
     attention_over::<i8>("the mobile Gemma 4", 2, 4, 512);
 }
 

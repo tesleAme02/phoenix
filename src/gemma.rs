@@ -11,11 +11,10 @@ pub(crate) use drafter::{Drafter, bytes as drafter_bytes};
 
 use crate::gguf::{Config, Kind};
 use crate::kernels::{self as k, Activations, Store};
-use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, gated, normed};
+use crate::model::{Embedding, KV_STEP, Loader, Weight, add, float_products, gated, keep, normed, position_bytes, widths};
 use crate::sys::{AlignedBuf, Number, Room};
 use crate::team::{Member, Slots, team};
 use crate::{Error, Result};
-use half::f16;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -178,17 +177,6 @@ pub(crate) fn ring(g: &crate::gguf::Gemma, chunk: usize) -> usize {
     g.window + chunk.max(1) + KV_STEP
 }
 
-/// The bytes that a position's keys take in layer `l`, and those of its values.
-pub(crate) fn position_bytes(c: &Config, l: usize) -> [usize; 2] {
-    if c.codes() { widths::<i8>(c, l) } else { widths::<f16>(c, l).map(|halves| 2 * halves) }
-}
-
-/// How many `T` a position's keys take in layer `l`, and its values.
-fn widths<T: Store>(c: &Config, l: usize) -> [usize; 2] {
-    let d = c.head_dim_of(l);
-    [T::key(d), d].map(|head| c.kv_heads * head)
-}
-
 /// Where position `t` is in a layer's keys or values, a position of `kv` numbers: its buffer, and where
 /// in it. A local layer has one ring of `ring` positions.
 fn place(ring: usize, local: bool, t: usize, kv: usize) -> (usize, usize) {
@@ -304,12 +292,6 @@ impl<'a> Input<'a> {
 
 /// A few rows' keys in a layer and their values, as the conversation keeps them.
 type NewKv<T> = [Vec<T>; 2];
-
-/// Some positions' keys and values, a head of `d` values after another, as a conversation keeps them.
-fn keep<T: Store>(key: &[f32], value: &[f32], d: usize, keys: &mut [T], values: &mut [T]) {
-    let to = keys.chunks_exact_mut(T::key(d)).zip(values.chunks_exact_mut(d));
-    key.chunks_exact(d).zip(value.chunks_exact(d)).zip(to).for_each(|((key, value), (k, v))| T::keep(key, value, k, v));
-}
 
 /// The rows of each weight of `ws` . the few rows of `input`, one of these after another from the
 /// weight's place in `into`: in parts of `k::GRAIN` rows that the team shares.

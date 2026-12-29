@@ -49,9 +49,9 @@ fn logits_match_c_engine() {
     for (i, (got, want)) in rows(&mut model(options())).iter().zip(want.chunks(512)).enumerate() {
         let d = max_difference(got, want);
         // This model's Q2_K and Q3_K weights meet their activations rounded in blocks of 256, as
-        // llama.cpp rounds them, where the C engine rounds per 32. The scores move by that int8
-        // rounding's noise, as a change of 5e-8 in eps moves them (0.06), here up to 0.36; the
-        // tokens stay the same.
+        // llama.cpp rounds them, where the C engine rounds per 32; and its conversation is kept in
+        // int8, not in f32. The scores move by that rounding's noise, as a change of 5e-8 in eps
+        // moves them (0.06), here up to 0.36; the tokens stay the same.
         assert!(d < 0.5, "row {i}: {d}");
         assert_eq!(best(got), best(want));
     }

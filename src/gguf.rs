@@ -87,7 +87,7 @@ pub struct Gemma {
     /// The scores are `softcap · tanh(score / softcap)`; 0 for none.
     pub softcap: f32,
     /// Whether the weights of its attention are of whole numbers, which round to 8 bits what they take
-    /// and what they give: a conversation's keys and values are kept so then, and not in f16.
+    /// and what they give. See `Config::codes`.
     pub codes: bool,
 }
 
@@ -130,9 +130,10 @@ impl Config {
     pub fn head_dim_of(&self, l: usize) -> usize {
         self.gemma.as_ref().filter(|g| g.local[l]).map_or(self.head_dim, |g| g.head_dim_local)
     }
-    /// Whether a conversation's keys and values are kept in int8.
+    /// Whether a conversation's keys and values are kept in int8, and not in f16: in the models that passed the
+    /// exam so (docs/benchmark.md), as it changes the text.
     pub fn codes(&self) -> bool {
-        self.gemma.as_ref().is_some_and(|g| g.codes)
+        self.arch == Arch::Qwen3Moe || self.gemma.as_ref().is_some_and(|g| g.codes)
     }
     /// The layer whose keys and values layer `l` uses.
     pub fn kv_source(&self, l: usize) -> usize {

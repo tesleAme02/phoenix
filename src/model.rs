@@ -5,14 +5,13 @@ use crate::delta::{self, Gates, State};
 use crate::draft::{self, Draft};
 use crate::gemma::{self, Drafter, Gemma};
 use crate::gguf::{ALIGN, Config, ExpertSlot, Gguf, Kind, Tensor};
-use crate::kernels::{self as k, Activations};
+use crate::kernels::{self as k, Activations, Store};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::metal;
 use crate::reader::{self, Reader};
-use crate::sys::{self, AlignedBuf, Room};
+use crate::sys::{self, AlignedBuf, Number, Room};
 use crate::{Error, Result};
 use half::f16;
-use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use std::fs::File;
 use std::path::Path;
@@ -20,6 +19,8 @@ use std::sync::Arc;
 
 /// Positions the conversation's memory grows by.
 pub(crate) const KV_STEP: usize = 256;
+/// The largest pages of the systems it runs on: a block takes whole ones.
+const PAGE: usize = 1 << 14;
 /// Prompt tokens computed at once. A longer chunk reads each expert fewer times, and needs about
 /// 100 bytes more a token for each value of the hidden state: see `scratch`.
 const CHUNK: usize = 1024;
@@ -199,7 +200,7 @@ struct Attention {
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     out: Weight,
-    /// Blocks of KV_STEP positions of keys, and of values: f16 [position][kv head][head_dim]
+    /// Blocks of KV_STEP positions of keys, and of values: `Store` [position][kv head][head_dim]
     keys: Vec<AlignedBuf>,
     values: Vec<AlignedBuf>,
 }
@@ -336,6 +337,16 @@ pub(crate) struct Loader<'a> {
 }
 
 impl Loader<'_> {
+    /// The weights of the norms of a layer's queries and of its keys, evened where these are kept in int8.
+    fn head_norms(&self, layer: &str, c: &Config) -> Result<[Vec<f32>; 2]> {
+        let norm = |of: &str| self.floats(&format!("{layer}.attn_{of}_norm.weight"), 1, c.head_dim);
+        let [mut q, mut k] = [norm("q")?, norm("k")?];
+        if c.codes() {
+            even(&mut q, &mut k, c.rotary / 2);
+        }
+        Ok([q, k])
+    }
+
     pub(crate) fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<&Tensor> {
         let t = self.gguf.tensor(name)?;
         if (t.rows, t.cols) != (rows, cols) {
@@ -421,16 +432,19 @@ impl Model {
                     state: State::new(s),
                 })
             }
-            _ => Mixer::Attention(Attention {
-                q: l.weight(&n("attn_q"), if c.arch.has_delta() { 2 * heads } else { heads }, d)?,
-                k: l.weight(&n("attn_k"), kv, d)?,
-                v: l.weight(&n("attn_v"), kv, d)?,
-                q_norm: l.floats(&n("attn_q_norm"), 1, c.head_dim)?,
-                k_norm: l.floats(&n("attn_k_norm"), 1, c.head_dim)?,
-                out: l.weight(&n("attn_output"), d, heads)?,
-                keys: Vec::new(),
-                values: Vec::new(),
-            }),
+            _ => {
+                let [q_norm, k_norm] = l.head_norms(&format!("blk.{i}"), c)?;
+                Mixer::Attention(Attention {
+                    q: l.weight(&n("attn_q"), if c.arch.has_delta() { 2 * heads } else { heads }, d)?,
+                    k: l.weight(&n("attn_k"), kv, d)?,
+                    v: l.weight(&n("attn_v"), kv, d)?,
+                    q_norm,
+                    k_norm,
+                    out: l.weight(&n("attn_output"), d, heads)?,
+                    keys: Vec::new(),
+                    values: Vec::new(),
+                })
+            }
         };
         let experts = c.experts > 0;
         let part = |p: &str, rows, cols| l.weight(&n(&format!("ffn_{p}{}", if experts { "_shexp" } else { "" })), rows, cols);
@@ -822,10 +836,10 @@ impl Model {
         }
         for l in &mut self.layers {
             let Mixer::Attention(l) = &mut l.mixer else { continue };
-            for b in [&mut l.keys, &mut l.values] {
+            for (b, position) in [&mut l.keys, &mut l.values].into_iter().zip(position_bytes(c, 0)) {
                 b.truncate(steps);
                 while b.len() < steps {
-                    let buf = AlignedBuf::new(KV_STEP * c.kv_heads * c.head_dim * 2);
+                    let buf = AlignedBuf::new(KV_STEP * position);
                     b.push(buf.map_err(|e| Error::OutOfMemory(format!("the conversation: {e}")))?);
                 }
             }
@@ -862,7 +876,8 @@ impl Model {
             let h = normed(&x, &self.layers[l].norm, self.c.eps);
             a.set(&h, d);
             let y = match self.c.attends(l) {
-                true => self.attention(l, &a, pos, &angles),
+                true if self.c.codes() => self.attention::<i8>(l, &a, pos, &angles),
+                true => self.attention::<f16>(l, &a, pos, &angles),
                 false => self.delta(l, &h, &a),
             };
             add(&mut x, &y);
@@ -878,7 +893,7 @@ impl Model {
         Ok(Some(x))
     }
 
-    fn attention(&mut self, l: usize, a: &Activations, pos: usize, angles: &[Vec<(f32, f32)>]) -> Room {
+    fn attention<T: Store>(&mut self, l: usize, a: &Activations, pos: usize, angles: &[Vec<(f32, f32)>]) -> Room {
         let (c, Mixer::Attention(layer)) = (&self.c, &mut self.layers[l].mixer) else { unreachable!("layer {l} attends") };
         let (hd, rows, kv) = (c.head_dim, a.rows(), c.kv_heads * c.head_dim);
         let heads = |m: &mut [f32], per_row: usize, norm: &[f32]| {
@@ -902,14 +917,15 @@ impl Model {
         let q = &mut q[..rows * c.heads * hd];
         heads(q, c.heads, &layer.q_norm);
         heads(&mut key, c.kv_heads, &layer.k_norm);
-        for s in 0..rows {
-            let (b, at) = ((pos + s) / KV_STEP, (pos + s) % KV_STEP * kv);
-            layer.keys[b].numbers_mut::<f16>()[at..][..kv].convert_from_f32_slice(&key[s * kv..][..kv]);
-            layer.values[b].numbers_mut::<f16>()[at..][..kv].convert_from_f32_slice(&value[s * kv..][..kv]);
+        let [keys, values] = widths::<T>(c, l);
+        for (t, (key, value)) in (pos..).zip(key.chunks_exact(kv).zip(value.chunks_exact(kv))) {
+            let (b, t) = (t / KV_STEP, t % KV_STEP);
+            let kept = (&mut layer.keys[b].numbers_mut()[t * keys..][..keys], &mut layer.values[b].numbers_mut()[t * values..][..values]);
+            keep::<T>(key, value, hd, kept.0, kept.1);
         }
         let len = pos + rows;
-        let keys: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.keys, h, len, kv, hd)).collect();
-        let values: Vec<_> = (0..c.kv_heads).map(|h| past(&layer.values, h, len, kv, hd)).collect();
+        let keys: Vec<_> = (0..c.kv_heads).map(|h| past::<T>(&layer.keys, h, len, keys, T::key(hd))).collect();
+        let values: Vec<_> = (0..c.kv_heads).map(|h| past::<T>(&layer.values, h, len, values, hd)).collect();
         let mut out = k::attention(q, &keys, &values, 1.0 / (hd as f32).sqrt(), rows, usize::MAX);
         if let Some(gates) = gates {
             out.iter_mut().zip(gates).for_each(|(o, g)| *o *= sigmoid(g));
@@ -986,8 +1002,39 @@ impl Model {
     }
 }
 
-/// A head's keys or values so far: a row of halves a position, where the conversation keeps them.
-fn past(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[f16]> {
+/// Shares what stands out in a head's keys with its queries, through the weights of their norms, as in int8 the
+/// largest number sets the step of them all. Each dimension of the keys is divided by what multiplies the
+/// queries', the same in the two of each of the `turned` pairs that `rope` mixes: their products stay.
+fn even(q_norm: &mut [f32], k_norm: &mut [f32], turned: usize) {
+    for i in 0..turned {
+        let peak = |norm: &[f32]| norm[i].abs().max(norm[i + turned].abs());
+        let by = (peak(k_norm) / peak(q_norm)).sqrt();
+        for i in [i, i + turned].into_iter().filter(|_| by.is_normal()) {
+            q_norm[i] *= by;
+            k_norm[i] /= by;
+        }
+    }
+}
+
+/// The bytes that a position's keys take in layer `l`, and those of its values.
+pub(crate) fn position_bytes(c: &Config, l: usize) -> [usize; 2] {
+    if c.codes() { widths::<i8>(c, l) } else { widths::<f16>(c, l).map(|halves| 2 * halves) }
+}
+
+/// How many `T` a position's keys take in layer `l`, and its values.
+pub(crate) fn widths<T: Store>(c: &Config, l: usize) -> [usize; 2] {
+    let d = c.head_dim_of(l);
+    [T::key(d), d].map(|head| c.kv_heads * head)
+}
+
+/// Some positions' keys and values, a head of `d` values after another, as a conversation keeps them.
+pub(crate) fn keep<T: Store>(key: &[f32], value: &[f32], d: usize, keys: &mut [T], values: &mut [T]) {
+    let to = keys.chunks_exact_mut(T::key(d)).zip(values.chunks_exact_mut(d));
+    key.chunks_exact(d).zip(value.chunks_exact(d)).zip(to).for_each(|((key, value), (k, v))| T::keep(key, value, k, v));
+}
+
+/// A head's keys or values so far, `hd` numbers at each position, where the conversation keeps `kv` of it.
+fn past<T: Number>(blocks: &[AlignedBuf], h: usize, len: usize, kv: usize, hd: usize) -> Vec<&[T]> {
     (0..len).map(|t| &blocks[t / KV_STEP].numbers()[t % KV_STEP * kv + h * hd..][..hd]).collect()
 }
 
@@ -1106,10 +1153,11 @@ fn expert_a_layer(g: &Gguf) -> u64 {
 fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
     if let Some(g) = &c.gemma {
         let (len, ring) = (len.next_multiple_of(KV_STEP), gemma::ring(g, chunk) + g.window - 1);
-        let kept = |l: usize| if g.local[l] { ring } else { len } * gemma::position_bytes(c, l).iter().sum::<usize>();
+        let kept = |l: usize| if g.local[l] { ring } else { len } * position_bytes(c, l).iter().sum::<usize>();
         return (0..g.own_kv).map(kept).sum::<usize>() as u64;
     }
-    let kv = (len.next_multiple_of(KV_STEP) * c.attending() * c.kv_heads * c.head_dim * 4) as u64;
+    let block: usize = position_bytes(c, 0).map(|position| (KV_STEP * position).next_multiple_of(PAGE)).iter().sum();
+    let kv = (len.div_ceil(KV_STEP) * c.attending() * block) as u64;
     kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
 }
 
@@ -1197,6 +1245,48 @@ mod tests {
         assert!(seen.into_inner().unwrap().iter().all(|&n| n == 1));
     }
 
+    /// As in Qwen3-Coder's layers, a dimension of the keys stands out. Once it is shared with the queries, a
+    /// query at a position has the same product with a key at another.
+    #[test]
+    fn evened_norms_keep_the_products() {
+        let mut norms = [vec![1.5; 128], vec![2.0; 128]];
+        norms[1][53] = 8.64;
+        let product = |[q_norm, k_norm]: &[Vec<f32>; 2]| -> f32 {
+            let head = |norm: &[f32], pos: usize| {
+                let mut head: Vec<f32> = (0..128).map(|i| (i * pos % 13) as f32 - 5.0).collect();
+                let mut angles = Vec::new();
+                k::rope_angles(pos, 128, 1e4, &mut angles);
+                k::rms_norm(&mut head, norm, 1e-6);
+                k::rope(&mut head, &angles);
+                head
+            };
+            head(q_norm, 900).iter().zip(head(k_norm, 7)).map(|(q, k)| q * k).sum()
+        };
+        let (before, [q_norm, k_norm]) = (product(&norms), &mut norms);
+        even(q_norm, k_norm, 64);
+        let largest = |norm: &[f32]| norm.iter().copied().fold(0.0, f32::max);
+        assert_eq!([largest(q_norm), largest(k_norm)].map(|w| (100.0 * w).round()), [360.0; 2]);
+        let after = product(&norms);
+        assert!((after - before).abs() < 1e-5 * before.abs(), "{before} and {after}");
+        // nothing to share where a norm is zero
+        let mut none = [vec![0.0; 128], vec![2.0; 128]];
+        let [q_norm, k_norm] = &mut none;
+        even(q_norm, k_norm, 64);
+        assert_eq!(none, [vec![0.0; 128], vec![2.0; 128]]);
+    }
+
+    #[test]
+    fn the_norms_of_a_conversation_in_int8_are_evened() {
+        let gguf = Gguf::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")).unwrap();
+        let (c, l) = (gguf.config(), Loader { gguf: &gguf, file: sys::open_direct(gguf.path()).unwrap() });
+        for i in 0..c.layers {
+            let [q, k] = l.head_norms(&format!("blk.{i}"), c).unwrap();
+            let half = c.rotary / 2;
+            let peak = |norm: &[f32], j: usize| norm[j].abs().max(norm[j + half].abs());
+            assert!((0..half).all(|j| (peak(&q, j) / peak(&k, j) - 1.0).abs() < 1e-5), "layer {i}: {q:?} and {k:?}");
+        }
+    }
+
     #[test]
     fn rows_read_from_the_file_are_those_in_memory() {
         let gguf = Gguf::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")).unwrap();
@@ -1262,6 +1352,12 @@ mod tests {
         {
             assert_fits(c, rows, needed, 80_000_000);
         }
+        // Qwen3-Coder's keys and values in int8, with two scales a head, in blocks of whole pages; Qwen3.6's in f16
+        let (keys, values) = (256 * 4 * (128 + 8), 256 * 4 * 128);
+        assert_eq!((keys, values), (17 << 13, 8 << 14));
+        assert_eq!(conversation_bytes(&coder, 8192, 1024), 48 * 32 * ((9 << 14) + (8 << 14)));
+        let states = conversation_bytes(&qwen36, 0, 1024);
+        assert_eq!(conversation_bytes(&qwen36, 8192, 1024) - states, 10 * 8192 * 2 * 2 * 256 * 2);
     }
 
     /// gemma-4-E4B-it's configuration, as tests/gguf.rs reads it from its header.
