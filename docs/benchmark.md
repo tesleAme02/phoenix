@@ -360,10 +360,13 @@ Tried and left out: more or fewer experts than a layer uses (4, 6, 10, 12: slowe
 
 ## Guessing what follows
 
-When the last 16 or more tokens already appear earlier in the text, what followed them there is
-checked in the same step as the next token: 4 guesses after 16 matching tokens, and one more for
-each token beyond, up to 31. The model's own choice decides every token, so the text is the same.
-Gemma 4 with its drafter [checks more](#few-tokens-at-once-again).
+When the last tokens already appear earlier in the text, what followed them there is checked in the
+same step as the next token: one guess after 12 that repeat, or after 2 in a model without experts, and
+one more for each token beyond, up to 31. The model's own choice decides every token, so the text is the
+same. Gemma 4 with its drafter [checks more](#few-tokens-at-once-again).
+
+That is so [since 2026-12-29](#copying-passages-again), and for Qwen3.6 too. What follows was measured with
+Qwen3-Coder and the rule of before, 4 guesses after 16 tokens.
 
 Checking 7 tokens costs as much as 5 one at a time, because each token routes to its own experts.
 So the guesses pay only while a passage is copied, and a wrong one costs: guessing after 3 or 6
@@ -1495,6 +1498,55 @@ at 7.2 to 8.6 tokens a second, as before with 3.5, and the peak is 2.64 GB.
 
 Qwen3-Coder has now the routers, the guesses and [its conversation in int8](#qwen3-coders-conversation-in-int8). With
 the Q2_K and `--ram 2.8` it writes five such requests 2.6 % faster, at 13.2 tokens a second instead of 12.8.
+
+### Copying passages, again
+
+2026-12-29 (`642129c`). When the last tokens are already in the text, what followed them there [is checked in one
+step](#guessing-what-follows). **Qwen3.6** was left out of that: each token changes the memory of 30 of its 40 layers,
+and a wrong guess could not be taken back. Now the first token of a step, which is sure, goes into that memory, and the
+guesses into a copy of it that is thrown away, of one head at a time: 64 KB, which stay in the processor's cache. What
+went into the layers for each guess is kept, 1.2 MB, and the next step begins by doing again, on the memory itself,
+those that were right. They are the same operations in the same order, so the text is the same.
+
+200 tokens of twelve requests with `--ram 3.5`, against the engine before (`21022c5`), in turns and with the Mac locked,
+as above:
+
+| ms a token | Before | Now | |
+|---|---|---|---|
+| rename a struct in a file of Rust | 123 | 71 | 73 % faster |
+| one more column in an SQL script | 123 | 76 | 61 % |
+| a check more in a class of Python | 115 | 75 | 54 % |
+| rename a method in that class | 119 | 78 | 52 % |
+| one more link in a web page | 124 | 83 | 50 % |
+| changes as blocks to search and replace | 121 | 89 | 35 % |
+| two changes in a class of Java | 117 | 103 | 13 % |
+| one more column in a table | 116 | 116 | none |
+| **the eight** | 120, 8.4 tok/s | 86, 11.6 tok/s | 38 % |
+| the four that copy nothing | 95 | 94 | under 1 % |
+
+The peak goes from 3.34 to 3.39 GB: some experts leave while there may be guesses, and come back to read.
+
+**When it guesses.** In the Qwens a guess costs from 0.5 to 0.65 of a token, as each asks for its own experts from the
+disk. With 31 answers of each written down, every rule could be tried on them: 4 guesses after 16 tokens that repeat,
+the one until now, would make Qwen3.6 17 % faster on average, and 9 % slower at worst; one after 12, and one more for
+each token beyond, 20 % and half a point. For Qwen3-Coder it is much the same: 24 % instead of 23, and no difference in
+six requests timed, one of them 5 % slower and another 7 % faster. Rules that learn from their misses were no better,
+nor 15 or 47 at once.
+
+A model without experts pays less: in Gemma 4 the first guess costs a tenth of a token, and three, half of one. Without
+its drafter it guesses now as soon as 2 tokens repeat. 200 tokens of fourteen requests with `--ram 3.8`, in turns too,
+and the same text:
+
+| tokens a second | Before | Now | |
+|---|---|---|---|
+| seven of those edits, and a component of React | 30 | 40 | 34 % faster |
+| JSON, and a function of Rust | 18.4 | 21.7 | 18 % |
+| four answers in prose | 18.4 | 18.9 | 2 %, within the noise |
+
+**Left out**: to take up a copy again near where it broke, before 12 tokens repeat, which gives 1 or 2 % for its
+trouble; a higher priority for the threads, which changes nothing; and to score the vocabulary in two passes, one with
+2 bits a weight to tell which tokens may win and another, whole, for those. In 800 steps of Qwen3.6 the winner was
+always near the top of the first pass, but nothing guarantees it, so the text could change.
 
 ### What it costs to follow a schema
 

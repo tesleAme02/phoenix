@@ -125,8 +125,13 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    memoria. Con 3,5 GB sube de 7,2 a 9,2 tokens por segundo, y lee en un 25 % menos de tiempo, porque ahora le ayuda
    la gráfica; con 2,8 GB, donde no cabía, escribe a unos 8, como antes con 3,5. En el examen hace 61 de las 81
    tareas, y antes 60: cinco ganadas y cuatro perdidas ([medidas](benchmark.md#qwen36-all-together)).
-   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
-   memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
+   **Y copia pasajes de golpe (2026-12-29):** cuando la respuesta repite algo que ya está en el texto, como al corregir
+   código, comprueba hasta 32 tokens en un paso, y en ocho encargos así escribe un 38 % más rápido, a 11,6 tokens por
+   segundo, con el mismo texto. Su memoria recurrente no se podía rebobinar: ahora solo entra en ella lo seguro, y lo
+   adivinado, en una copia. Gemma 4 sin ayudante copia antes, en cuanto se repiten dos tokens
+   ([medidas](benchmark.md#copying-passages-again)).
+   **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; la cabeza MTP
+   de Qwen3.6; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es
    la que se puede medir en este equipo.
    **Hecho (2026-12-26):** en los Mac con chip de Apple la gráfica hace, al leer, parte de los productos con
@@ -180,9 +185,9 @@ del examen, donde Qwen3.6 y Gemma 4 resuelven tantas de las 60 tareas como antes
 **Leer con todos los núcleos (2026-12-26):** los cuatro lentos del M1 ayudan ya a leer, y los tres modelos tardan
 de un 12 a un 17 % menos; al escribir siguen solo los rápidos, porque ahí un núcleo lento frena a los demás. Gemma 4
 tiene además la gráfica (fase 4).
-**Siguiente:** que Qwen3.6 escriba varios tokens a la vez cuando copia un pasaje, como ya hace Qwen3-Coder: es lo que
-más hace un agente que corrige código. Y escribir más rápido con Gemma 4: en un paso de cuatro tokens los productos
-de Q4_K y Q6_K son el 81 %, y su núcleo va ya al 87 % de lo que permite el procesador.
+**Siguiente:** las conversaciones de Qwen3.6 y del Gemma Q4_K_M en 8 bits, como las otras dos: dejan más sitio a los
+expertos cuando son largas, y piden repetir el examen. Y escribir más rápido con Gemma 4: en un paso de cuatro tokens
+los productos de Q4_K y Q6_K son el 81 %, y su núcleo va ya al 87 % de lo que permite el procesador.
 **Falta:** probar los kits de agentes de cada empresa y sus bibliotecas para Node; `/v1/embeddings`, que
 necesita otro modelo; probabilidades por token; que las conversaciones sobrevivan a un reinicio.
 

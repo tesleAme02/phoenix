@@ -26,15 +26,16 @@ passage, as in an edit of code, it checks many tokens in one step.
 | Model | On the disk | Memory | Reads, tokens a second | Writes, tokens a second |
 |---|---|---|---|---|
 | Qwen3-Coder-30B-A3B, Q2_K | 11.3 GB | 2.8 GB | 85 | 7 to 14 |
-| Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 79 | 8 to 10 |
+| Qwen3.6-35B-A3B, Q3_K_M | 16.6 GB | 3.5 GB | 79 | 8 to 12 |
 | the same, in less memory | 16.6 GB | 2.8 GB | | 7 to 9 |
-| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 16 to 19 |
+| Gemma 4 E4B, Q4_K_M | 5.0 GB | 3.6 GB | 300 to 320 | 18 to 23 |
 | the same, with [its drafter](#a-drafter-for-gemma-4) | 5.2 GB | 3.7 GB | 300 to 320 | 28 to 44 |
 | Gemma 4 E4B, [mobile](#gemma-4-in-29-gb), with the drafter | 3.2 GB | 2.9 GB | 390 to 480 | 36 to 61 |
 
 Measured on a Mac M1 with 8 GB. It writes with the four fast cores of the CPU; to read a prompt the slow ones
-help, and Gemma 4 and Qwen3.6 have the GPU too: [how, and when](docs/benchmark.md).
-The memory is the limit given to the whole program, and it keeps to it.
+help, and Gemma 4 and Qwen3.6 have the GPU too: [how, and when](docs/benchmark.md). An edit, which repeats most
+of a text, goes [faster than that](docs/benchmark.md#copying-passages-again): 12 tokens a second in Qwen3.6,
+and 40 in Gemma 4 without its drafter. The memory is the limit given to the whole program, and it keeps to it.
 
 It is on its way to be all of [colibri](https://github.com/JustVugg/colibri) in Rust: see the
 [roadmap](docs/roadmap.md), in Spanish. It needs neither colibri, nor Python, nor a graphics card.
