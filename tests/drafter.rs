@@ -304,7 +304,7 @@ fn copies_what_it_guesses_too() {
         (ids.len(), copied)
     };
     let text = repeated(100);
-    assert_eq!([15, 20, 50].map(|matched| step(matched, 200, &[])), [(1, true), (1 + 8, true), (1 + 31, true)]);
+    assert_eq!([1, 20, 50].map(|matched| step(matched, 200, &[])), [(1, true), (1 + 19, true), (1 + 31, true)]);
     File::of_text(&d, &text[..250]).put(&d);
     // before 16 repeat, those that it is sure of
     assert_eq!(step(15, 200, &[]), (1 + 3, true));

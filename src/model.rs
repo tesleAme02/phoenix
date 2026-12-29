@@ -257,6 +257,8 @@ struct Layer {
 struct Memory {
     /// None: halfway through a step, or never filled.
     at: Option<usize>,
+    /// The guesses of the last step, which come after that: the layers hold them apart.
+    guessed: usize,
     /// Where the copy was made, if it is still good.
     kept: Option<usize>,
     /// Its room is used again, so that there are never more than two: the limit counts on it.
@@ -578,7 +580,7 @@ impl Model {
         (0..self.c.layers * self.c.experts).map(|i| f(cache, i / self.c.experts, i % self.c.experts)).collect()
     }
 
-    /// Whether what the model holds of a conversation can only grow.
+    /// Whether what the model holds of a conversation can only grow, but for the guesses of the last step.
     pub fn one_way(&self) -> bool {
         self.c.delta.is_some()
     }
@@ -604,9 +606,14 @@ impl Model {
     /// last token, and guesses at what follows, from the text itself or the drafter's. They go no further
     /// than one of `stops`, as nothing is written after it.
     pub fn step(&self, draft: &Draft, left: usize, stops: &[u32]) -> (Vec<u32>, usize) {
-        // a wrong guess has to be undone, which these cannot
-        let left = if self.one_way() { 1 } else { left };
-        let (mut ids, pos) = draft.step(left, if self.drafter.is_some() { draft::WITH_DRAFTER } else { draft::ALONE });
+        let (mut ids, pos) = draft.step(
+            left,
+            match (&self.drafter, self.c.experts) {
+                (Some(_), _) => draft::WITH_DRAFTER,
+                (None, 0) => draft::IN_MEMORY,
+                (None, _) => draft::WITH_EXPERTS,
+            },
+        );
         if let (Some(g), Some(drafter), Some(&last)) = (&self.gemma, &self.drafter, ids.first()) {
             let (c, embed, copy) = (&self.c, (&self.embed, &self.output), ids.split_off(1));
             let h = &self.states[draft.row() * c.hidden..][..c.hidden];
@@ -706,7 +713,7 @@ impl Model {
     /// Takes up the first `len` tokens of the conversation that was at `place` when it was saved, or
     /// what `rewind(len)` gives of them. The blocks before `from` are the same as those it holds.
     pub fn restore(&mut self, file: &File, place: &Place, len: usize, from: usize) -> Result<()> {
-        self.memory.at = None;
+        (self.memory.at, self.memory.guessed) = (None, 0);
         self.reserve(len, self.chunk)?;
         if let Some(g) = &mut self.gemma {
             g.set_place(&self.c, (place.kept, place.low));
@@ -728,7 +735,15 @@ impl Model {
             self.memory.at = Some(at);
             return at;
         }
-        if !self.one_way() || self.memory.at == Some(len) {
+        if !self.one_way() {
+            return len;
+        }
+        let guessed = std::mem::take(&mut self.memory.guessed);
+        if let Some(right) = self.memory.at.and_then(|at| len.checked_sub(at)).filter(|&right| right <= guessed) {
+            if guessed > 0 {
+                self.take_up(right);
+            }
+            self.memory.at = Some(len);
             return len;
         }
         self.memory.kept = self.memory.kept.filter(|&at| at <= len);
@@ -741,6 +756,15 @@ impl Model {
         let at = self.memory.kept.unwrap_or(0);
         self.memory.at = Some(at);
         at
+    }
+
+    /// The first `right` of the last step's guesses go into the memories, and the others are forgotten.
+    fn take_up(&mut self, right: usize) {
+        let (Some(shape), pool) = (&self.c.delta, &self.pool) else { return };
+        for l in &mut self.layers {
+            let Mixer::Delta(d) = &mut l.mixer else { continue };
+            pool.install(|| delta::step(shape, &d.gates, &mut d.state, &[], [&[], &[]], (right, 0)));
+        }
     }
 
     fn copy_states(&mut self) {
@@ -808,11 +832,14 @@ impl Model {
         if ids.is_empty() || pos + ids.len() > self.context {
             return Err(Error::Format(format!("{} tokens after {pos} do not fit a context of {}", ids.len(), self.context)));
         }
-        if self.one_way() && self.memory.at.unwrap_or(0) != pos {
+        // of the last step's guesses, those that were right
+        let right = pos.wrapping_sub(self.memory.at.unwrap_or(0));
+        if self.one_way() && right > self.memory.guessed {
             return Err(Error::Format(format!("the model holds {:?} tokens and is asked to go on after {pos}", self.memory.at)));
         }
+        let sure = ids.len() + 1 - rows;
         self.reserve(pos + ids.len(), ids.len().min(chunk))?;
-        self.memory.at = None;
+        (self.memory.at, self.memory.guessed) = (None, 0);
         // a few tokens at once, as in writing, wait for one another at every product
         let pool = if ids.len() > k::FEW { &self.readers } else { &self.pool }.clone();
         let scores = pool.install(|| {
@@ -823,7 +850,8 @@ impl Model {
                 let x = match self.gemma.is_some() {
                     // the layers that keep no keys compute the rows of the scores only
                     true => self.gemma_part(part, at, if i + 1 == parts { rows } else { 0 }, stop)?,
-                    false => self.layers(part, at, stop)?,
+                    // with the scores of every row, the first is sure and the others may be wrong
+                    false => self.layers(part, at, (if i == 0 { right } else { 0 }, part.len().min(sure)), stop)?,
                 };
                 let Some(x) = x else { return Ok(None) };
                 last = Some(x);
@@ -837,7 +865,7 @@ impl Model {
             sys::clear_rooms();
         }
         if let Ok(Some(_)) = &scores {
-            self.memory.at = Some(pos + ids.len());
+            (self.memory.at, self.memory.guessed) = (Some(pos + sure), ids.len() - sure);
         }
         scores
     }
@@ -853,7 +881,9 @@ impl Model {
             0 => 0,
             n => {
                 // the most that writing takes at once, for the cache to keep its size from step to step
-                let taken = scratch(c, rows.max(1 + draft::ALONE.most)) + conversation_bytes(c, len, self.chunk);
+                let most = 1 + draft::WITH_EXPERTS.most;
+                let guesses = if rows <= most { guesses_bytes(c) } else { 0 };
+                let taken = scratch(c, rows.max(most)) + guesses + conversation_bytes(c, len, self.chunk);
                 ((self.budget.saturating_sub(taken) / expert_a_layer(&self.gguf).max(1)) as usize).clamp(1, n)
             }
         };
@@ -887,8 +917,15 @@ impl Model {
         run(g, &self.c, &self.output, ids, x, pos, outputs, stop)
     }
 
-    /// Every layer over a chunk: the last one's output.
-    fn layers(&mut self, ids: &[u32], pos: usize, stop: &mut (dyn FnMut() -> bool + Send)) -> Result<Option<Vec<f32>>> {
+    /// Every layer over a chunk: the last one's output. `known` are how many of the last step's guesses were right,
+    /// and how many of `ids` are sure.
+    fn layers(
+        &mut self,
+        ids: &[u32],
+        pos: usize,
+        known: (usize, usize),
+        stop: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<Option<Vec<f32>>> {
         let d = self.c.hidden;
         let mut x = vec![0.0; ids.len() * d];
         self.embed.rows(&self.output, ids, &mut x)?;
@@ -906,7 +943,7 @@ impl Model {
             let y = match self.c.attends(l) {
                 true if self.c.codes() => self.attention::<i8>(l, &a, pos, &angles),
                 true => self.attention::<f16>(l, &a, pos, &angles),
-                false => self.delta(l, &h, &a),
+                false => self.delta(l, &h, &a, known),
             };
             add(&mut x, &y);
             let h = normed(&x, &self.layers[l].ffn_norm, self.c.eps);
@@ -962,12 +999,12 @@ impl Model {
         layer.out.mul(&o)
     }
 
-    fn delta(&mut self, l: usize, h: &[f32], a: &Activations) -> Room {
+    fn delta(&mut self, l: usize, h: &[f32], a: &Activations, known: (usize, usize)) -> Room {
         let (Some(shape), Mixer::Delta(layer)) = (&self.c.delta, &mut self.layers[l].mixer) else {
             unreachable!("layer {l} does not attend")
         };
         let [qkv, z] = products_of([&layer.qkv, &layer.z], a);
-        layer.out.mul(&delta::step(shape, &layer.gates, &mut layer.state, h, &qkv, &z))
+        layer.out.mul(&delta::step(shape, &layer.gates, &mut layer.state, h, [&qkv, &z], known))
     }
 
     /// x += the outputs for `h`, which `a` holds too, of the experts and of the one that all share.
@@ -990,7 +1027,7 @@ impl Model {
         self.ahead.arrived(l, x);
         let (Some(cache), ahead) = (&mut self.cache, &mut self.ahead) else { return Ok(()) };
         // a prompt uses most experts, and its time goes in computing
-        let mut above = self.layers.get(l + 1).filter(|_| x.len() <= 8 * d);
+        let mut above = self.layers.get(l + 1).filter(|_| x.len() <= 16 * d);
         // with nothing to read for this layer the disk would wait
         let idle = ids.iter().all(|&id| cache.holds(l, id));
         let soon = above.take_if(|_| idle).map(|above| (l + 1, ahead.guess(l + 1, above, false, x.to_vec(), c)));
@@ -1233,6 +1270,12 @@ fn conversation_bytes(c: &Config, len: usize, chunk: usize) -> u64 {
     let block: usize = position_bytes(c, 0).map(|position| (KV_STEP * position).next_multiple_of(PAGE)).iter().sum();
     let kv = (len.div_ceil(KV_STEP) * c.attending() * block) as u64;
     kv + c.delta.as_ref().map_or(0, |d| 2 * State::bytes(d) * (c.layers - c.attending()) as u64)
+}
+
+/// What linear attention holds of a step's guesses until they are known to be right.
+fn guesses_bytes(c: &Config) -> u64 {
+    let of_one = c.delta.as_ref().map_or(0, |d| State::guess_bytes(d, c.hidden));
+    (draft::WITH_EXPERTS.most * (c.layers - c.attending())) as u64 * of_one
 }
 
 /// What the program holds besides the weights, the conversation and the experts while it computes `rows`

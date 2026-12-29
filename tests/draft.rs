@@ -1,22 +1,23 @@
 mod common;
 use common::fixture;
-use phoenix::draft::{ALONE, Draft, Limits, WITH_DRAFTER, draft};
+use phoenix::draft::{Draft, Limits, WITH_DRAFTER, WITH_EXPERTS, draft};
 use phoenix::model::{Model, Options};
 use phoenix::sample::likeliest;
 
 #[test]
 fn nothing_after_a_short_match() {
-    assert!(draft(&[], 9, ALONE).is_empty());
-    assert!(draft(&[(1..16).collect::<Vec<_>>(), vec![99], (1..16).collect()].concat(), 9, ALONE).is_empty());
-    assert!(draft(&(0..40).collect::<Vec<_>>(), 9, ALONE).is_empty());
+    assert!(draft(&[], 9, WITH_EXPERTS).is_empty());
+    assert!(draft(&[(1..12).collect::<Vec<_>>(), vec![99], (1..12).collect()].concat(), 9, WITH_EXPERTS).is_empty());
+    assert!(draft(&(0..40).collect::<Vec<_>>(), 9, WITH_EXPERTS).is_empty());
 }
 
 #[test]
 fn the_longer_the_match_the_more() {
+    let guesses = |matched: u32| draft(&(0..60).chain([99]).chain(5..5 + matched).collect::<Vec<_>>(), 50, WITH_EXPERTS).to_vec();
+    assert_eq!([12, 13, 18].map(guesses), [vec![17], vec![18, 19], (23..30).collect()]);
     let text: Vec<u32> = (0..60).chain([99]).chain(5..23).collect();
-    assert_eq!(draft(&text, 50, ALONE), (23..29).collect::<Vec<_>>());
-    assert_eq!(draft(&text, 3, ALONE), [23, 24, 25]);
-    assert!(draft(&text, 0, ALONE).is_empty());
+    assert_eq!(draft(&text, 3, WITH_EXPERTS), [23, 24, 25]);
+    assert!(draft(&text, 0, WITH_EXPERTS).is_empty());
 }
 
 /// With a drafter that guesses the same, more is.
@@ -37,15 +38,15 @@ fn the_longest_match_then_the_latest() {
     let part = |before: u32, after: u32| [before].into_iter().chain(1..18).chain([after]).chain(100..140);
     let end = || [60].into_iter().chain(1..18);
     let text: Vec<u32> = part(60, 70).chain(part(61, 71)).chain(end()).collect();
-    assert_eq!(draft(&text, 1, ALONE), [70]);
+    assert_eq!(draft(&text, 1, WITH_EXPERTS), [70]);
     let text: Vec<u32> = part(61, 70).chain(part(62, 71)).chain(end()).collect();
-    assert_eq!(draft(&text, 1, ALONE), [71]);
+    assert_eq!(draft(&text, 1, WITH_EXPERTS), [71]);
 }
 
 #[test]
 fn a_long_repetition_is_quick() {
     let t = std::time::Instant::now();
-    assert_eq!(draft(&vec![7; 200_000], 100, ALONE), [7; 31]);
+    assert_eq!(draft(&vec![7; 200_000], 100, WITH_EXPERTS), [7; 31]);
     assert_eq!(draft(&vec![7; 200_000], 100, WITH_DRAFTER), [7; 95]);
     assert!(t.elapsed().as_secs() < 2);
 }
@@ -65,7 +66,7 @@ fn write(m: &mut Model, prompt: &[u32], tokens: usize, guess: Option<Limits>) ->
         if d.push(next) {
             continue;
         }
-        let (ids, pos) = d.step(guess.map_or(1, |_| tokens - made.len()), guess.unwrap_or(ALONE));
+        let (ids, pos) = d.step(guess.map_or(1, |_| tokens - made.len()), guess.unwrap_or(WITH_EXPERTS));
         assert_eq!(pos + 1, prompt.len() + made.len());
         scores = m.forward_each(&ids, pos, &mut || false).unwrap().unwrap();
         steps.push(ids.len());
@@ -82,7 +83,7 @@ fn guesses_do_not_change_the_text() {
         let passage: Vec<u32> = (0..30).map(|i| (i * 37 + seed * 101) % 400).collect();
         let prompt = [&passage[..], &passage[3..], &passage[..20]].concat();
         let (want, n) = write(&mut load(), &prompt, 400, None);
-        let (got, m) = write(&mut load(), &prompt, 400, Some(ALONE));
+        let (got, m) = write(&mut load(), &prompt, 400, Some(WITH_EXPERTS));
         assert_eq!(got, want);
         (slow, fast) = (slow + n.len(), fast + m.len());
         // so many at once that their scores are made in batches
@@ -98,11 +99,11 @@ fn what_was_not_computed_is_not_held() {
     let prompt: Vec<u32> = (0..60).chain(5..23).collect();
     let mut d = Draft::new(prompt.clone());
     assert!(!d.push(23));
-    let (ids, pos) = d.step(5, ALONE);
+    let (ids, pos) = d.step(5, WITH_EXPERTS);
     assert_eq!((&ids[..], pos), (&[23, 24, 25, 26, 27][..], 78));
     d.computed(ids);
     // two guesses right and one wrong, and the step after it never ends
     assert!(d.push(24) && d.push(25) && !d.push(99));
-    assert_eq!(d.step(9, ALONE), (vec![99], 81));
+    assert_eq!(d.step(9, WITH_EXPERTS), (vec![99], 81));
     assert_eq!(d.held(), [&prompt[..], &[23, 24, 25]].concat());
 }

@@ -2,10 +2,12 @@
 mod common;
 use common::mobile::mobile;
 use common::{Edited, family};
+use phoenix::draft::Draft;
 use phoenix::engine::{Control, Engine, Report, Request, Sink};
 use phoenix::model::{Model, Options};
 use phoenix::sample::{Sampling, likeliest};
 use phoenix::text::Text;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const PROMPT: [u32; 6] = [3, 11, 29, 7, 41, 19];
@@ -147,6 +149,59 @@ fn going_back() {
         assert_eq!(at, reach);
         assert_eq!(at, if one_way { 0 } else { 10 });
         assert_eq!(go(&mut m, &text[at..30], at), fresh(&text[..30]));
+    }
+}
+
+/// However many guesses of a step turn out to be right, the scores after them and after what follows are those of a token
+/// at a time, to the bit: also where the memory of the conversation cannot go back.
+#[test]
+fn guesses_leave_no_trace() {
+    let text = long(60);
+    for arch in FAMILIES {
+        let dir = imported(arch, "guesses");
+        let mut m = load(&dir, 1024);
+        go(&mut m, &text[..20], 0);
+        // after the first 21 tokens, the first 22...
+        let want: Vec<_> = (20..60).map(|i| go(&mut m, &text[i..=i], i)).collect();
+        let mut m = load(&dir, 1024);
+        go(&mut m, &text[..20], 0);
+        let mut at = 20;
+        for (guesses, right) in [(4, 4), (4, 2), (5, 0), (0, 0), (1, 1), (9, 3), (0, 0), (3, 3), (4, 3)] {
+            let mut ids = text[at..=at + guesses].to_vec();
+            ids[1 + right..].iter_mut().for_each(|id| *id = (*id + 1) % 400);
+            let mut scores = m.forward_each(&ids, at, &mut || false).unwrap().unwrap();
+            for row in 0..=right {
+                assert_eq!(m.scores(&mut scores, row), want[at - 20 + row], "{arch}: {right} of {guesses} guesses after {at}");
+            }
+            at += 1 + right;
+        }
+        // the text ends after two of the three guesses that were right, and the next one goes on from there
+        at -= 1;
+        assert_eq!(m.rewind(at), at, "{arch}");
+        let file = File::options().read(true).write(true).create(true).truncate(true).open(dir.0.join("saved")).unwrap();
+        let place = m.place(at);
+        m.save(&file, 0).unwrap();
+        assert_eq!(go(&mut m, &text[at..], at), want[39], "{arch} from {at}");
+        // nor do they count once another conversation is taken up, or a step does not end
+        let refused = |m: &mut Model, at: usize| !m.one_way() || m.forward(&text[..1], at, &mut || false).is_err();
+        m.forward_each(&text[..5], 60, &mut || false).unwrap().unwrap();
+        m.restore(&file, &place, at, 0).unwrap();
+        assert!(refused(&mut m, at + 1), "{arch}");
+        assert_eq!(go(&mut m, &text[at..], at), want[39], "{arch} from {at} again");
+        m.forward_each(&text[..5], 60, &mut || false).unwrap().unwrap();
+        assert!(m.forward(&text[..1], 61, &mut || true).unwrap().is_none());
+        assert!(refused(&mut m, 2), "{arch}");
+    }
+}
+
+/// A guess costs little when no expert comes from the disk for it, and then a shorter match is enough.
+#[test]
+fn what_is_in_memory_copies_sooner() {
+    for arch in FAMILIES {
+        let m = load(&imported(arch, "sooner"), 2);
+        let guesses = |matched: u32| m.step(&Draft::new((0..60).chain([99]).chain(5..5 + matched).collect()), 50, &[]).0.len() - 1;
+        let least = if arch == "qwen35moe" { 12 } else { 2 };
+        assert_eq!([least - 1, least, least + 1].map(guesses), [0, 1, 2], "{arch}");
     }
 }
 
