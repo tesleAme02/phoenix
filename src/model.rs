@@ -231,8 +231,8 @@ struct Layer {
     norm: Vec<f32>,
     mixer: Mixer,
     ffn_norm: Vec<f32>,
-    /// Which experts a row goes to. Empty without them.
-    router: Vec<f32>,
+    /// Which experts a row goes to: a row of floats for each of them. None without them.
+    router: Option<Weight>,
     mlp: Option<Mlp>,
 }
 
@@ -457,11 +457,15 @@ impl Model {
                 share: if experts { Some(l.floats(&n("ffn_gate_inp_shexp"), 1, d)?) } else { None },
             }),
         };
+        let router = if experts { Some(l.weight(&n("ffn_gate_inp"), c.experts, d)?) } else { None };
+        if let Some(w) = router.as_ref().filter(|w| !w.kind.is_float()) {
+            return Err(Error::Unsupported(format!("routers of {:?}", w.kind)));
+        }
         Ok(Layer {
             norm: l.floats(&n("attn_norm"), 1, d)?,
             mixer,
             ffn_norm: l.floats(&n(if c.arch.has_delta() { "post_attention_norm" } else { "ffn_norm" }), 1, d)?,
-            router: if experts { l.floats(&n("ffn_gate_inp"), c.experts, d)? } else { Vec::new() },
+            router,
             mlp,
         })
     }
@@ -482,7 +486,9 @@ impl Model {
             Err(_) => (l.weight("token_embd.weight", c.vocab, d)?, Embedding::Output),
         };
         let norm = l.floats("output_norm.weight", 1, d)?;
-        let budget = o.ram - dense;
+        // routers that are not of BF16 values take twice what `dense_bytes` counts: the experts have that much less
+        let wide = layers.iter().filter_map(|l| l.router.as_ref()).filter(|r| r.kind == Kind::F32).map(|r| r.bytes as u64 / 2);
+        let budget = (o.ram - dense).saturating_sub(wide.sum());
         let team = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().map_err(|e| Error::OutOfMemory(e.to_string()));
         let pool = Arc::new(team(o.threads)?);
         let readers = if o.readers == o.threads { pool.clone() } else { Arc::new(team(o.readers)?) };
@@ -951,8 +957,7 @@ impl Model {
         if x.len() > 8 * self.c.hidden {
             return None;
         }
-        let h = normed(x, &layer.ffn_norm, self.c.eps);
-        let tops: Vec<_> = h.par_chunks_exact(c.hidden).map(|h| route(h, &layer.router, c)).collect();
+        let tops = routes(&normed(x, &layer.ffn_norm, self.c.eps), layer.router.as_ref()?, c);
         // the surest of every row first
         let mut ids = Vec::new();
         for rank in 0..self.c.top_k {
@@ -967,9 +972,9 @@ impl Model {
 
     /// x += the experts' outputs for `h`, which `a` holds too.
     fn experts(&mut self, l: usize, h: &[f32], a: &Activations, x: &mut [f32]) -> Result<()> {
-        let (c, router) = (&self.c, &self.layers[l].router);
+        let (c, Some(router)) = (&self.c, &self.layers[l].router) else { unreachable!("layer {l} has experts") };
         let d = c.hidden;
-        let routes: Vec<Vec<(usize, f32)>> = h.par_chunks_exact(d).with_min_len(4).map(|h| route(h, router, c)).collect();
+        let routes = routes(h, router, c);
         // expert -> the rows that chose it, and its weight in each
         let mut rows = vec![(Vec::new(), Vec::new()); c.experts];
         for (s, r) in routes.iter().enumerate() {
@@ -1110,16 +1115,22 @@ fn expert(w: &[u8], slot: &ExpertSlot, a: &Activations, rows: &[u32], c: &Config
     y
 }
 
-/// The top experts of a row and their weights, which add up to 1.
-fn route(h: &[f32], router: &[f32], c: &Config) -> Vec<(usize, f32)> {
-    let mut p: Vec<f32> = router.chunks_exact(c.hidden).map(|w| k::dot(h, w)).collect();
-    k::softmax(&mut p);
-    let mut top: Vec<usize> = (0..c.experts).collect();
-    // the lower id first among equals, as colibri
-    top.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    top.truncate(c.top_k);
-    let sum: f32 = top.iter().map(|&e| p[e]).sum();
-    top.into_iter().map(|e| (e, p[e] / sum)).collect()
+/// The top experts of every row of `h` and their weights in it, which add up to 1.
+fn routes(h: &[f32], router: &Weight, c: &Config) -> Vec<Vec<(usize, f32)>> {
+    let mut scores = float_products(router, h, c.hidden);
+    let route = |p: &mut [f32]| {
+        k::softmax(p);
+        // the lower id first among equals, as colibri
+        let order = |a: &usize, b: &usize| p[*b].total_cmp(&p[*a]).then(a.cmp(b));
+        let mut top: Vec<usize> = (0..c.experts).collect();
+        // the others do not need to be in order
+        top.select_nth_unstable_by(c.top_k - 1, order);
+        top.truncate(c.top_k);
+        top.sort_unstable_by(order);
+        let sum: f32 = top.iter().map(|&e| p[e]).sum();
+        top.into_iter().map(|e| (e, p[e] / sum)).collect()
+    };
+    scores.par_chunks_exact_mut(c.experts).with_min_len(16).map(route).collect()
 }
 
 pub(crate) fn normed(x: &[f32], w: &[f32], eps: f32) -> Room {
@@ -1187,7 +1198,10 @@ fn dense_bytes(g: &Gguf) -> u64 {
     let shared = c.gemma.as_ref().map_or(c.layers, |gemma| gemma.own_kv)..c.layers;
     let names = shared.flat_map(|l| ["attn_k", "attn_v", "attn_k_norm"].map(|t| format!("blk.{l}.{t}.weight")));
     let unused: u64 = names.filter_map(|n| g.tensor(&n).ok().map(size)).sum();
-    g.tensors().map(size).sum::<u64>() - in_file - per_layer - unused
+    // routers are published as F32 rows of BF16 values, and `narrowed` keeps those in half
+    let routers = (0..c.layers).filter_map(|l| g.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).ok());
+    let halves: u64 = routers.filter(|t| t.kind == Kind::F32).map(|t| t.bytes as u64 / 2).sum();
+    g.tensors().map(size).sum::<u64>() - in_file - per_layer - unused - halves
 }
 
 #[cfg(test)]
@@ -1220,6 +1234,69 @@ mod tests {
         let mut other = values.clone();
         other[100] = f32::from_bits(other[100].to_bits() | 1);
         assert_eq!(f32_weight(&other, rows).narrowed().unwrap().kind, Kind::F32);
+    }
+
+    /// Of every score, sorted, as the routes were first made: the same experts in the same order, and their weights to
+    /// the bit, whether the router's floats take 32 bits or 16.
+    #[test]
+    fn routes_are_the_first_of_every_score_sorted() {
+        let gguf = Gguf::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")).unwrap();
+        let (experts, d) = (37, 64);
+        let mut w: Vec<f32> = (0..experts * d).map(|i| ((i * 7919 % 255) as f32 - 127.0) / 32.0).collect();
+        // two alike, of which the lower goes first
+        w.copy_within(3 * d..4 * d, 30 * d);
+        let half = f32_weight(&w, experts).narrowed().unwrap();
+        assert_eq!(half.kind, Kind::Bf16);
+        for (top_k, n) in [(1, 1), (5, 1), (5, 3), (5, 70), (experts, 2)] {
+            let c = Config { experts, hidden: d, top_k, ..gguf.config().clone() };
+            let mut h: Vec<f32> = (0..n * d).map(|i| (i * 31 % 17) as f32 / 90.0 - 0.08).collect();
+            h[..d].iter_mut().zip(&w[3 * d..]).for_each(|(h, w)| *h = w / 50.0);
+            let sorted = |h: &[f32]| {
+                let mut p: Vec<f32> = w.chunks_exact(d).map(|w| k::dot(h, w)).collect();
+                k::softmax(&mut p);
+                let mut all: Vec<usize> = (0..experts).collect();
+                all.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+                let sum: f32 = all[..top_k].iter().map(|&e| p[e]).sum();
+                all[..top_k].iter().map(|&e| (e, (p[e] / sum).to_bits())).collect::<Vec<_>>()
+            };
+            let want: Vec<_> = h.chunks_exact(d).map(sorted).collect();
+            assert_eq!(want[0][0].0, 3);
+            for router in [&f32_weight(&w, experts), &half] {
+                let got = routes(&h, router, &c).into_iter().map(|r| r.into_iter().map(|(e, w)| (e, w.to_bits())).collect::<Vec<_>>());
+                assert_eq!(got.collect::<Vec<_>>(), want, "{top_k} of {n} rows, {:?}", router.kind);
+            }
+        }
+    }
+
+    /// The routers of published models are F32 rows of BF16 values. They are held in half and counted so, and those
+    /// that are not leave the experts that much less.
+    #[test]
+    fn routers_count_what_they_hold() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture");
+        let dir = std::env::temp_dir().join(format!("phoenix-{}-routers", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&fixture).unwrap() {
+            let p = e.unwrap().path();
+            std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+        }
+        let gguf = Gguf::open(&fixture).unwrap();
+        let routers = [0, 1].map(|l| gguf.tensor(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap());
+        let mut file = std::fs::read(gguf.path()).unwrap();
+        for t in routers {
+            file[t.offset as usize..][..t.bytes].chunks_exact_mut(4).for_each(|v| v[..2].fill(0));
+        }
+        std::fs::write(dir.join("model.colibri.gguf"), file).unwrap();
+        let half = routers.iter().map(|t| t.bytes as u64 / 2).sum::<u64>();
+        let size = |t: &Tensor| (t.bytes + 4096).next_multiple_of(4096) as u64;
+        let whole = gguf.tensors().map(size).sum::<u64>() - size(gguf.tensor("token_embd.weight").unwrap());
+        assert_eq!(dense_bytes(&gguf), whole - half);
+        let o = Options { ram: 1 << 30, context: 600, chunk: 1024, threads: 1, readers: 1 };
+        for (dir, kind, missing) in [(&dir, Kind::Bf16, 0), (&fixture, Kind::F32, half)] {
+            let m = Model::load(dir, &o).unwrap();
+            assert!(m.layers.iter().all(|l| l.router.as_ref().is_some_and(|r| r.kind == kind)));
+            assert_eq!(m.budget, o.ram - (whole - half) - missing, "{kind:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
