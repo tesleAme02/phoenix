@@ -1049,6 +1049,16 @@ int8](#the-mobile-gemmas-conversation-in-int8):
 It wins 5 tasks and loses 5, and 20 of the 81 answers are the same to the letter. It took 12.6 minutes, and 14.7 the
 day before: in between the drafter was fitted to it, and it learnt to read faster.
 
+On 2026-12-29 the Q3_K_M of Qwen3-Coder took it twice, with `--ram 2.8`: with `b2f0208`, and with `04e875b`, which keeps
+[the conversation in int8](#qwen3-coders-conversation-in-int8):
+
+| | Write | Fix | Refactor | Tools | Python web | C | Rust | All | Peak |
+|---|---|---|---|---|---|---|---|---|---|
+| f16, `b2f0208` | 10/20 | 11/20 | 8/10 | 10/10 | 1/7 | 7/7 | 5/7 | 52/81 | 2.75 GB |
+| int8, `04e875b` | 11/20 | 11/20 | 8/10 | 10/10 | 1/7 | 6/7 | 4/7 | 51/81 | 2.74 GB |
+
+It wins 2 tasks and loses 3, which is as even as five changes can be, and 37 of the 81 answers are the same to the
+letter. Each took some 58 minutes.
 ### The next turn
 
 The local layers keep 512 + 1024 + 256 positions. An answer longer than 1281 tokens past where the
@@ -1325,7 +1335,49 @@ and 33,700. With 23,242 tokens in it and `--ctx 23500` the peak was 2.83 GB, and
 in any order. The weights go in two parts of 7 bits, and a part that is zero over 64 positions, as most are in a long
 conversation, is left out. The scale of a value is kept next to the key of its position, which is read before.
 
-**The other models** keep f16, and their text. Each would need [the exam](#the-exam).
+### Qwen3-Coder's conversation in int8
+
+2026-12-29 (`04e875b`). The same for the model that gains the most by it: its 48 layers all keep the whole
+conversation, 98 KB a token in f16, 1.6 GB of 16,384 tokens. In int8 it is 52, and the experts have the rest.
+
+**What stands out.** Kept just as the mobile Gemma's, it did lose something. In Qwen3-Coder's keys a dimension or
+two, others in each layer, are far from the rest: in the fourth, of 114 where the median is of 0.7. As the largest
+sets the step of a key, the other 126 were left with few steps. But the norms of the queries and of the keys already
+multiply each dimension by a weight. Now those of the keys are divided, and those of the queries multiplied, by the
+square root of their ratio, the same in the two dimensions that a position turns together: the product of a query and
+a key stays, and costs nothing more. Ten texts, 8000 tokens, as above:
+
+| | -ln p | KL | The same token |
+|---|---|---|---|
+| f16, the keys rounded to 14 bits, which loses nothing | -0.001 ± 0.002 | 0.004 | 97.4 % |
+| int8, as the mobile Gemma's | +0.006 ± 0.003 | 0.012 | 95.9 % |
+| **int8, what stands out shared** | -0.001 ± 0.002 | 0.006 | 96.4 % |
+
+**It changes the text**, but not the marks beyond what chance does. In [the exam](#the-exam) it does 51 of the 81
+tasks, and with f16 it does 52: two won and three lost.
+
+**What it gives.** With the Q2_K and `--ctx 16384`, the engine before (`b2f0208`) and this one, in turns:
+
+| `--ram 3.5` | Before | Now | |
+|---|---|---|---|
+| experts a layer in memory | 11 | 20 | |
+| reading 7233 tokens | 102.7 105.0 s | 106.1 105.7 s | |
+| writing 120 after them | 8.9 8.9 tok/s | 10.3 10.4 tok/s | +16 % |
+| the peak | 3.47 GB | 3.48 GB | |
+
+And the least `--ram`, as `phoenix doctor` says it:
+
+| `--ctx` | Q2_K, before | Now | Q3_K_M, before | Now |
+|---|---|---|---|---|
+| 4096 | 2.02 GB | 1.83 GB | 2.33 GB | 2.14 GB |
+| 8192 | 2.43 GB | 2.05 GB | 2.73 GB | 2.36 GB |
+| 16,384 | 3.23 GB | 2.48 GB | 3.54 GB | 2.78 GB |
+| 32,768 | 4.84 GB | 3.33 GB | 5.15 GB | 3.64 GB |
+
+With 15,654 tokens in it, `--ctx 32768` and `--ram 3.5` the peak was 3.42 GB, and it wrote at 6.5 tokens a second.
+
+**The other models**, Qwen3.6 and the Q4_K_M of Gemma 4, keep f16, and their text. Each would need
+[the exam](#the-exam).
 
 ### What it costs to follow a schema
 

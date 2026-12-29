@@ -26,7 +26,7 @@ does not fit. `phoenix doctor model --ram 3.5 --ctx 16384` says it without loadi
 | Model | `--ram` | Longest `--ctx` that fits | Good for |
 |---|---|---|---|
 | Qwen3.6-35B-A3B, Q3_K_M | 3.5 | some 26,800 | agents, with tools and long tasks |
-| Qwen3-Coder-30B-A3B, Q2_K | 2.8 | some 11,500; 16,384 from 3.3 | code |
+| Qwen3-Coder-30B-A3B, Q2_K | 2.8 | some 22,500 | code |
 | Gemma 4 E4B, Q4_K_M | 3.8 | some 23,700; 18,600 with its drafter | chatbots: the first to answer |
 | Gemma 4 E4B, [mobile](../README.md#gemma-4-in-29-gb) | 2.9 | some 33,700; 23,500 with its drafter | the same, faster, and longer conversations |
 

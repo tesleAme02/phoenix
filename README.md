@@ -177,7 +177,7 @@ provider", or takes them from the environment:
 
 - **The first answer takes a while**, as an agent starts with some 5000 tokens of instructions: on a Mac M1, 20
   seconds with Gemma 4 and a minute and a half with the others. The next ones take seconds.
-- **Qwen3-Coder needs `--ram 3.3`** for a `--ctx` of 16384. Qwen3.6 has enough with its 3.5.
+- **A `--ctx` of 16384 fits** in the 2.8 GB of Qwen3-Coder and in the 3.5 of Qwen3.6.
 - **From the first key on, every request needs one**, from this machine too. `phoenix key list` shows their names,
   and `phoenix key revoke opencode` takes one back at once.
 
