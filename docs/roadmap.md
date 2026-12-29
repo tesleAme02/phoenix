@@ -110,8 +110,12 @@ Cada una termina en algo que se usa, y ninguna empieza hasta que la anterior cum
    y un 6 % más rápido, y un 8 % tras 7381 tokens ([medidas](benchmark.md#between-the-products)).
    **Conversaciones largas (2026-12-28):** cuanto más larga, más tarda cada paso en repasar lo anterior, y ese trabajo
    dejaba hilos parados. Repartido por posiciones, el Gemma móvil escribe el mismo texto un 6 % más rápido tras 7381
-   tokens y un 3 % tras 3300 ([medidas](benchmark.md#the-attention-of-a-few-tokens)). Guardar la conversación en 8 bits
-   ocuparía la mitad y daría quizá otro 10 %, pero cambia el texto: pide repetir el examen.
+   tokens y un 3 % tras 3300 ([medidas](benchmark.md#the-attention-of-a-few-tokens)).
+   **La conversación en 8 bits (2026-12-28):** el Gemma móvil guarda en la mitad de memoria lo que recuerda de una
+   conversación. Con 2,9 GB y su ayudante cabe una de 23.000 tokens, y antes de 8900. Tras 7381 tokens escribe un 14 %
+   más rápido, y lee un 4 % antes. Cambia el texto, pero no la nota: 46 de las 81 tareas del examen, como antes
+   ([medidas](benchmark.md#the-mobile-gemmas-conversation-in-int8)). **Falta** decidirlo en los demás modelos, uno a uno
+   y con examen: la de Qwen3-Coder ocupa 1,6 GB con 16.384 tokens.
    **Falta en estas familias:** comparar ese Qwen3.6 con el motor C; imágenes; borradores en Qwen3.6 (la
    memoria recurrente no se puede rebobinar) y su cabeza MTP; y los otros tamaños de Gemma 4, con sus ayudantes.
 4. 🔶 **GPU.** Metal, después Vulkan (sirve para todas las marcas) y al final CUDA. Metal pasa delante porque es

@@ -103,7 +103,9 @@ phoenix chat gemma-mobile --ram 2.9
 
 It writes 1.3 times as fast as the Q4_K_M, reads 1.5 times as fast, and takes 0.6 GB less. It is another
 model, and its answers are others: of the 81 tasks of [the exam](docs/benchmark.md#the-exam) it did 46 and the
-Q4_K_M 49, which may be chance. It is for conversations: it continues a plain text worse.
+Q4_K_M 49, which may be chance. It is for conversations: it continues a plain text worse. And it keeps
+[the conversation in int8](docs/benchmark.md#the-mobile-gemmas-conversation-in-int8), in half the memory: with those
+2.9 GB and the drafter, one of 23,000 tokens fits.
 
 ### A drafter for Gemma 4
 

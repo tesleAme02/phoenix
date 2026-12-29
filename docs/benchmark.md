@@ -823,8 +823,8 @@ Q4_K_M, at 36 to 61 tokens a second.
 - The same four on their own, outside a conversation: 3.39, 4.84, 2.95 and 2.28 with the Q4_K_M, and 3.58, 6.82, 4.03 and
   3.36 with this one. It was trained to converse, and continues a plain text worse.
 
-**Left out:** images and sound, which phoenix does not take; keys and values of 8 bits; and a kernel for x86, where
-these weights go through the reference's steps, to the same bits and slowly.
+**Left out:** images and sound, which phoenix does not take; and a kernel for x86, where these weights go through the
+reference's steps, to the same bits and slowly.
 
 The file measured has the SHA-256 `391946da2e0bec22288e9fe50a4d31d2401c9570ba3baaf0ba43d644dadeb1d4`.
 
@@ -950,9 +950,8 @@ each guess of the drafter 1.59 ms, where it took 2.45. With `--ram 2.9` and the 
 | four of the eight requests | 35.4 to 61.7 | 35.2 to 61.3 | -1 % | |
 
 **Left out**, with the same bits too: that attention on the GPU or on the matrix unit, which with so few rows are no
-faster. **Not done**, as it would change the text: keys and values of 8 bits. They would take half the memory of the
-conversation and, by an estimate, save another tenth of the time after 7400 tokens. On one text of 1200 tokens Gemma
-foresaw the words as well with them, within what chance gives, so [the exam](#the-exam) would have to say.
+faster. **Not in this one**, as it changes the text: keys and values of 8 bits. The mobile Gemma
+[has them since](#the-mobile-gemmas-conversation-in-int8).
 ### The exam
 
 The other session's exam (`phoenix-examen`), as llama.cpp's rounds `gemma4c` and `gemma4prop` took it:
@@ -1038,6 +1037,17 @@ It wins 7 tasks and loses 10: by chance alone, 17 changes split as unevenly or m
 answered the 81 in 15 minutes, and the Q4_K_M had taken 33, with an engine that had no drafter yet and read
 without the GPU. The peak passed the limit by 35 MB, [as the tokenizer left behind what it was read
 with](#what-loading-and-reading-leave).
+
+On 2026-12-28 it took it again with `b2f0208`, which keeps [the conversation in
+int8](#the-mobile-gemmas-conversation-in-int8):
+
+| | Write | Fix | Refactor | Tools | Python web | C | Rust | All | Peak |
+|---|---|---|---|---|---|---|---|---|---|
+| mobile, `b54b527` | 8/20 | 12/20 | 8/10 | 8/10 | 0/7 | 5/7 | 5/7 | 46/81 | 2.94 GB |
+| mobile, `b2f0208` | 8/20 | 13/20 | 8/10 | 8/10 | 0/7 | 5/7 | 4/7 | 46/81 | 2.72 GB |
+
+It wins 5 tasks and loses 5, and 20 of the 81 answers are the same to the letter. It took 12.6 minutes, and 14.7 the
+day before: in between the drafter was fitted to it, and it learnt to read faster.
 
 ### The next turn
 
@@ -1255,6 +1265,68 @@ That is 480 tokens a second for the long prompt. Both Qwens and the Q4_K_M, whic
 learns the GPU's speed from two on.
 
 **Left out**, with the same bits too: giving part of the CPU's products to the matrix unit, which was no faster.
+
+### The mobile Gemma's conversation in int8
+
+2026-12-28 (`b2f0208`). 24 of the 42 layers keep a key and a value of every token of a conversation, or of the last
+ones, and each new token looks back at them: after 7400 tokens, in a sixth of its time. They were f16. The mobile
+Gemma's are int8 now, a scale for each head at each position, and so are its queries; and a query's weights, by the
+values' scales, are whole numbers of up to 14 bits.
+
+**It changes the text**, as any rounding does. Its guess of thirteen texts, as answers to a request for them: 4304
+tokens, a quarter of them after a conversation of 14,700. The mean of -ln p, less is better, against f16; how far the
+probabilities move from f16's; and how often the likeliest token is f16's:
+
+| | -ln p | KL | The same token |
+|---|---|---|---|
+| f16, the keys rounded to 14 bits, which loses nothing | +0.002 ± 0.006 | 0.023 | 95.2 % |
+| **int8, a scale for each row** | -0.004 ± 0.005 | 0.021 | 95.2 % |
+| int8, with the fixed scales of Google's file | +0.009 ± 0.005 | 0.024 | 95.3 % |
+
+So it moves the answers no more than those 14 bits do. In [the exam](#the-exam) it does 46 of the 81 tasks, as many as
+with f16: five won and five lost.
+
+**What it gives.** With the drafter, the engine before (`e378883`) and this one, in turns:
+
+| | Before | Now | |
+|---|---|---|---|
+| reading 7381 tokens, `--ram 2.9` | 16.5 16.6 s | 15.9 15.8 s | 4 % less |
+| writing 200 after them | 27.7 27.1 tok/s | 31.5 31.2 tok/s | +14 % |
+| the peak | 2.79 GB | 2.69 GB | |
+| reading 16,011, `--ram 3.1` | 44.4 44.4 s | 41.4 42.7 s | 5 % less |
+| the peak | 2.93 GB | 2.77 GB | |
+
+The two write other texts, and the drafter guesses more in one than in the other, so a step of the same tokens says
+it better. In ms, the mean of two medians of 12 steps, the engines in turns:
+
+| Tokens in the step | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| after 1000, before | 41.1 | 42.0 | 43.1 | 45.2 |
+| now | 40.6 | 41.3 | 42.5 | 44.1 |
+| after 7400, before | 47.3 | 50.0 | 53.6 | 58.3 |
+| now | 44.7 | 46.2 | 48.4 | 51.4 |
+| after 16,000, before | 54.4 | 58.1 | 64.4 | 71.3 |
+| now | 49.4 | 51.9 | 55.2 | 58.6 |
+
+And what fits, as `phoenix doctor` says it:
+
+| `--ctx` | The least `--ram` with the drafter, before | Now |
+|---|---|---|
+| 4096 | 2.82 GB | 2.74 GB |
+| 8192 | 2.89 GB | 2.77 GB |
+| 16,384 | 3.02 GB | 2.84 GB |
+| 32,768 | 3.29 GB | 2.98 GB |
+
+With `--ram 2.9` the longest conversation was of 8900 tokens with the drafter and 14,000 without, and now of 23,500
+and 33,700. With 23,242 tokens in it and `--ctx 23500` the peak was 2.83 GB, and it wrote at 22 tokens a second.
+
+**The same bits everywhere.** A query by a key adds up to 8.3 million at most, and a query's weights to 132,000, which by
+127 is under 2^24: every sum is a whole number that a float holds, so Apple's matrix unit, NEON and plain code add them
+in any order. The weights go in two parts of 7 bits, and a part that is zero over 64 positions, as most are in a long
+conversation, is left out. The scale of a value is kept next to the key of its position, which is read before.
+
+**The other models** keep f16, and their text. Each would need [the exam](#the-exam).
+
 ### What it costs to follow a schema
 
 110 tokens of a recipe as JSON, asked for in words and then with a schema too, in turns:
