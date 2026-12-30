@@ -66,6 +66,18 @@ impl Draft {
         guessed
     }
 
+    /// What there is before the token that is picked next, which the model holds.
+    pub fn text(&self) -> &[u32] {
+        &self.text
+    }
+
+    /// Goes back to the first `len` tokens.
+    pub fn back_to(&mut self, len: usize) {
+        self.text.truncate(len);
+        self.held = len;
+        self.guesses.clear();
+    }
+
     /// What to compute to write `left` tokens more, and after how many: the last token, and
     /// guesses.
     pub fn step(&self, left: usize, limits: Limits) -> (Vec<u32>, usize) {

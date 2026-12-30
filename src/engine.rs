@@ -141,6 +141,17 @@ fn pick(model: &Model, sampler: &mut Sampler, scores: &mut [f32], s: &Sampling, 
     (scores[id as usize] != f32::NEG_INFINITY).then_some(id)
 }
 
+/// Where the text that was written after the first `n` of `ids` ends for Gemma's template, which leaves out before a
+/// call the blank lines, and the end of a thought that was not open: Gemma writes both at times.
+fn end_of_text(text: &Text, ids: &[u32], n: usize) -> usize {
+    let piece = |i: usize| text.piece(ids[i]);
+    let left_out = |i: usize| match piece(i) {
+        b"<channel|>" => (0..i).rev().map(piece).find(|p| [&b"<|channel>"[..], b"<channel|>"].contains(p)) != Some(b"<|channel>"),
+        p => p.trim_ascii().is_empty(),
+    };
+    (n..ids.len()).rev().find(|&i| !left_out(i)).map_or(n, |i| i + 1)
+}
+
 impl Engine {
     pub fn new(model: Model, text: Arc<Text>) -> Engine {
         Engine { model, text, sampler: Sampler::default(), held: Vec::new(), shelf: None }
@@ -238,6 +249,13 @@ impl Engine {
                 break;
             }
             made += 1;
+            if piece == b"<|tool_call>" {
+                // as the next prompt will have it: it would part from this one otherwise, and the call be read again
+                let (all, end) = (draft.text().len(), end_of_text(&self.text, draft.text(), n));
+                if end < all && model.reach(&model.place(all), end) == end {
+                    draft.back_to(end);
+                }
+            }
             if let Some(g) = &mut guide {
                 g.feed(piece);
                 if g.over() {

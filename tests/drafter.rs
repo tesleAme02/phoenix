@@ -8,9 +8,9 @@ use phoenix::draft::Draft;
 use phoenix::engine::{Control, Engine, Request, Sink};
 use phoenix::gguf::Gguf;
 use phoenix::model::{Model, Options};
-use phoenix::sample::{Sampler, Sampling};
+use phoenix::sample::{Sampler, Sampling, likeliest};
 use phoenix::text::Text;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 /// The tiny Gemma's (tests/families/gemma4.py). The drafters' states are as wide.
 const D: usize = 64;
@@ -243,6 +243,77 @@ fn conversations_with_a_drafter() {
         }
     }
     assert!(held > 4000, "{held} tokens were held");
+}
+
+/// Calls some of the tokens as Gemma 4 calls its own.
+fn call(dir: &Edited, names: &[(u32, &str)]) {
+    let path = dir.0.join("tokenizer.json");
+    let mut t: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for &(id, name) in names {
+        let vocab = t["model"]["vocab"].as_object_mut().unwrap();
+        let old = vocab.iter().find(|v| *v.1 == id).unwrap().0.clone();
+        vocab.remove(&old);
+        vocab.insert(name.into(), id.into());
+        // no merge makes it, nor is made of it
+        let without = |m: &Value| m.as_str().is_some_and(|m| m.replace(' ', "") != old && m.split(' ').all(|part| part != old));
+        t["model"]["merges"].as_array_mut().unwrap().retain(without);
+        let added = json!({"id": id, "content": name, "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false});
+        t["added_tokens"].as_array_mut().unwrap().push(added);
+    }
+    std::fs::write(path, t.to_string()).unwrap();
+}
+
+/// Gemma may leave a blank line before a call, or close a thought that it did not open, and its template writes
+/// neither: the call is the one that comes after the text without them, and the next prompt finds it read.
+#[test]
+fn a_call_comes_right_after_the_text() {
+    let cases = [
+        ("call", "", "<channel|>\n\n", false),
+        ("call-guessed", "", "<channel|>", true),
+        ("call-thought", "<|channel>", "<channel|>\n\n", false),
+    ];
+    for (test, open, left_out, drafter) in cases {
+        let d = family("gemma4", test);
+        call(&d, &[(3, "<|channel>")]);
+        let new = || Engine::new(load(&d, 2), Text::load(&d.0).unwrap().into());
+        let ask = |e: &mut Engine, prompt: &str, max_tokens: usize| {
+            let r = Request { prompt, opening: 0, once: 0, max_tokens, sampling: Sampling::default(), seed: None, guide: None };
+            let mut page = Page(Vec::new());
+            let report = e.answer(&r, &mut page).unwrap();
+            (String::from_utf8_lossy(&page.0).into_owned(), report)
+        };
+        // whatever it writes first are a word, what is left out and a call: tokens that are nowhere else
+        let writes = |i: usize| {
+            let prompt = "Hi there, all of you. ".repeat(i) + open;
+            let ids = Text::load(&d.0).unwrap().prompt(&prompt).unwrap();
+            let mut m = load(&d, 2);
+            let mut scores = m.forward(&ids, 0, &mut || false).unwrap().unwrap();
+            let mut made = Vec::new();
+            for pos in ids.len()..ids.len() + 12 {
+                made.push(likeliest(&scores));
+                scores = m.forward(&made[made.len() - 1..], pos, &mut || false).unwrap().unwrap();
+            }
+            (prompt, ids, made)
+        };
+        let alone =
+            |(_, ids, made): &(String, Vec<u32>, Vec<u32>)| (0..4).all(|i| !ids.contains(&made[i]) && !made[..i].contains(&made[i]));
+        let (prompt, ids, made) = (1..9).map(writes).find(alone).unwrap();
+        let names = ["Now", "<channel|>", "\n\n", "<|tool_call>"].into_iter().filter(|n| *n != "\n\n" || left_out.contains(n));
+        call(&d, &made.iter().copied().zip(names).collect::<Vec<_>>());
+        assert_eq!(Text::load(&d.0).unwrap().prompt(&prompt).unwrap(), ids);
+        if drafter {
+            File::of_text(&d, &[&ids[ids.len() - 1..], &made].concat()).put(&d);
+        }
+        let mut e = new();
+        let (got, r) = ask(&mut e, &prompt, 12);
+        let kept = if open.is_empty() { "Now<|tool_call>" } else { "Now<channel|><|tool_call>" };
+        let (want, _) = ask(&mut new(), &format!("{prompt}{kept}"), 8);
+        let after = got.strip_prefix(&format!("Now{left_out}<|tool_call>")).unwrap();
+        assert!(want.len() > 8 && after.starts_with(&want), "{test}: {after:?}, and not {want:?}");
+        assert_eq!(r.steps < 12, drafter, "{test}: {} steps", r.steps);
+        let (_, r) = ask(&mut e, &format!("{prompt}{kept}<|channel>"), 1);
+        assert_eq!(r.held, r.prompt - 1, "{test}: the call was read again");
+    }
 }
 
 /// Against a plain version, in floats and a product at a time, which was tried first: with the real
