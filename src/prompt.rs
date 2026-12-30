@@ -90,6 +90,16 @@ impl Template {
     /// one is an answer to go on with. `think` is for the models that can do it or not.
     pub fn render(&self, messages: &[Json], tools: Option<&Json>, open: bool, think: bool) -> Result<String> {
         let mut with = serde_json::Map::new();
+        // Gemma's writes a message's text after its calls and what the tools answered, but Gemma said it
+        // before: with "Now I will edit it" as the last thing it reads, it edits again. As a message of
+        // its own the text goes first, and the template joins the two in one turn.
+        let apart: Vec<Json>;
+        let messages = if self.dialect == Dialect::Gemma {
+            apart = messages.iter().flat_map(text_first).collect();
+            &apart[..]
+        } else {
+            messages
+        };
         let system = |m: &&Json| m["role"] == "system";
         if self.places || !messages.iter().skip(1).any(|m| system(&m)) {
             with.insert("messages".into(), messages.into());
@@ -111,17 +121,21 @@ impl Template {
             Error::Format(format!("the model's chat template: {}", e.detail().unwrap_or("it cannot write this conversation")))
         };
         let mut text = self.env.get_template("chat").and_then(|t| t.render(Value::from_serialize(&with))).map_err(bad)?;
-        // Gemma's leaves no turn for the model after it answered and called a tool, as llama.cpp
-        // finds; it opens one (common/parsers/gemma4.cpp)
-        if !open && self.dialect == Dialect::Gemma && text.ends_with("<turn|>\n") {
-            text.push_str("<|turn>model\n");
-        }
         if open {
             let last = messages.last().and_then(|m| m["content"].as_str()).unwrap_or_default();
             let end = [last, last.trim()].iter().find_map(|l| Some(text.rfind(l)? + l.len()));
             text.truncate(end.ok_or_else(|| Error::Format("the model's chat template drops the last message".into()))?);
         }
         Ok(text)
+    }
+}
+
+/// A message with text and calls as two: the text, and the calls.
+fn text_first(m: &Json) -> Vec<Json> {
+    let mut text = m.clone();
+    match text.as_object_mut().and_then(|t| t.shift_remove("tool_calls")) {
+        Some(calls) if m["content"] != "" => vec![text, json!({"role": "assistant", "content": "", "tool_calls": calls})],
+        _ => vec![m.clone()],
     }
 }
 

@@ -121,6 +121,26 @@ fn a_note_at_the_end() {
     assert_eq!(noted(first, &["user", "assistant"]), "[user: Hi\n\nNow.][assistant: Hi]");
 }
 
+/// Gemma's template writes what a message says after its calls and what the tools answered. Gemma said
+/// it before, and when it reads it last it calls again.
+#[test]
+fn what_is_said_before_a_call_stays_before_it() {
+    let write = "{% for m in messages %}[{{ m.role }}: {{ m.reasoning_content }}\
+                 {% for c in m.tool_calls or [] %}CALL{{ c.function.name }} {% endfor %}{{ m.content }}]{% endfor %}";
+    let talk = [
+        json!({"role": "user", "content": "Fix it"}),
+        json!({"role": "assistant", "content": "I will.", "reasoning_content": "How? ", "tool_calls": [{"function": {"name": "edit"}}]}),
+        json!({"role": "tool", "content": "Done"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "test"}}]}),
+    ];
+    let read = |call: &str| Template::new(write.replace("CALL", call)).unwrap().render(&talk, None, false, false).unwrap();
+    assert_eq!(
+        read("<|tool_call>call:"),
+        "[user: Fix it][assistant: How? I will.][assistant: <|tool_call>call:edit ][tool: Done][assistant: <|tool_call>call:test ]"
+    );
+    assert_eq!(read("<function="), "[user: Fix it][assistant: How? <function=edit I will.][tool: Done][assistant: <function=test ]");
+}
+
 #[test]
 fn python_in_templates() {
     let t = |s: &str| Template::new(s.into()).unwrap().render(&[json!({"a": [true, null, "it's", 1.5, {"k": "<v>"}]})], None, false, false);
