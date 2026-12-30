@@ -99,6 +99,9 @@ for _ in range(8):  # the turns that you let it take
   `parallel_tool_calls=False` makes it call one at a time.
 - **It always says something.** When a tool answers with a whole sentence, Gemma 4 would end there, and
   whoever asked would get an empty answer: phoenix does not let a chat end before it has a text or a call.
+- **Gemma 4 reads its turns as it wrote them.** Its own template puts what it said before a call after what
+  the tool answered. With "I will edit it now" as the last thing it read, it made the same call again [more
+  than half of the times](benchmark.md#what-gemma-said-before-a-call): phoenix puts the text back in its place.
 - **With `client.responses.create`** it is the same, sending all the items each time: phoenix keeps no
   responses, so there is no `previous_response_id`.
 - **With Anthropic's library**, use its `tools`, or its tool runner, which does the loop for you.

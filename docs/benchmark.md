@@ -414,7 +414,8 @@ of the window of [the next turn](#the-next-turn).
 ### Against llama.cpp
 
 The same tokens as llama.cpp b13660's `llama-tokenize` for 20 texts, and the same prompts as its
-`/apply-template` for seven conversations, with tools, calls and their answers, and thinking. Given
+`/apply-template` for seven conversations, with tools, calls and their answers, and thinking; since
+2026-12-30 all but one, [on purpose](#what-gemma-said-before-a-call). Given
 the 200 tokens that llama.cpp wrote on the CPU after each of three requests, the probabilities of
 the 10 likeliest at each step from llama.cpp on the M1's GPU, which does not round the activations
 to int8, and on its CPU, which rounds them in blocks of 256 for the K kinds; for each, how far apart
@@ -1547,6 +1548,37 @@ and the same text:
 trouble; a higher priority for the threads, which changes nothing; and to score the vocabulary in two passes, one with
 2 bits a weight to tell which tokens may win and another, whole, for those. In 800 steps of Qwen3.6 the winner was
 always near the top of the first pass, but nothing guarantees it, so the text could change.
+
+### What Gemma said before a call
+
+2026-12-30 (`5b3ac7c`). A model often says what it is about to do and calls a tool in the same turn. The template that
+Google publishes for Gemma 4, and llama.cpp uses too, writes the call, then what the tool answered, and then the text:
+the last thing that Gemma reads is that it is about to do what it has just done. Now the template gets the text as a
+message of its own, before the calls, and joins both in one turn: the order in which Gemma wrote them, which [others
+have asked Google for](https://huggingface.co/google/gemma-4-31B-it/discussions/115).
+
+Gemma 4 E4B worked twice on ten programming tasks with `--ram 3.8`, with the instructions and six of the tools of
+[opencode](#an-agent-for-code) 2.4.5. The files were in memory, and the tests said that they passed after any change.
+Then the engine before and this one were asked for the turn after each text with a call that went well, once at
+temperature 0 and once at the default one:
+
+| It makes the same call again | Before | Now |
+|---|---|---|
+| after `edit` | 12 of 18 | none |
+| after `shell`, which ran the tests | 9 of 18 | none |
+| after `read` | 2 of 2 | none |
+| after `write` | none of 2 | none |
+| **all** | 23 of 40 | none |
+
+With thinking on, the template did not even open Gemma's turn again after such a message. Of the same 20 turns, at
+temperature 0, it repeated the call in 5, and now in none.
+
+It also reads less, as what it wrote stays as it was and only what the tool answered is new. In twelve smaller tasks,
+three times each, it read 3,807 tokens in 133 turns, and 8,390 before. There it said only a short sentence before each
+call, and repeated none, before or now.
+
+Conversations without a text and a call in the same message are written as before. The Qwens' templates put the text
+first already.
 
 ### What it costs to follow a schema
 
