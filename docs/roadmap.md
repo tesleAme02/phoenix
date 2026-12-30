@@ -173,7 +173,8 @@ esos programas, y que antes se rechazaba o se perdía:
 - La API Responses de OpenAI, que sus bibliotecas nuevas usan por defecto.
 - Gemma 4 lee lo que dijo antes de una llamada en su sitio, y no después del resultado, donde lo pone su
   plantilla (2026-12-30): ya no repite la llamada, lo que hacía [más de la mitad de las
-  veces](benchmark.md#what-gemma-said-before-a-call).
+  veces](benchmark.md#what-gemma-said-before-a-call). Y lo que escribe antes de ella y su plantilla quita no
+  obliga a [leerla otra vez](benchmark.md#the-calls-that-were-read-again).
 
 Probado con las bibliotecas de OpenAI y de Anthropic para Python y con opencode, que con Gemma 4,
 Qwen3.6 y Qwen3-Coder, en 3,2 a 3,5 GB, encontró un fallo en un programa, lo corrigió y lo ejecutó

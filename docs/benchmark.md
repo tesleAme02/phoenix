@@ -1573,12 +1573,42 @@ temperature 0 and once at the default one:
 With thinking on, the template did not even open Gemma's turn again after such a message. Of the same 20 turns, at
 temperature 0, it repeated the call in 5, and now in none.
 
+opencode itself, on tasks whose tests did run, is where it was seen: Gemma repeated 8 of the 15 calls that came after a
+text and went well. Now, in 80 such tasks, it repeated 1 of 236: it ran the tests a second time.
+
 It also reads less, as what it wrote stays as it was and only what the tool answered is new. In twelve smaller tasks,
 three times each, it read 3,807 tokens in 133 turns, and 8,390 before. There it said only a short sentence before each
 call, and repeated none, before or now.
 
 Conversations without a text and a call in the same message are written as before. The Qwens' templates put the text
 first already.
+
+### The calls that were read again
+
+2026-12-30 (`a181e18`). Gemma often ends what it says before a call with the mark that closes a thought, `<channel|>`,
+though it opened none, and at times with a blank line. Its template writes neither, so there the next prompt parted from
+what phoenix held, and the whole call was read again: in those 80 tasks, 360 tokens after a text with an `edit` and 381
+after one with a `write`, on average. That was a third of all that it read, and 3 to 5 % of the time. Now phoenix goes
+back to the end of the text when the call begins, as it does from a wrong guess, and Gemma writes the call there.
+
+The ten tasks of the section above, twice, with the engine before and this one:
+
+| | Before | Now |
+|---|---|---|
+| Turns that read again something of the one before | 15 of 83 | 2 |
+| Tokens read again | 1,185 | 133 |
+| All that was read | 8,956 | 7,917 |
+
+The ten at temperature 0 were the same, word for word. In the two turns that are left Gemma had written `<div>` as one
+token of its vocabulary; its tokenizer reads three there, and so does llama.cpp's. To read a call of 372 tokens again
+took 1.4 s: the next turn begins after 0.2 s, and not 1.6.
+
+The calls are as good. From the 13 places where Gemma had written one of the two, each call was drawn four times with it
+and four without, at the default temperature: 42 of the 52 were the same. With it 51 were good, and without it all: an
+`edit` found its text once and changed it, and neither that nor a `write` lost a function of the file.
+
+The Qwens hardly need it. In five of those tasks Qwen3.6 read nothing again in 45 turns, and Qwen3-Coder some 22 tokens
+in 5 of 41, as it wrote one line break before a call where its template writes two.
 
 ### What it costs to follow a schema
 
